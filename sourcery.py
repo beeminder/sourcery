@@ -91,7 +91,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.11.28-b"
+VERSION = "2026.11.30-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in
@@ -1700,6 +1700,11 @@ def cut_canned_tail(prompt: str) -> str:
 CODEX_REPLY_OPEN = "<send_user_message_question_reply>\n"
 CODEX_REPLY_CLOSE = "\n</send_user_message_question_reply>\n"
 CODEX_ASK_TOOL = "request_user_input_async"
+# Codex's other question tool, Plan mode's, waits for its answer: what the
+# human picks or types comes back as the call's output, and no prompt event
+# records it (Codex's source, 0.171). No store shows one, so a call is
+# refused (see codex_known).
+CODEX_WAITING_ASK_TOOL = "request_user_input"
 
 # A "quiz" is one request_user_input_async call's questions as (title, option
 # labels) pairs; options are absent for free-text questions.
@@ -1863,6 +1868,7 @@ def codex_tally(change: Any, path: Path, line_number: int) -> tuple[int, int]:
 CODEX_WORKING = frozenset({
   "message", "reasoning", "function_call", "custom_tool_call", "web_search_call",
   "agent_message", "agent_reasoning", "token_count", "task_complete",
+  "agent_reasoning_raw_content", "local_shell_call",
 })
 
 # Codex rewrites each rollout some time after writing it (seen from 2026-09
@@ -1878,10 +1884,14 @@ CODEX_WORKING = frozenset({
 
 # Item types of the rewritten form that carry nothing sourcery reads: tool
 # runs, subagent and collaboration bookkeeping, search, image views, and
-# history compaction.
+# history compaction. An Extension, an item that an extension of Codex's
+# wrote, goes by its kind where it has one, as every one in the stores
+# does: a web search, a timed wait, or an image the model had made, the
+# only kinds the stores show and the only ones in Codex's source (0.171).
 CODEX_MUTE_ITEMS = frozenset({
   "SubAgentActivity", "McpToolCall", "CommandExecution", "Extension", "WebSearch",
   "ContextCompaction", "ImageView", "CollabAgentToolCall",
+  "web.search", "clock.sleep", "image_gen.generation",
 })
 
 # The record types, and the first form's event kinds, that the stores show,
@@ -1892,6 +1902,10 @@ CODEX_MUTE_ITEMS = frozenset({
 # other type or kind, in a session read for the repo, is refused: it may
 # hold the human's words. mcp_tool_call_end (from Codex 0.164, 2026-10-27)
 # is an MCP tool call's arguments and result, the first form's McpToolCall.
+# image_generation_end (Codex 0.171, 2026-11-30) is an image the model had
+# its image tool make, with the prompt the model wrote for it and the paths
+# of any images it gave the tool to work from, the first form's
+# image_gen.generation Extension.
 CODEX_RECORDS = frozenset({
   "session_meta", "turn_context", "response_item", "event_msg", "compacted", "world_state",
   "token_usage_record", "inter_agent_communication_metadata",
@@ -1900,6 +1914,7 @@ CODEX_EVENTS = frozenset({
   "user_message", "agent_message", "agent_reasoning", "patch_apply_end", "item_completed",
   "token_count", "task_started", "task_complete", "thread_settings_applied", "turn_aborted",
   "sub_agent_activity", "web_search_end", "context_compacted", "mcp_tool_call_end",
+  "image_generation_end",
 })
 # The response_item types the stores show (the model's input and output),
 # and the content pieces a message of each role holds. additional_tools
@@ -1923,7 +1938,8 @@ CODEX_MESSAGE_PIECES = {
 # (Codex 0.169, from 2026-11-14), in the one form every store shows: no
 # Page selected, in one part. A snapshot of a selected Page holds its
 # editor view, which may be words the human wrote in the Page, and no
-# store shows one.
+# store shows one. From Codex 0.171 such a note comes another way (see
+# CODEX_NOTES).
 CODEX_INJECTIONS = (
   "<environment_context>", "# AGENTS.md instructions", "<recommended_plugins>",
   "<external_codex_apps_open_page>", "<turn_aborted>",
@@ -1943,24 +1959,73 @@ CODEX_GOAL_NOTE = re.compile(
   re.DOTALL,
 )
 CODEX_GOAL_CALL = "tools.create_goal("
+# The notes Codex hands the model as tool outputs that answer no call and
+# name themselves (from Codex 0.171, 2026-11-28), each as namespace, name,
+# and text, in the one form every store shows: no Page open beside the
+# chat, and no companion Page selected. Any other tool output that names
+# itself is refused: a Page's editor view or the human's edits to a reply
+# would be one, and so would words sent from another thread.
+CODEX_NOTES = (
+  ("agent", "codex_apps_open_page", '{"page_id":null}'),
+  ("agent", "codex_apps_selected_page_part_1_of_1",
+   'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}'),
+)
+
+# The kinds no store has shown that Codex's public source shows a rollout
+# can hold, admitted ahead of the stores (2026.11.30-a) because every
+# field of each holds a number, a setting, ids, tool definitions,
+# encrypted text, an image, or a model's words: by 0.171's code, the count
+# of turns a rollback undid (which only older versions write; the prompts
+# undone are read, until Codex rewrites the file without them), the
+# model's raw reasoning, its review (which its reply repeats), its shell
+# calls, the images it had the API make, the reasoning effort chosen,
+# encrypted history, the model's tool call a risk score is of, and the
+# tools a program offers the model; by the code of 0.140 to 0.142, the
+# versions that wrote one, an agent's message to another
+# (inter_agent_communication). The rest stays refused: thread_goal_updated
+# (a goal may be typed), entered_review_mode and EnteredReviewMode (a
+# review's instructions may be), FunctionCallOutput (what another thread
+# or a program sends the model as a turn's input), HookPrompt (what a hook
+# says), DynamicToolCall (a client tool's result, which may be the human's
+# answer), retained_context (the answers to CODEX_WAITING_ASK_TOOL),
+# realtime_item (speech), and Plan (words of the model's reply, which
+# sourcery would have to read).
+CODEX_FORESEEN_RECORDS = frozenset({
+  "inter_agent_communication", "security_risk_score", "dynamic_tools_updated",
+})
+CODEX_FORESEEN_EVENTS = frozenset({
+  "thread_rolled_back", "agent_reasoning_raw_content", "exited_review_mode",
+})
+CODEX_FORESEEN_RESPONSE_ITEMS = frozenset({
+  "local_shell_call", "image_generation_call", "configuration_update", "context_compaction",
+})
+CODEX_FORESEEN_ITEMS = frozenset({"ImageGeneration", "ExitedReviewMode"})
 
 
 def codex_known(record_type: Any, payload: Mapping[str, Any]) -> bool:
   """Whether a record is of a type, kind, and form the stores show (see
-  CODEX_RECORDS, CODEX_EVENTS, CODEX_RESPONSE_ITEMS)."""
+  CODEX_RECORDS, CODEX_EVENTS, CODEX_RESPONSE_ITEMS, CODEX_NOTES), or of a
+  kind Codex's source is shown to write without a person's words
+  (CODEX_FORESEEN_RECORDS, CODEX_FORESEEN_EVENTS,
+  CODEX_FORESEEN_RESPONSE_ITEMS)."""
   match record_type, payload:
     case "event_msg", _:
-      return payload.get("type") in CODEX_EVENTS
+      return payload.get("type") in CODEX_EVENTS | CODEX_FORESEEN_EVENTS
     case "response_item", {"type": "message", "role": str() as role, "content": list() as pieces}:
       return role in CODEX_MESSAGE_PIECES and all(
         isinstance(piece, dict) and piece.get("type") in CODEX_MESSAGE_PIECES[role] for piece in pieces
       )
     case "response_item", {"type": "message"}:
       return False
+    case "response_item", {"type": "function_call_output", "name": name}:
+      return (payload.get("namespace"), name, payload.get("output")) in CODEX_NOTES
     case "response_item", _:
-      return payload.get("type") in CODEX_RESPONSE_ITEMS
+      return (
+        payload.get("type") in CODEX_RESPONSE_ITEMS | CODEX_FORESEEN_RESPONSE_ITEMS
+        and payload.get("name") != CODEX_WAITING_ASK_TOOL
+      )
     case _:
-      return record_type in CODEX_RECORDS
+      return record_type in CODEX_RECORDS | CODEX_FORESEEN_RECORDS
 
 
 def codex_heard(said: str, prompted: Sequence[str], goal_scripts: Sequence[str]) -> bool:
@@ -1980,9 +2045,10 @@ def codex_heard(said: str, prompted: Sequence[str], goal_scripts: Sequence[str])
 def codex_payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
   """A rollout record's payload in the first form: an item_completed event
   becomes the event its item replaced, and one carrying a mute item stays
-  as it is. One carrying an item of another type, or an item sourcery
-  reads in a form no store has shown, becomes an event of no kind, which
-  codex_exchanges refuses in a session read for the repo."""
+  as it is (see CODEX_MUTE_ITEMS, CODEX_FORESEEN_ITEMS). One carrying an
+  item of another type, or an item sourcery reads in a form no store has
+  shown, becomes an event of no kind, which codex_exchanges refuses in a
+  session read for the repo."""
   match record:
     case {"type": "event_msg", "payload": {"type": "item_completed", "item": {
       "type": "UserMessage",
@@ -2003,8 +2069,8 @@ def codex_payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
     }}}:
       return {"type": "patch_apply_end", "success": True, "changes": changes}
     case {"type": "event_msg", "payload": {
-      "type": "item_completed", "item": {"type": str() as kind},
-    } as payload} if kind in CODEX_MUTE_ITEMS:
+      "type": "item_completed", "item": {"type": "Extension", "kind": str() as kind} | {"type": str() as kind},
+    } as payload} if kind in CODEX_MUTE_ITEMS | CODEX_FORESEEN_ITEMS:
       return payload
     case {"type": "event_msg", "payload": {"type": "item_completed"}}:
       return {"type": None}

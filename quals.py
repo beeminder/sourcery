@@ -3013,6 +3013,25 @@ def cxpage(snapshot, part=1, parts=1, ts=T0):
     "type": "input_text", "text": f"<{tag}>Companion Page snapshot part {part} of {parts}:\n{snapshot}</{tag}>"}]}}
 
 
+def cxnote(name, output, ts=T0, **extra):
+  """A note Codex 0.171 sends the model with a prompt, as the stores show
+  it: a tool output that answers no call and names its note instead."""
+  return {"type": "response_item", "timestamp": ts, "metadata": {"additional_context_tool_output": True}, "payload": {
+    "type": "function_call_output", "id": "fco_1", "name": name, "namespace": "agent", "output": output,
+    "internal_chat_message_metadata_passthrough": {"turn_id": "tu1", "create_time": 1772359200.5}, **extra}}
+
+
+def cximage(prompt, ts, **extra):
+  """The event Codex records of an image the model had its image tool
+  make, as the stores show it (the image's bytes shortened)."""
+  call = "exec-00000000-0000-4000-8000-000000000001"
+  return {"type": "event_msg", "timestamp": ts, "payload": {
+    "type": "image_generation_end", "call_id": call, "status": "completed", "revised_prompt": prompt,
+    "result": "iVBORw0KGgo=", "transparent_background": False,
+    "saved_path": f"/Users/x/.codex/generated_images/cx1/{call}.png",
+    "generation_id": "00000000-0000-4000-8000-000000000002", **extra}}
+
+
 def cxitem(item, ts=T0):
   """An item_completed event, the form a rewritten rollout records each
   event sourcery reads in."""
@@ -3024,8 +3043,10 @@ def cxitem(item, ts=T0):
 def rewritten(records):
   """records as Codex rewrites a rollout some time after writing it: each
   line numbered by an ordinal, and each user_message, agent_message,
-  agent_reasoning, and applied patch_apply_end event replaced by the
-  item_completed event standing for it."""
+  agent_reasoning, image_generation_end, and applied patch_apply_end event
+  replaced by the item_completed event standing for it; so too, by Codex's
+  source (0.171; no store shows one), each agent_reasoning_raw_content and
+  exited_review_mode event."""
   out = []
   for ordinal, record in enumerate(records):
     payload = record.get("payload", {})
@@ -3040,6 +3061,17 @@ def rewritten(records):
       case "event_msg", "agent_reasoning":
         record = cxitem({"type": "Reasoning", "id": f"i{ordinal}", "summary_text": [payload["text"]],
                          "raw_content": []}, record["timestamp"])
+      case "event_msg", "agent_reasoning_raw_content":
+        record = cxitem({"type": "Reasoning", "id": f"i{ordinal}", "summary_text": [],
+                         "raw_content": [payload["text"]]}, record["timestamp"])
+      case "event_msg", "exited_review_mode":
+        record = cxitem({"type": "ExitedReviewMode", "id": payload["item_id"],
+                         "review_output": payload["review_output"]}, record["timestamp"])
+      case "event_msg", "image_generation_end":
+        record = cxitem({"type": "Extension", "kind": "image_gen.generation", "id": payload["call_id"],
+                         "status": payload["status"], "revisedPrompt": payload["revised_prompt"],
+                         "result": payload["result"], "transparentBackground": payload["transparent_background"],
+                         "failure": None, "savedPath": payload["saved_path"]}, record["timestamp"])
       case "event_msg", "patch_apply_end":
         assert payload["success"]  # no store shows how a failed patch is rewritten
         record = cxitem({"type": "FileChange", "id": f"i{ordinal}", "status": "completed",
@@ -3419,6 +3451,33 @@ class CodexQuals(Fixture):
     with self.assertRaises(ace.UserError):
       ace.codex_exchanges(self.path(records), self.repo)[0]
 
+  def test_question_the_model_waits_on_refused(self):
+    # Replicata: in Codex's Plan mode the model asks the human by
+    # request_user_input, a tool that waits: what the human picks or types
+    # in answer comes back as the call's output, and no prompt event
+    # records it (Codex's source, 0.171; no store shows one). Expectata:
+    # refused, citing the file and line of the call, in a session read for
+    # the repo; ignored in a session elsewhere. Resultata (2026.11.28-b):
+    # question and answer passed over in silence.
+    question = {"id": "scope", "header": "Scope", "question": "How much?", "options": [
+      {"label": "All (Recommended)", "description": "Every file."}, {"label": "Some", "description": "One file."}]}
+    records = [
+      cxuser("go", ts=T0),
+      {"type": "response_item", "timestamp": T0, "payload": {
+        "type": "function_call", "name": "request_user_input", "call_id": "call_w1",
+        "arguments": json.dumps({"questions": [question]})}},
+      {"type": "response_item", "timestamp": T1, "payload": {
+        "type": "function_call_output", "call_id": "call_w1",
+        "output": json.dumps({"answers": {"scope": {"answers": ["words the human typed"]}}})}},
+      cxagent("ok", ts=T2),
+    ]
+    path = self.path([cxmeta(str(self.repo)), *records])
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.codex_exchanges(path, self.repo)
+    self.assertIn(f"{path}:3\n", str(ctx.exception))
+    elsewhere = self.path([cxmeta("/elsewhere"), *records], "elsewhere.jsonl")
+    self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
   def test_rewritten_rollout_reads_as_first_written(self):
     # Replicata: Codex rewrites each rollout some time after writing it
     # (seen from 2026-09 on, sometimes mid-session): every line gains an
@@ -3525,6 +3584,44 @@ class CodexQuals(Fixture):
         elsewhere = self.path([cxmeta("/elsewhere"), cxitem(item)], f"{name}-elsewhere.jsonl")
         self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
 
+  def test_extension_items_the_stores_show_pass(self):
+    # An Extension item is one that an extension of Codex's writes, its
+    # kind saying which extension and what: in the stores a web search, a
+    # timed wait, or an image the model had made. Between a prompt and its
+    # reply such items add no words, no images and no lines, and a gap
+    # ending at one is not working time.
+    items = [
+      {"type": "Extension", "kind": "web.search", "id": "call_1", "query": "tide tables", "results": [],
+       "action": {"type": "search", "query": None, "queries": ["tide tables"]}},
+      {"type": "Extension", "kind": "clock.sleep", "id": "call_2", "durationMs": 60000},
+      {"type": "Extension", "kind": "image_gen.generation", "id": "exec-1", "status": "completed",
+       "revisedPrompt": "A lighthouse at dusk.", "result": "iVBORw0KGgo=", "transparentBackground": False,
+       "failure": None, "savedPath": "/Users/x/.codex/generated_images/cx1/exec-1.png"},
+    ]
+    for item in items:
+      with self.subTest(item["kind"]):
+        records = [cxmeta(str(self.repo)), cxuser("go", ts=T0), cxitem(item, ts=T1), cxagent("done", ts=T2)]
+        got = ace.codex_exchanges(self.path(records, f"{item['kind']}.jsonl"), self.repo)[0]
+        self.assertEqual(
+          [(e.prompt, e.reply, e.images, e.added, e.deleted, e.elapsed) for e in got],
+          [("go", "done", (), 0, 0, 300.0)],
+        )
+
+  def test_extension_items_of_kinds_no_store_shows_refused(self):
+    # Replicata: a rollout holds an Extension item of a kind no store has
+    # shown, an extension new to Codex's, say. Expectata: refused, citing
+    # the file and line, in a session read for the repo, where it may hold
+    # the human's words; ignored in a session elsewhere. Resultata
+    # (2026.11.28-b): passed over in silence, whatever its kind.
+    item = {"type": "Extension", "kind": "notes.memo", "id": "n1", "text": "words"}
+    path = self.path([cxmeta(str(self.repo)), cxuser("go"), cxitem(item), cxagent("done", ts=T2)])
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.codex_exchanges(path, self.repo)
+    self.assertIn(f"{path}:3\n", str(ctx.exception))
+    self.assertIn("codex_exchanges", str(ctx.exception))
+    elsewhere = self.path([cxmeta("/elsewhere"), cxuser("go"), cxitem(item)], "elsewhere.jsonl")
+    self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
   def test_unseen_event_kinds_and_record_types_refused_in_sessions_read_for_the_repo(self):
     # Replicata: a rollout holds an event_msg of a kind, or a record of
     # a type, that no store has shown in a session of this machine's
@@ -3577,11 +3674,209 @@ class CodexQuals(Fixture):
     quiet = [
       {"type": "event_msg", "timestamp": T1, "payload": {"type": kind}}
       for kind in ["token_count", "task_started", "task_complete", "thread_settings_applied", "turn_aborted",
-                   "sub_agent_activity", "web_search_end", "context_compacted", "mcp_tool_call_end"]
+                   "sub_agent_activity", "web_search_end", "context_compacted", "mcp_tool_call_end",
+                   "image_generation_end"]
     ]
     got = ace.codex_exchanges(self.path([cxmeta(str(self.repo)), cxuser("go"), *quiet, cxagent("done", ts=T2)]),
                               self.repo)[0]
     self.assertEqual([(e.prompt, e.reply) for e in got], [("go", "done")])
+
+  # A session as Codex 0.171 records it in which the model, by scripts for
+  # its exec tool, has its image tool make two images, the second from the
+  # first. One minute passes before each script and before the reply, one
+  # while each image is made.
+  def imaged(self):
+    def made(prompt, call, minute, **extra):
+      return [
+        {"type": "response_item", "timestamp": f"2026-03-01T10:0{minute}:00.000Z", "payload": {
+          "type": "custom_tool_call", "status": "completed", "call_id": call, "name": "exec",
+          "input": f"generatedImage(await tools.image_gen__imagegen({{prompt:{json.dumps(prompt)}}}))\n"}},
+        cximage(prompt, ts=f"2026-03-01T10:0{minute + 1}:00.000Z", **extra),
+        {"type": "response_item", "timestamp": f"2026-03-01T10:0{minute + 1}:00.000Z", "payload": {
+          "type": "custom_tool_call_output", "call_id": call, "output": [
+            {"type": "input_text", "text": "Script completed\n"},
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}]}},
+      ]
+    return [
+      cxmeta(str(self.repo)),
+      cxuser("draw a lighthouse", ts="2026-03-01T10:00:00.000Z"),
+      *made("A lighthouse at dusk.", "call_1", 1),
+      *made("The same lighthouse in fog.", "call_2", 3, transparent_background=True,
+            input_images=[{"path": "/Users/x/.codex/generated_images/cx1/one.png", "sha256": "ab" * 32}]),
+      cxagent("Drawn.", ts="2026-03-01T10:05:00.000Z"),
+    ]
+
+  def test_images_the_model_generates_add_nothing_to_the_exchange(self):
+    # Replicata: by a script for its exec tool, the model has its image
+    # tool make an image, and Codex 0.171 records an
+    # image_generation_end event: the prompt the model wrote for the
+    # image, the image, the path it was saved at, and the paths of any
+    # images the model gave the tool to work from. Expectata: the session
+    # yields what it yields without the events, the wait for an image
+    # being tool runtime and no working time of the model's. Resultata
+    # (2026.11.28-b): refused at the first of them, an event of a kind no
+    # store had shown.
+    records = self.imaged()
+    bare = [record for record in records if record["payload"].get("type") != "image_generation_end"]
+    self.assertEqual(len(records) - len(bare), 2)
+    got = sourceless(ace.codex_exchanges(self.path(records, "imaged.jsonl"), self.repo))
+    self.assertEqual(
+      [(e.prompt, e.reply, e.images, e.ballots, e.added, e.deleted, e.elapsed) for e in got[0]],
+      [("draw a lighthouse", "Drawn.", (), (), 0, 0, 180.0)],
+    )
+    self.assertEqual(sourceless(ace.codex_exchanges(self.path(bare, "bare.jsonl"), self.repo)), got)
+
+  def test_rollout_holding_generated_images_reads_alike_in_both_forms(self):
+    # Replicata: Codex rewrites a rollout holding image_generation_end
+    # events, each becoming an Extension item of kind
+    # image_gen.generation, the form in which the stores show older
+    # sessions' generated images. Expectata: the rewritten rollout reads
+    # exactly as it did when first written. Resultata (2026.11.28-b): the
+    # first form refused, the rewritten form read.
+    records = self.imaged()
+    first = sourceless(ace.codex_exchanges(self.path(records, "first.jsonl"), self.repo))
+    self.assertTrue(first[0])
+    again = rewritten(records)
+    self.assertEqual([record["payload"]["item"]["kind"] for record in again
+                      if record["payload"].get("item", {}).get("type") == "Extension"], ["image_gen.generation"] * 2)
+    self.assertEqual(sourceless(ace.codex_exchanges(self.path(again, "again.jsonl"), self.repo)), first)
+
+  # A record of each kind no store has shown that Codex's public source
+  # (0.171, and for inter_agent_communication 0.140 to 0.142, the versions
+  # that wrote it) shows to hold nothing a person typed, in the form the
+  # source writes it, by the set sourcery foresees it in.
+  def foreseen(self, ts=T1):
+    review = {"findings": [], "overall_correctness": "patch is correct", "overall_explanation": "Sound.",
+              "overall_confidence_score": 0.9}
+    image = {"id": "ig_1", "status": "completed", "revised_prompt": "A lighthouse at dusk.",
+             "result": "iVBORw0KGgo="}
+    def record(kind, payload):
+      return {"type": kind, "timestamp": ts, "payload": payload}
+    return {
+      "CODEX_FORESEEN_EVENTS": {
+        payload["type"]: record("event_msg", payload) for payload in (
+          {"type": "thread_rolled_back", "num_turns": 1},
+          {"type": "agent_reasoning_raw_content", "text": "mull"},
+          {"type": "exited_review_mode", "turn_id": "tu1", "item_id": "rv1", "review_output": review},
+        )
+      },
+      "CODEX_FORESEEN_ITEMS": {
+        item["type"]: cxitem(item, ts=ts) for item in (
+          {"type": "ImageGeneration", **image, "saved_path": "/Users/x/.codex/generated_images/cx1/ig_1.png"},
+          {"type": "ExitedReviewMode", "id": "rv1", "review_output": review},
+        )
+      },
+      "CODEX_FORESEEN_RESPONSE_ITEMS": {
+        payload["type"]: record("response_item", payload) for payload in (
+          {"type": "local_shell_call", "id": "lsh_1", "call_id": "c1", "status": "completed", "action": {
+            "type": "exec", "command": ["ls"], "timeout_ms": 1000, "working_directory": "/x", "env": {}, "user": None}},
+          {"type": "image_generation_call", **image},
+          {"type": "configuration_update", "reasoning": {"effort": "xhigh"}},
+          {"type": "context_compaction", "id": "cmp_1", "encrypted_content": "gAAAAA"},
+        )
+      },
+      "CODEX_FORESEEN_RECORDS": {
+        kind: record(kind, payload) for kind, payload in (
+          ("inter_agent_communication", {"author": "/root/reviewer", "recipient": "/root", "other_recipients": [],
+                                         "content": "Reviewed.", "trigger_turn": False}),
+          ("security_risk_score", {"scores": {"action_risk": 0.0}, "call_id": "c1",
+                                   "action": {"cmd": "ls", "tool": "exec_command"}, "sampled_at": ts}),
+          ("dynamic_tools_updated", {"thread_id": "th1", "tools": [{
+            "type": "function", "name": "read_thread", "description": "Reads a thread.",
+            "inputSchema": {"type": "object"}}]}),
+        )
+      },
+    }
+
+  def test_kinds_foreseen_in_the_source_pass(self):
+    # Replicata: between a prompt and its reply, a session read for the
+    # repo holds a record of a kind no store has shown that Codex's
+    # public source shows a rollout can hold, every field of it a number,
+    # a setting, ids, tool definitions, encrypted text, an image, or a
+    # model's words: nothing a person typed. Expectata: the session yields
+    # its exchange and nothing more; a gap ending at the model's raw
+    # reasoning or its shell call is working time, as one ending at its
+    # reasoning or its function call is, and a gap ending at any other of
+    # them is not; and no kind is both foreseen and among those the stores
+    # show. Resultata (2026.11.28-b): refused, each being of a kind no
+    # store had shown.
+    shown = {"CODEX_FORESEEN_EVENTS": ace.CODEX_EVENTS, "CODEX_FORESEEN_ITEMS": ace.CODEX_MUTE_ITEMS,
+             "CODEX_FORESEEN_RESPONSE_ITEMS": ace.CODEX_RESPONSE_ITEMS, "CODEX_FORESEEN_RECORDS": ace.CODEX_RECORDS}
+    for name, records in self.foreseen().items():
+      self.assertEqual(getattr(ace, name), frozenset(records))
+      self.assertEqual(getattr(ace, name) & shown[name], frozenset())
+      for kind, record in records.items():
+        with self.subTest(kind):
+          path = self.path([cxmeta(str(self.repo)), cxuser("go", ts=T0), record, cxagent("done", ts=T2)],
+                           f"{kind}.jsonl")
+          worked = 600.0 if kind in {"agent_reasoning_raw_content", "local_shell_call"} else 300.0
+          self.assertEqual(
+            [(e.prompt, e.reply, e.images, e.ballots, e.added, e.deleted, e.elapsed)
+             for e in ace.codex_exchanges(path, self.repo)[0]],
+            [("go", "done", (), (), 0, 0, worked)],
+          )
+
+  def test_foreseen_events_read_alike_in_both_forms(self):
+    # Replicata: Codex rewrites a rollout holding the model's raw
+    # reasoning and the review it ended, each event becoming an item
+    # (Codex's source, 0.171; no store shows one). Expectata: the
+    # rewritten rollout reads exactly as it did when first written.
+    # Resultata (2026.11.28-b): the first form refused.
+    events = self.foreseen()["CODEX_FORESEEN_EVENTS"]
+    records = [
+      cxmeta(str(self.repo)), cxuser("review it", ts=T0), events["agent_reasoning_raw_content"],
+      {**events["exited_review_mode"], "timestamp": T2}, cxagent("Sound.", ts=T3),
+    ]
+    first = sourceless(ace.codex_exchanges(self.path(records, "first.jsonl"), self.repo))
+    self.assertEqual([(e.prompt, e.reply, e.elapsed) for e in first[0]], [("review it", "Sound.", 600.0)])
+    again = sourceless(ace.codex_exchanges(self.path(rewritten(records), "again.jsonl"), self.repo))
+    self.assertEqual(again, first)
+
+  def test_prompts_of_rolled_back_turns_are_read(self):
+    # Replicata: the human undoes a turn, as older versions of Codex let
+    # them, and Codex records a thread_rolled_back event saying how many
+    # turns were undone, then the prompt sent in their place. Expectata:
+    # the prompt undone is read along with the other, its words being the
+    # human's (Codex drops it from the file when it rewrites it).
+    # Resultata (2026.11.28-b): refused, citing the event's line.
+    rollback = self.foreseen(ts=T2)["CODEX_FORESEEN_EVENTS"]["thread_rolled_back"]
+    records = [
+      cxmeta(str(self.repo)), cxuser("make it blue", ts=T0), cxagent("Blue.", ts=T1), rollback,
+      cxuser("make it green", ts=T2), cxagent("Green.", ts=T3),
+    ]
+    got = ace.codex_exchanges(self.path(records), self.repo)[0]
+    self.assertEqual([(e.prompt, e.reply) for e in got], [("make it blue", "Blue."), ("make it green", "Green.")])
+
+  def test_kinds_that_may_hold_a_persons_words_stay_refused(self):
+    # Replicata: a session read for the repo holds a record of a kind
+    # Codex 0.171's source shows a rollout can hold that is deliberately
+    # not foreseen. Some can hold a person's words: thread_goal_updated a
+    # goal typed after /goal; entered_review_mode and EnteredReviewMode
+    # the instructions typed for a review; FunctionCallOutput what another
+    # thread or a program sends the model as a turn's input; HookPrompt
+    # what a hook says; DynamicToolCall a client tool's result, which may
+    # be the human's answer; retained_context the answers to
+    # request_user_input; realtime_item speech. Plan holds words of the
+    # model's reply, which sourcery would have to read. Expectata: each
+    # refused, citing the file and line, until a store shows one and it
+    # is surveyed; ignored in a session elsewhere. Resultata: as expected
+    # (2026.11.28-b); this guards the foreseen kinds against being
+    # widened to make a refusal go away.
+    records = {
+      **{kind: {"type": "event_msg", "timestamp": T1, "payload": {"type": kind}}
+         for kind in ["thread_goal_updated", "entered_review_mode"]},
+      **{kind: cxitem({"type": kind, "id": "i1"}, ts=T1)
+         for kind in ["EnteredReviewMode", "FunctionCallOutput", "HookPrompt", "DynamicToolCall", "Plan"]},
+      **{kind: {"type": kind, "timestamp": T1, "payload": {}} for kind in ["retained_context", "realtime_item"]},
+    }
+    for kind, record in records.items():
+      with self.subTest(kind):
+        path = self.path([cxmeta(str(self.repo)), cxuser("go", ts=T0), record], f"{kind}.jsonl")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:3\n", str(ctx.exception))
+        elsewhere = self.path([cxmeta("/elsewhere"), cxuser("go", ts=T0), record], f"{kind}-elsewhere.jsonl")
+        self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
 
   def test_response_item_forms_the_stores_show_pass(self):
     # Every response_item type, message role, and content piece the
@@ -3735,6 +4030,78 @@ class CodexQuals(Fixture):
         with self.assertRaises(ace.UserError) as ctx:
           ace.codex_exchanges(path, self.repo)
         self.assertIn(f"{path}:3\n", str(ctx.exception))
+
+  def test_notes_sent_as_tool_outputs_the_stores_show_pass(self):
+    # From Codex 0.171 (2026-11-28) the notes the extension sends with a
+    # prompt reach the model as tool outputs that answer no call. Those
+    # the stores show, the page id of no open Page and the snapshot of no
+    # selected Page, change nothing a session yields.
+    for name, output in {
+      "codex_apps_open_page": '{"page_id":null}',
+      "codex_apps_selected_page_part_1_of_1":
+        'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}',
+    }.items():
+      with self.subTest(name):
+        records = [cxmeta(str(self.repo)), cxnote(name, output), cxuser("begin", ts=T0), cxagent("done", ts=T1)]
+        got = ace.codex_exchanges(self.path(records, f"{name}.jsonl"), self.repo)[0]
+        self.assertEqual([(e.prompt, e.reply, e.elapsed) for e in got], [("begin", "done", 300.0)])
+
+  def test_notes_sent_as_tool_outputs_no_store_shows_refused(self):
+    # Replicata: in a session read for the repo, Codex 0.171 sends the
+    # model a note that may hold the human's words (a snapshot of a Page
+    # the human selected, whole or in parts, or the human's edits to the
+    # text in a reply) as a tool output that answers no call. Expectata:
+    # refused, citing the file and line of the note, whatever the
+    # session's prompts say; ignored in a session elsewhere. Resultata
+    # (2026.11.28-b): passed over in silence.
+    part = "Companion Page snapshot part {} of {}:\n{}"
+    cases = {
+      "a selected Page": ("codex_apps_selected_page_part_1_of_1",
+                          part.format(1, 1, '{"page_id":"p1","document_view":"words the human wrote"}')),
+      "the first of two parts": ("codex_apps_selected_page_part_1_of_2",
+                                 part.format(1, 2, '{"page_id":"p1","document_view":"words')),
+      "the second of two parts": ("codex_apps_selected_page_part_2_of_2", part.format(2, 2, ' words the human wrote"}')),
+      "no Page and more": ("codex_apps_selected_page_part_1_of_1",
+                           part.format(1, 1, '{"page_id":null,"document_view":null} words')),
+      "edited text": ("codex_apps_writing_block_edits", 'The user manually edited these writing blocks.\n["words"]'),
+      "a note of another name": ("codex_apps_memo", "words"),
+    }
+    for name, note in cases.items():
+      with self.subTest(name):
+        records = [cxuser("words", ts=T0), cxnote(*note), cxagent("done", ts=T1)]
+        path = self.path([cxmeta(str(self.repo)), *records], f"{name}.jsonl")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:3\n", str(ctx.exception))
+        elsewhere = self.path([cxmeta("/elsewhere"), *records], f"{name}-elsewhere.jsonl")
+        self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
+  def test_tool_outputs_naming_themselves_in_forms_no_store_shows_refused(self):
+    # Replicata: in a session read for the repo, a tool output names a
+    # tool itself, as only the notes of Codex 0.171 do in the stores, but
+    # in another namespace, in none, or holding something other than
+    # text: words sent from another thread, say. Expectata: refused,
+    # citing the file and line; ignored in a session elsewhere. Resultata
+    # (2026.11.28-b): passed over in silence.
+    words = "<codex_delegation>\n  <source_thread_id>t2</source_thread_id>\n  <input>words</input>\n</codex_delegation>"
+    unplaced = cxnote("codex_apps_open_page", '{"page_id":null}')
+    del unplaced["payload"]["namespace"]
+    cases = {
+      "another namespace": cxnote("send_message_to_thread", words, namespace="codex_app"),
+      "a note's name in another namespace": cxnote("codex_apps_open_page", '{"page_id":null}', namespace="codex_app"),
+      "no namespace": unplaced,
+      "pieces": cxnote("codex_apps_open_page", [{"type": "input_text", "text": "words"}]),
+      "pieces that begin as the note does": cxnote("codex_apps_open_page", [{"page_id": "words"}]),
+    }
+    for name, note in cases.items():
+      with self.subTest(name):
+        records = [cxuser("words", ts=T0), note, cxagent("done", ts=T1)]
+        path = self.path([cxmeta(str(self.repo)), *records], f"{name}.jsonl")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:3\n", str(ctx.exception))
+        elsewhere = self.path([cxmeta("/elsewhere"), *records], f"{name}-elsewhere.jsonl")
+        self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
 
   def test_compressed_rollout_reads_as_plain(self):
     # Replicata: Codex compresses older rollouts, each to a .jsonl.zst
