@@ -157,7 +157,7 @@ def five_page(repo, exchanges, version="5.5.2", name=None):
   5.5.2 had none of, one per line, every "<" escaped), naming the repo
   `name`, or repo's own name."""
   bare = re.sub(
-    r' data-login="[^"]*"|\n<header><p class="speaker">[^<]*</p>\n<a class="anchor" href="#p\d+" title="[^"]*"><time [^>]*>[^<]*</time></a></header>',
+    r' data-login="[^"]*"|\n<header><a class="anchor number" href="#p\d+">\d+</a>\n<p class="speaker">[^<]*</p>\n<a class="anchor" href="#p\d+" title="[^"]*"><time [^>]*>[^<]*</time></a></header>',
     "",
     ace.render(repo, {LOGIN: exchanges}),
   )
@@ -4668,12 +4668,13 @@ class RenderQuals(Fixture):
     # table names, and a login it does not name. Expectata: the rows
     # interleave by time; each article records its login invisibly, in
     # a data-login attribute, and opens with a header holding its
-    # human's display name (the table's, else the login itself) as a
-    # speaker label, the way a play script names whoever speaks next,
-    # and after the label the prompt's time; the meta line names no
-    # human and opens with its chip.
+    # number, then its human's display name (the table's, else the login
+    # itself) as a speaker label, the way a play script names whoever
+    # speaks next, and after the label the prompt's time; the meta line
+    # names no human and opens with its chip.
     # Resultata (v5.5.2): render took no humans, and no line named one.
     # Resultata (v6.0.0): the name in the meta line, after the time.
+    # Resultata (2026.11.30-a): no number.
     page = ace.render(
       self.repo,
       {
@@ -4684,7 +4685,7 @@ class RenderQuals(Fixture):
     )
     articles = re.findall(
       r'<article class="exchange claude" id="p(\d)" data-login="([a-z-]+)">'
-      r'\n<header><p class="speaker">([^<]+)</p>\n<a class="anchor" href="#p\1" title="[^"]*"><time [^>]*>\d\d:\d\d</time></a></header>'
+      r'\n<header><a class="anchor number" href="#p\1">\1</a>\n<p class="speaker">([^<]+)</p>\n<a class="anchor" href="#p\1" title="[^"]*"><time [^>]*>\d\d:\d\d</time></a></header>'
       r'.*?<pre class="prompt">(\w)</pre>.*?<summary>(.*?)</summary>',
       page,
       re.DOTALL,
@@ -4713,15 +4714,16 @@ class RenderQuals(Fixture):
   def test_every_prompt_carries_its_speaker_label(self):
     # Replicata: a page where dreeves prompts twice in a row, then
     # mister-person once; the second prompt touched code. Expectata:
-    # every article opens with its label, the consecutive prompts by
-    # one human included (no suppression: a reader landing mid-page
-    # always sees who is speaking), the prompt's time in the header row
-    # after the label, and the diffstat of the prompt that touched code
-    # closing its meta line; and the page still credits every row
-    # (CREDIT reads each article's provider, login and time as before,
-    # the header's time element being the article's first). Resultata
+    # every article opens with its number and its label, the consecutive
+    # prompts by one human included (no suppression: a reader landing
+    # mid-page always sees who is speaking), the prompt's time in the
+    # header row after the label, and the diffstat of the prompt that
+    # touched code closing its meta line; and the page still credits
+    # every row (CREDIT reads each article's provider, login and time as
+    # before, the header's time element being the article's first). Resultata
     # (v6.0.0): no labels. Resultata (2026.11.13-b): the diffstat in the
-    # header row after the label, the time in the meta line.
+    # header row after the label, the time in the meta line. Resultata
+    # (2026.11.30-a): no number before the label.
     page = ace.render(
       self.repo,
       {
@@ -4730,14 +4732,19 @@ class RenderQuals(Fixture):
       },
     )
     self.assertEqual(
-      re.findall(r'<article [^>]*>\n<header><p class="speaker">([^<]+)</p>(.*?)</header>\n<pre class="prompt">', page, re.DOTALL),
+      re.findall(
+        r'<article [^>]*>\n<header>(.*?)\n<p class="speaker">([^<]+)</p>(.*?)</header>\n<pre class="prompt">', page, re.DOTALL
+      ),
       [
-        ("dreev", '\n<a class="anchor" href="#p1" title="2026-03-01 Sunday 10:00:00 UTC">'
-                  '<time datetime="2026-03-01T10:00:00+00:00">10:00</time></a>'),
-        ("dreev", '\n<a class="anchor" href="#p2" title="2026-03-01 Sunday 10:05:00 UTC">'
-                  '<time datetime="2026-03-01T10:05:00+00:00">10:05</time></a>'),
-        ("logan", '\n<a class="anchor" href="#p3" title="2026-03-01 Sunday 10:10:00 UTC">'
-                  '<time datetime="2026-03-01T10:10:00+00:00">10:10</time></a>'),
+        ('<a class="anchor number" href="#p1">1</a>', "dreev",
+         '\n<a class="anchor" href="#p1" title="2026-03-01 Sunday 10:00:00 UTC">'
+         '<time datetime="2026-03-01T10:00:00+00:00">10:00</time></a>'),
+        ('<a class="anchor number" href="#p2">2</a>', "dreev",
+         '\n<a class="anchor" href="#p2" title="2026-03-01 Sunday 10:05:00 UTC">'
+         '<time datetime="2026-03-01T10:05:00+00:00">10:05</time></a>'),
+        ('<a class="anchor number" href="#p3">3</a>', "logan",
+         '\n<a class="anchor" href="#p3" title="2026-03-01 Sunday 10:10:00 UTC">'
+         '<time datetime="2026-03-01T10:10:00+00:00">10:10</time></a>'),
       ],
     )
     self.assertEqual(
@@ -4760,6 +4767,135 @@ class RenderQuals(Fixture):
         ("claude", "mister-person", "2026-03-01T10:10:00+00:00"),
       ],
     )
+
+  def test_prompts_are_numbered_from_one_to_the_decks_count(self):
+    # Replicata: a page of two humans' prompts, interleaved in time and
+    # spanning two days, one of them a click-only answer; and a page of
+    # a thousand prompts. Expectata: every exchange's header opens with
+    # its number, counting up from 1 in page order, whoever typed the
+    # prompt and whatever the day, to the count the deck gives. The
+    # number is a link, of the class the time's link has (anchor), to
+    # the exchange's own article, and its text is the bare digits.
+    # Resultata (2026.11.30-a): no number; a prompt's place in the
+    # dialog showed only in the address its time links to.
+    ballot = ace.Ballot("Q?", ("A label",), ("A label",))
+    page = ace.render(
+      self.repo,
+      {
+        "dreeves": [
+          exchange(prompt="a"),
+          exchange(timestamp=utc(T2), prompt="", ballots=(ballot,)),
+          exchange(timestamp=utc(DAWN), prompt="d"),
+        ],
+        "mister-person": [exchange(timestamp=utc(T1), prompt="b")],
+      },
+    )
+    main = page[page.index("<main>") : page.index("</main>")]
+    self.assertEqual(
+      re.findall(r'<article [^>]*id="([^"]*)"[^>]*>\n<header><a class="anchor number" href="#([^"]*)">([^<]*)</a>\n', main),
+      [("p1", "p1", "1"), ("p2", "p2", "2"), ("p3", "p3", "3"), ("p4", "p4", "4")],
+    )
+    self.assertEqual(main.count("number"), 4)
+    self.assertIn('<p class="deck">4 prompts · ', main)
+    many = [exchange(timestamp=utc(T0) + dt.timedelta(seconds=i), prompt=str(i)) for i in range(1000)]
+    page = ace.render(self.repo, {LOGIN: many})
+    self.assertEqual(
+      re.findall(r'<a class="anchor number" href="#p(\d+)">(\d+)</a>', page),
+      [(str(i), str(i)) for i in range(1, 1001)],
+    )
+    self.assertIn('<p class="deck">1000 prompts · ', page)
+
+  def test_page_without_numbers_still_credits_every_row(self):
+    # Replicata: a page, and the same page with its numbers cut out, as
+    # 2026.11.30-a wrote it. Expectata: both credit the same rows, so a
+    # page either release wrote is checked against the ledgers by the
+    # other. Resultata (2026.11.30-a): no number to cut.
+    page = ace.render(
+      self.repo,
+      {"dreeves": [exchange(prompt="a")], "mister-person": [exchange(timestamp=utc(T1), prompt="b")]},
+    )
+    bare, cut = re.subn(r'<a class="anchor number" href="#p\d+">\d+</a>\n', "", page)
+    self.assertEqual(cut, 2)
+    credits = [("claude", "dreeves", "2026-03-01T10:00:00+00:00"), ("claude", "mister-person", "2026-03-01T10:05:00+00:00")]
+    self.assertEqual(ace.CREDIT.findall(page), credits)
+    self.assertEqual(ace.CREDIT.findall(bare), credits)
+
+  def test_number_hangs_in_the_gutter_beside_the_stripe(self):
+    # Replicata: the stylesheet. Expectata: the number leaves the
+    # header's row and hangs in the gutter (position: absolute, off the
+    # header, which is position: relative), its right edge .55rem left
+    # of the stripe however many digits it has: past the header's whole
+    # width, the exchange's padding (1rem) and the stripe itself (2px).
+    # It is set beside the label as the label is, in the human's serif
+    # at the label's size and line height, so the two share a baseline,
+    # in old-style figures (the height of small capitals) all of one
+    # width. It wears the quiet ink, and the underline under the
+    # pointer, of every a.anchor in a header, the time's among them: its
+    # own rule sets neither. Resultata (2026.11.30-a): no number.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    number, label = rule(".exchange > header a.number"), rule(".speaker")
+    for declaration in (
+      "\n  position: absolute;\n", "\n  right: calc(100% + 1rem + 2px + .55rem);\n", "\n  font-family: var(--serif);\n",
+      "\n  font-variant-numeric: oldstyle-nums tabular-nums;\n",
+    ):
+      self.assertIn(declaration, number)
+    for shared in (r"\n  font-size: [^;]+;\n", r"\n  line-height: [^;]+;\n"):
+      self.assertEqual(re.findall(shared, number), re.findall(shared, label))
+      self.assertEqual(len(re.findall(shared, number)), 1)
+    for borrowed in ("color", "decoration"):
+      self.assertNotIn(borrowed, number)
+    self.assertIn("\n  position: relative;\n", rule(".exchange > header"))
+    for declaration in (" border-left: 2px solid var(--provider); ", " padding-left: 1rem; "):
+      self.assertIn(declaration, rule(".exchange"))
+
+  def test_gutter_holds_a_four_digit_number_beside_the_rail_at_every_width(self):
+    # Replicata: the stylesheet, on screens from 320px wide to 54rem,
+    # with a 17px scrollbar and with none. Expectata: the text column is
+    # centered, but its left margin, the gutter the numbers hang in,
+    # never closes up under 3rem (--gutter, which wider screens widen);
+    # and the rail's bar, at whatever width it has there, leaves room in
+    # the gutter for a number's gap and four digits (each under .56 of
+    # its size). The right margin grows with the window, from 1.25rem.
+    # Print, which drops the rail, keeps the gutter.
+    # Resultata (2026.11.30-a): a gutter of 1.25rem on a phone and none
+    # in print, and a bar up to 32px wide.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    for declaration in (
+      "\n  width: min(calc(100% - var(--gutter) - max(1.25rem, 4%)), var(--measure));\n",
+      "\n  margin: 0 auto 0 max(var(--gutter), calc((100% - var(--measure)) / 2));\n",
+    ):
+      self.assertIn(declaration, rule("main"))
+    self.assertIn("\n  --gutter: 3rem;\n", ace.CSS)
+    self.assertIn("\n  --measure: 44rem;\n", ace.CSS)
+    number = rule(".exchange > header a.number")
+    size = 16 * float(re.search(r"\n  font-size: ([.\d]+)rem;\n", number).group(1))
+    gap = 16 * float(re.search(r"\+ ([.\d]+)rem\);\n", number).group(1))
+    narrowest, off, widest = map(int, re.search(
+      r"\n  width: clamp\((\d+)px, calc\(\(100vw - var\(--measure\)\) / 2 - (\d+)px\), (\d+)px\);\n",
+      rule("#progress .progress-bar"),
+    ).groups())
+    for width in range(320, 54 * 16):
+      for scrollbar in (0, 17):
+        gutter = max(3 * 16, (width - scrollbar - 44 * 16) / 2)
+        bar = min(max(narrowest, (width - 44 * 16) / 2 - off), widest)
+        self.assertLessEqual(bar + 4 * 0.56 * size + gap, gutter, (width, scrollbar))
+    printed = ace.CSS[ace.CSS.index("\n@media print {") :]
+    self.assertIn("\n  main { width: auto; margin: 0 0 0 var(--gutter); padding: 0; }\n", printed)
+
+  def test_number_keeps_its_place_when_the_header_hangs_in_the_margin(self):
+    # Replicata: the stylesheet, on a screen at least 54rem wide, where
+    # the header leaves the column and ends 1.6rem left of the stripe's
+    # inner edge. Expectata: the number stays where narrower screens put
+    # it, .55rem left of the stripe (outside the header's box by what
+    # that leaves of the 1.6rem), taking the label's line height there,
+    # the prompt's 1.62; and the label and the time make room on their
+    # right for four digits and a space, and stand down so that the
+    # label, smaller than the prompt, shares its first line's baseline.
+    # Resultata (2026.11.30-a): no number.
+    wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 54rem) {") :]
+    wide = wide[: wide.index("\n}\n")]
+    self.assertIn("\n  .exchange > header a.number { right: calc(.55rem + 2px - 1.6rem); line-height: 1.62; }", wide)
+    self.assertRegex(wide, r"\n  \.exchange > header \{ padding: [.\d]+rem 1\.75rem 0 0; \}")
 
   def test_display_names_are_the_approved_table(self):
     # Replicata: the display table, an expedient stand-in for names
@@ -4932,10 +5068,10 @@ class RenderQuals(Fixture):
     # Expectata: the diffstat closes the exchange's meta line, the
     # agent's line under the prompt, and the stylesheet keeps it a flex
     # item that never shrinks (flex: none); a prompt that touched no
-    # code has none, its header holding the label and the time as
-    # every header does. Nothing on the page floats any more, so nothing
-    # clears (a ballot opening the exchange sits under the label with
-    # its own small margin). Resultata (v6.0.0): the diffstat floated
+    # code has none, its header holding the number, the label and the
+    # time as every header does. Nothing on the page floats any more, so
+    # nothing clears (a ballot opening the exchange sits under the label
+    # with its own small margin). Resultata (v6.0.0): the diffstat floated
     # right of the prompt's first lines, and three rules cleared it.
     # Resultata (2026.11.13-b): the diffstat closed the header row,
     # beside the human's name and apart from the agent's other numbers.
@@ -4946,7 +5082,7 @@ class RenderQuals(Fixture):
     )
     page = ace.render(self.repo, {LOGIN: [exchange()]})
     self.assertIn(
-      '<header><p class="speaker">dreev</p>'
+      '<header><a class="anchor number" href="#p1">1</a>\n<p class="speaker">dreev</p>'
       '\n<a class="anchor" href="#p1" title="2026-03-01 Sunday 10:00:00 UTC">'
       '<time datetime="2026-03-01T10:00:00+00:00">10:00</time></a></header>'
       '\n<pre class="prompt">p</pre>',
@@ -4960,21 +5096,28 @@ class RenderQuals(Fixture):
     self.assertNotIn("clear", ace.CSS)
     self.assertIn("\n.exchange > header + .ballot { margin-top: .3rem; }\n", ace.CSS)
 
-  def test_stylesheet_has_one_palette_and_three_conditions(self):
+  def test_stylesheet_has_one_palette_and_two_conditions(self):
     # Replicata: the stylesheet, and a page. Expectata: one palette, so
     # the page looks the same whatever theme the viewer's system asks
     # for: no prefers-color-scheme query, no color-scheme declaration
     # in the stylesheet or the head, and each color defined once for
     # the screen. The stylesheet's conditions, each of them a branch,
-    # are these three and no other: the rail's day marks leave below
-    # 54rem, the header hangs in the margin from 70rem, and print.
+    # are these two and no other: a screen at least 54rem wide, on which
+    # the header hangs in the margin and the rail's day marks show, and
+    # print.
     # Resultata (2026.11.14-a): a second, dark palette under
     # @media (prefers-color-scheme: dark), a branch dreeves ruled out
     # (2026-11-14: "i don't want dark mode. that's an if-statement").
+    # Resultata (2026.11.30-a): two widths, 54rem for the day marks and
+    # 70rem for the header, so three layouts on screen.
     self.assertEqual(
       re.findall(r"@[a-z-]+[^{;]*\{", ace.CSS),
-      ["@media (max-width: 54rem) {", "@media screen and (min-width: 70rem) {", "@media print {"],
+      ["@media screen and (min-width: 54rem) {", "@media print {"],
     )
+    wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 54rem) {") :]
+    self.assertIn("\n  #progress .daymark { display: flex; }\n", wide[: wide.index("\n}\n")])
+    daymark = ace.CSS[ace.CSS.index("\n#progress .daymark {") :]
+    self.assertIn("\n  display: none;\n", daymark[: daymark.index("}")])
     self.assertNotIn("color-scheme", ace.render(self.repo, {LOGIN: [exchange()]}))
     screen = ace.CSS[: ace.CSS.index("\n@media print {")]
     tokens = re.findall(r"\n\s+(--[a-z-]+):", screen)
@@ -5026,11 +5169,210 @@ class RenderQuals(Fixture):
     for restyling in ("machine", "--m-", "pre.code"):
       self.assertNotIn(restyling, printed)
 
+  def test_metadata_is_set_in_the_system_face(self):
+    # Replicata: the stylesheet's sans stack, as Chrome 158 on macOS
+    # reads it: it knows neither ui-sans-serif nor -apple-system (asked
+    # over the DevTools protocol on 2026-11-30). Expectata: the stack
+    # opens with system-ui, the name every browser knows the system's
+    # own face by. Resultata (2026.11.30-a): 'ui-sans-serif,
+    # -apple-system, "Segoe UI", sans-serif', so there every date, time,
+    # agent and count was set in Helvetica.
+    self.assertIn("\n  --sans: system-ui, sans-serif;\n", ace.CSS)
+
+  def test_code_in_a_reply_keeps_the_slips_face(self):
+    # Replicata: a reply holding code, inline and in a block, in a
+    # browser, whose own stylesheet sets every code element and every
+    # pre element in its default monospace face. Expectata: code in a
+    # reply inherits the slip's face, and so does the pre that holds a
+    # block of it. Resultata (2026.11.30-a): Courier, in Chrome on
+    # macOS, amid the slip's Menlo.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    self.assertIn(" font-family: inherit; ", rule(".reply code"))
+    self.assertIn("\n  font-family: inherit;\n", rule(".reply pre.code"))
+
+  def test_quiet_inks_read_on_the_page(self):
+    # Replicata: the stylesheet. Expectata: the quiet inks, faint
+    # (numbers, times, the meta line), muted (labels, agents, the deck)
+    # and accent (dates), all read at 4.5:1 or better on the page, which
+    # is what WCAG asks of small text; muted reads a step over faint;
+    # and the human's ink reads at over twice what any of them does, so
+    # the metadata stays quiet by its size and ink both. Resultata
+    # (2026.11.30-a): faint at 2.62:1, accent at 3.36:1.
+    token = lambda name: re.search(rf"\n\s+{name}: (#[0-9a-f]{{6}});", ace.CSS).group(1)
+    reads = lambda name: contrast(token(name), token("--bg"))
+    for name in ("--faint", "--muted", "--accent"):
+      self.assertGreaterEqual(reads(name), 4.5)
+      self.assertGreater(reads("--ink"), 2 * reads(name))
+    self.assertGreater(reads("--muted"), reads("--faint") + 1)
+
+  def test_prompts_are_the_largest_text_in_the_dialog(self):
+    # Replicata: the stylesheet. Expectata: nothing in the dialog is set
+    # larger than the prompts: the dates match them, in the same serif,
+    # and labels, numbers, times, meta lines, ballots and replies are
+    # smaller, the meta line by over a third. At 1.1875rem a line of the
+    # 44rem column holds about 81 characters. Resultata (2026.11.30-a):
+    # 1.06rem, about 91 characters a line, the label as large.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    size = lambda selector: float(re.search(r"font-size: ([.\d]+)rem;", rule(selector)).group(1))
+    least, most = map(float, re.search(r"\n  --prompt-size: clamp\(([.\d]+)rem, [^;]+, ([.\d]+)rem\);\n", ace.CSS).groups())
+    self.assertEqual((least, most), (1.0625, 1.1875))
+    self.assertIn("\n  font-size: var(--prompt-size);\n", rule("pre.prompt"))
+    self.assertIn(" font-size: var(--prompt-size); ", rule(".day time"))
+    self.assertIn(" font-family: var(--serif); ", rule(".day time"))
+    for selector in (".speaker", ".exchange > header a.number", ".exchange > header a.anchor", "summary", ".ballot", ".reply"):
+      self.assertLess(size(selector), least)
+    self.assertLess(size("summary"), most * 2 / 3)
+
+  def test_prompts_shrink_with_the_window_and_not_in_the_margin_layout(self):
+    # Replicata: the stylesheet, on screens from 320px wide up.
+    # Expectata: the prompts' size follows the window's width, with no
+    # condition: 17px on a narrow phone, 17.2px in a window 390px wide,
+    # whose line then holds about 40 characters, and the full 19px in
+    # every window wide enough (54rem) to hang the header in the margin,
+    # where the label's place is reckoned from that size. Resultata
+    # (2026.11.30-a): one size at every width; at 19px a line at 390px
+    # held 36 characters, fewer than on 34 of 36 sites measured there
+    # (2026-12-01: median 47).
+    least, base, slope, most = map(float, re.search(
+      r"\n  --prompt-size: clamp\(([.\d]+)rem, ([.\d]+)rem \+ ([.\d]+)vw, ([.\d]+)rem\);\n", ace.CSS
+    ).groups())
+    size = lambda width: min(max(16 * least, 16 * base + slope * width / 100), 16 * most)
+    self.assertEqual(size(320), 17)
+    self.assertAlmostEqual(size(390), 17.24)
+    for width in range(54 * 16, 4000):
+      self.assertEqual(size(width), 19)
+    sizes = [size(width) for width in range(320, 54 * 16 + 1)]
+    self.assertEqual(sizes, sorted(sizes))
+
+  def test_no_text_is_set_under_twelve_pixels(self):
+    # Replicata: the stylesheet, every size it sets, an em taken of the
+    # smallest size the rest of the stylesheet sets in a slip. Expectata:
+    # none is under 12px, the smallest text of three design systems
+    # (Carbon's label-01, Primer's caption, Atlassian's body.small) and
+    # of 27 changelogs that hang a date beside each entry, as this page
+    # does its times (measured 2026-12-01: 12px to 16px). Resultata
+    # (2026.11.30-a): times, meta lines, zones and the generator's line
+    # at 10.9px, the rail's labels at 10.4px.
+    rems = [float(size) for size in re.findall(r"font-size: ([.\d]+)rem;", ace.CSS)]
+    ems = [float(size) for size in re.findall(r"font-size: ([.\d]+)em;", ace.CSS)]
+    others = set(re.findall(r"font-size: ([^;]+);", ace.CSS)) - set(re.findall(r"font-size: ([.\d]+r?em);", ace.CSS))
+    self.assertEqual(others, {"17px", "clamp(2.2rem, 7vw, 3.6rem)", "var(--prompt-size)"})
+    self.assertGreaterEqual(min(rems) * 16, 12)
+    self.assertEqual(min(rems), 0.75)
+    reply = float(re.search(r"\n\.reply \{[^}]*font-size: ([.\d]+)rem;", ace.CSS).group(1))
+    self.assertGreaterEqual(min(ems) * reply * 16, 12)
+
+  def test_only_small_capitals_are_tracked(self):
+    # Replicata: the stylesheet. Expectata: space is added between
+    # letters in the label alone, whose lowercase is set as small
+    # capitals, and taken out of the title alone, which is large;
+    # everything else keeps its face's own spacing, as 21 of the 21
+    # changelogs do whose hung dates are in lowercase (measured
+    # 2026-12-01, none past .02em). Resultata (2026.11.30-a): .05em in
+    # the meta lines and the times, and .02em to .06em in four other
+    # rules, to prop up type too small to read without it.
+    tracked = re.findall(r"\n([^\n{]+) \{[^}]*letter-spacing: ([^;]+);", ace.CSS)
+    self.assertEqual(tracked, [("h1", "-0.02em"), (".speaker", ".06em")])
+    self.assertEqual(ace.CSS.count("letter-spacing"), 2)
+    speaker = ace.CSS[ace.CSS.index("\n.speaker {") :].split("}")[0]
+    self.assertIn("\n  font-variant-caps: small-caps;\n", speaker)
+
+  def test_a_prompt_does_not_end_on_a_word_alone(self):
+    # Replicata: prompts of two lines and more, on 28 real pages in a
+    # window 990px wide. Expectata: the browser breaks a prompt's lines
+    # with its last ones in mind (text-wrap: pretty), without adding a
+    # line. Resultata (2026.11.30-a): 9% of their paragraphs ended on a
+    # line under 70px wide, a word alone; with it, 2.5% do.
+    rule = ace.CSS[ace.CSS.index("\npre.prompt {") :].split("}")[0]
+    self.assertIn("\n  text-wrap: pretty;\n", rule)
+    self.assertLess(rule.index("white-space: pre-wrap;"), rule.index("text-wrap: pretty;"))
+
+  def test_following_a_link_to_a_prompt_moves_nothing(self):
+    # Replicata: the stylesheet, for the exchange whose number or time
+    # was followed (:target). Expectata: it is told by a wash of color
+    # and nothing else, so it keeps its place and its stripe stays
+    # straight; and the jump stops a little short of it, so it does not
+    # sit against the window's edge. Resultata (2026.11.30-a): padding,
+    # margins and rounded corners, so the exchange grew, the page under
+    # it moved, and the stripe bent.
+    (target,) = re.findall(r"\n\.exchange:target \{([^}]*)\}", ace.CSS)
+    self.assertEqual(re.findall(r"(?:^|;)\s*([a-z-]+):", target), ["background"])
+    rule = ace.CSS[ace.CSS.index("\n.exchange {") :].split("}")[0]
+    self.assertIn(" scroll-margin-top: 1.6rem; ", rule)
+
+  def test_rail_is_slim_and_its_ticks_are_quiet(self):
+    # Replicata: the stylesheet, and a dialog of many days. Expectata:
+    # the rail keeps Asterisk's proportions (a 32px bar, 46px ticks) at
+    # a quarter of their size: a bar 8px wide, ceding to the numbers as
+    # the window narrows, down to the top stripe's 4px, and ticks drawn
+    # 12px wide. A tick's box, the pointer's target, keeps Asterisk's
+    # 46px. The ticks are drawn in the human's ink thinned, not at its
+    # full strength. A day's label stands .5rem past its tick as drawn
+    # and ends inside the narrowest gutter that shows it, a Wednesday's,
+    # the widest, being 155.7px wide in Chrome and in WebKit on macOS,
+    # so it covers no text. Resultata
+    # (2026.11.30-a): Asterisk's sizes, and ticks in the human's full
+    # ink, so a dialog of dozens of days ran a barcode down the window's
+    # edge, darker than anything but the prompts, and the bar was the
+    # loudest thing on the page.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    self.assertRegex(rule("#progress .progress-bar"), r"\n  width: clamp\(4px, [^;]+, 8px\);\n")
+    self.assertIn("\n  border-top: 4px solid var(--stripe);\n", rule("body"))
+    tick = rule("#progress .tick")
+    self.assertIn("\n  width: 46px;\n", tick)
+    self.assertNotIn("border", tick)
+    self.assertRegex(tick, r"color-mix\(in srgb, var\(--ink\) (\d\d)%, transparent\)[^;]* 12px 1px no-repeat;")
+    self.assertIn("\n  margin-left: calc(12px - 46px + .5rem);\n", rule("#progress .text"))
+    least = 16 * float(re.search(r"\n  main \{ --gutter: clamp\(([.\d]+)rem, ", ace.CSS).group(1))
+    self.assertLessEqual(12 + 0.5 * 16 + 155.7, least)
+
+  def test_rail_marks_catch_the_pointer_at_their_ticks_alone(self):
+    # Replicata: a window 990px wide, where a day's mark stands beside a
+    # prompt's number, and the pointer on the number. Expectata: the
+    # number is clicked: a mark catches the pointer at its tick, and the
+    # label after the tick, invisible until then, and the mark's box
+    # that holds them both let it through to the page. Resultata
+    # (2026.11.30-a): the invisible label caught it, to 130px past
+    # the tick, so a click on whatever lay under it, the toggles at the
+    # column's left edge among them, jumped to another day.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    self.assertIn("\n  pointer-events: none;\n", rule("#progress .daymark"))
+    self.assertIn("\n  pointer-events: auto;\n", rule("#progress .tick"))
+    self.assertEqual(ace.CSS.count("pointer-events:"), 2)
+
+  def test_toggle_triangle_is_drawn_by_the_stylesheet(self):
+    # Replicata: the stylesheet. Expectata: the triangle of every toggle
+    # is a shape the stylesheet draws, as tall as the chip beside it and
+    # standing on the text's baseline as the chip does, the same in
+    # every browser and in both kinds of toggle; print leaves it out.
+    # Resultata (2026.11.30-a): the character ▸, which falls to whatever
+    # face holds it, smaller in the meta line than in a ballot.
+    rule = ace.CSS[ace.CSS.index("\nsummary::before {") :].split("}")[0]
+    for declaration in (
+      '\n  content: "";\n', "\n  flex: none;\n", "\n  height: 8px;\n", "\n  clip-path: polygon(0 0, 100% 50%, 0 100%);\n",
+    ):
+      self.assertIn(declaration, rule)
+    self.assertNotIn("▸", ace.CSS)
+    printed = ace.CSS[ace.CSS.index("\n@media print {") :]
+    self.assertIn("\n  summary::before { content: none; }\n", printed)
+
+  def test_expand_controls_stand_next_to_the_dialog(self):
+    # Replicata: a page. Expectata: the controls that open and close
+    # every disclosure end the masthead, after the minimap, against the
+    # dialog they act on. Resultata (2026.11.30-a): above the minimap,
+    # among the lines that say what the page is.
+    page = ace.render(self.repo, {LOGIN: [exchange()]})
+    masthead = page[page.index('<header class="masthead">') : page.index("<h2 ")]
+    self.assertLess(masthead.index("</svg>"), masthead.index('<p class="controls">'))
+    self.assertRegex(masthead, r'<p class="controls">[^\n]*</p>\n</header>\n$')
+
   def test_wide_screens_hang_the_header_in_the_left_margin(self):
-    # Replicata: the stylesheet. Expectata: on a screen at least 70rem
-    # wide (the 44rem column and, beside it, an 8rem header, its 1.6rem
-    # gap and the rail's 46px day ticks, with a 17px scrollbar to
-    # spare), each exchange's header, the speaker
+    # Replicata: the stylesheet. Expectata: on a screen at least 54rem
+    # wide, the gutter widens to a fifth of the window, between 11rem and
+    # 12.5rem, which at every width holds an 8rem header and its 1.6rem
+    # gap beside the rail's day ticks as drawn, with a 17px scrollbar
+    # and with none, the column ceding what
+    # width the window lacks; and each exchange's header, the speaker
     # label with the time under it, leaves the column and hangs to its
     # left, right-aligned, the label on the prompt's first line (it
     # takes the prompt's line height, 1.62); the rule is for screens, so
@@ -5038,11 +5380,20 @@ class RenderQuals(Fixture):
     # the prompt. Resultata (2026.11.13-b): the label took a row of its
     # own above every prompt at every width, 11.5% to 14% of the
     # collapsed height of six real pages, beside empty margins.
-    self.assertEqual(ace.CSS.count("@media screen and (min-width: 70rem) {"), 1)
-    wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 70rem) {") :]
+    # Resultata (2026.11.30-a): it still did under 70rem, the width at
+    # which a centered column has that room beside it.
+    self.assertEqual(ace.CSS.count("@media screen and (min-width: 54rem) {"), 1)
+    wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 54rem) {") :]
     wide = wide[: wide.index("\n}\n")]
+    self.assertIn("\n  main { --gutter: clamp(11rem, 20%, 12.5rem); }\n", wide)
     tick = ace.CSS[ace.CSS.index("\n#progress .tick {") :]
-    self.assertIn("\n  width: 46px;\n", tick[: tick.index("}")])
+    tick = tick[: tick.index("}")]
+    self.assertIn("\n  width: 46px;\n", tick)
+    drawn = int(re.search(r" (\d+)px 1px no-repeat;", tick).group(1))
+    for width in range(54 * 16, 2000):
+      for scrollbar in (0, 17):
+        gutter = min(max(11 * 16, 0.2 * (width - scrollbar)), 12.5 * 16)
+        self.assertGreaterEqual(gutter, (8 + 1.6) * 16 + drawn)
     for rule in (
       "\n  .exchange { position: relative; }\n",
       "\n  .exchange > header {\n    position: absolute;\n    right: calc(100% + 1.6rem);\n    width: 8rem;\n"
@@ -5056,24 +5407,49 @@ class RenderQuals(Fixture):
     printed = ace.CSS[ace.CSS.index("\n@media print {") :]
     self.assertNotIn("header", printed[: printed.index("\n}\n")])
 
+  def test_the_margins_two_lines_stand_on_the_texts_baselines(self):
+    # Replicata: the stylesheet, on a screen at least 54rem wide, and a
+    # prompt of one line. Expectata: the time is lowered (.6rem) onto the
+    # baseline a line under the label's, which is the prompt's second
+    # line's, and the meta line's under a prompt of one line: they agree
+    # within .1px in Chrome 158 and in WebKit on macOS, 52.7px and 52.8px
+    # under the exchange's top. So lowered, the header is no taller than
+    # the shortest exchange, and reaches into no other. Resultata
+    # (2026.11.30-a): the time 9.7px higher, on no line's baseline.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    rems = lambda name, declarations: float(re.search(rf"[\s{{]{name}: ([.\d]+)rem[;\s]", declarations).group(1))
+    wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 54rem) {") :]
+    wide = wide[: wide.index("\n}\n")]
+    self.assertIn("\n  .exchange > header { padding: .3rem 1.75rem 0 0; }\n", wide)
+    self.assertIn("\n  .speaker + .anchor { margin-top: .6rem; }", wide)
+    self.assertIn("\n  line-height: 1.6;\n", rule("body"))
+    self.assertIn("\ndetails { margin: .5rem 0 0; }\n", ace.CSS)
+    header = 0.3 + 1.62 * rems("font-size", rule(".speaker")) + 0.6 + 1.6 * rems("font-size", rule(".exchange > header a.anchor"))
+    shortest = 1.62 * 1.1875 + 0.5 + 1.6 * rems("font-size", rule("summary"))
+    self.assertLessEqual(header, shortest)
+    self.assertGreater(header, shortest - 0.02)
+
   def test_header_time_wears_the_meta_lines_quiet_ink(self):
     # Replicata: the stylesheet. Expectata: the time in the exchange's
     # header is set as the meta line is, in its faint ink, sans face,
-    # size, tracking and tabular figures, so it stays as quiet beside
+    # size and tabular figures, so it stays as quiet beside
     # the label as it was in the meta line; it never shrinks under a
     # long label (flex: none), and it is underlined only under the
     # pointer. Resultata (2026.11.13-b): no rule for a header's time,
     # which would take the label's serif at the prompt's size.
+    # Resultata (2026.11.30-a): .68rem (10.9px), tracked .05em.
     rule = ace.CSS[ace.CSS.index("\n.exchange > header a.anchor {") :]
     rule = rule[: rule.index("}")]
     meta = ace.CSS[ace.CSS.index("\nsummary {") :]
     meta = meta[: meta.index("}")]
     for declaration in (
-      "\n  color: var(--faint);\n", "\n  font-family: var(--sans);\n", "\n  font-size: .68rem;\n",
-      "\n  letter-spacing: .05em;\n", "\n  font-variant-numeric: tabular-nums;\n",
+      "\n  color: var(--faint);\n", "\n  font-family: var(--sans);\n", "\n  font-size: .75rem;\n",
+      "\n  font-variant-numeric: tabular-nums;\n",
     ):
       self.assertIn(declaration, rule)
       self.assertIn(declaration, meta)
+    for rules in (rule, meta):
+      self.assertNotIn("letter-spacing", rules)
     self.assertIn("\n  flex: none;\n", rule)
     self.assertIn("\n  text-decoration: none;\n", rule)
     self.assertIn("\n.exchange > header a.anchor:hover { text-decoration: underline; }\n", ace.CSS)
@@ -5082,20 +5458,25 @@ class RenderQuals(Fixture):
   def test_meta_line_spans_the_column_with_its_numbers_at_the_far_end(self):
     # Replicata: the stylesheet. Expectata: the meta line is a flex row
     # as wide as the column (display: flex, no width of its own), so the
-    # whole row under the prompt toggles the reply; the first of the
-    # agent's numbers, the working time, or the diffstat where no
-    # working time shows, takes the free space on its left, so the
-    # numbers sit at the row's far end. Resultata (2026.11.13-b): the
+    # whole row under the prompt toggles the reply; the
+    # agent's numbers, the working time and the diffstat, sit at the far
+    # end of whatever row they land on: the working time takes a row's
+    # free space on its left, all but a ten-thousandth of it, so a
+    # diffstat beside it follows it, and a diffstat takes the whole of a
+    # row it shares with no working time. Resultata (2026.11.13-b): the
     # line was only as wide as its text (inline-flex, fit-content), the
     # working time followed the effort, and the diffstat sat in the
-    # header beside the human's name.
+    # header beside the human's name. Resultata (2026.11.30-a): where
+    # the diffstat alone wrapped (21% of the lines of 28 real pages on a
+    # phone, 13% in a window 709px wide) it stood at its row's near end,
+    # under numbers at the far end.
     rule = ace.CSS[ace.CSS.index("\nsummary {") :]
     rule = rule[: rule.index("}")]
     self.assertIn("\n  display: flex;\n", rule)
     self.assertNotIn("width", rule)
     self.assertIn(
-      "\nsummary > .elapsed, summary > .diffstat { margin-left: auto; }"
-      "\nsummary > .elapsed + .diffstat { margin-left: 0; }\n",
+      "\nsummary > .elapsed { flex-grow: 9999; text-align: right; }"
+      "\nsummary > .diffstat { flex-grow: 1; justify-content: flex-end; }\n",
       ace.CSS,
     )
 
@@ -5301,7 +5682,7 @@ class RenderQuals(Fixture):
       self.assertEqual(
         article[: article.index("<details>")],
         '<article class="exchange claude" id="p1" data-login="dreeves">'
-        '\n<header><p class="speaker">dreev</p>'
+        '\n<header><a class="anchor number" href="#p1">1</a>\n<p class="speaker">dreev</p>'
         '\n<a class="anchor" href="#p1" title="2026-03-01 Sunday 10:00:00 UTC">'
         '<time datetime="2026-03-01T10:00:00+00:00">10:00</time></a></header>'
         '\n<details class="ballot machine">'
@@ -7526,7 +7907,7 @@ class CliQuals(Fixture):
     self.assertEqual((other.stat().st_ino, other.read_bytes()), before)
     self.assertEqual(
       re.findall(
-        r'data-login="([a-z-]+)">\n<header><p class="speaker">(\w+)</p>.*?<pre class="prompt">([a-z ]+)</pre>',
+        r'data-login="([a-z-]+)">\n<header><a class="anchor number" href="#p\d">\d</a>\n<p class="speaker">(\w+)</p>.*?<pre class="prompt">([a-z ]+)</pre>',
         page,
         re.DOTALL,
       ),
@@ -8628,7 +9009,7 @@ class CliQuals(Fixture):
     for page in (folded, rerun):
       self.assertEqual(
         re.findall(
-          r'data-login="([a-z-]+)">\n<header><p class="speaker">(\w+)</p>.*?<pre class="prompt">([a-z ]+)</pre>',
+          r'data-login="([a-z-]+)">\n<header><a class="anchor number" href="#p\d">\d</a>\n<p class="speaker">(\w+)</p>.*?<pre class="prompt">([a-z ]+)</pre>',
           page,
           re.DOTALL,
         ),

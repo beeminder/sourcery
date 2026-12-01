@@ -3,10 +3,10 @@
 
 Reads the local transcript stores of five coding agents and produces a
 single self-contained HTML document, ordered by timestamp. The human's
-prompts are the only text visible by default, each under a label naming
-the human who typed it, and when; everything machine-generated is collapsed
-behind a quiet disclosure line that names the agent and model. Supported
-stores:
+prompts are the only text visible by default, each numbered and under a
+label naming the human who typed it, and when; everything machine-generated
+is collapsed behind a quiet disclosure line that names the agent and model.
+Supported stores:
 
 - Claude Code:  ~/.claude/projects/**/*.jsonl
 - Codex:        ~/.codex/{sessions,archived_sessions}/**/*.jsonl{,.zst}
@@ -91,7 +91,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.11.30-a"
+VERSION = "2026.12.01-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in
@@ -4096,11 +4096,11 @@ def markdown_html(text: str) -> str:
 
 
 # The whole design brief: with nothing expanded, the page is the human's
-# prompts and almost nothing else. Prompts get full ink and a reading face;
-# day markers, the prompt's time and the disclosure line (agent, model) are
-# set small and faint; machine-written words always sit on a slip of their own, in
-# monospace and green ink, and all of
-# them sit inside a closed <details>, with no exception. A ballot is a
+# prompts and almost nothing else. Prompts get full ink, a reading face and
+# the largest size in the dialog; their numbers, their times and the
+# disclosure line (agent, model) are set small and faint; machine-written
+# words always sit on a slip of their own, in monospace and green ink, and
+# all of them sit inside a closed <details>, with no exception. A ballot is a
 # disclosure of its own, above the words the human typed in answer:
 # closed, it shows the first line of the agent's question and no more —
 # in green, never mistakable for typing — and the options, the human's
@@ -4112,14 +4112,15 @@ CSS = r"""
    whatever theme the viewer's system asks for (a second palette would be
    a branch). */
 :root {
-  --bg: #faf0d8;
+  --bg: #fbf4e2;
   --ink: #1c1508;
-  --muted: #77673f;
-  --faint: #a8945e;
-  --line: #eadbb4;
-  --reply-bg: #f4e9cf;
-  --reply-ink: #4a3f22;
-  --accent: #a97b00;
+  /* The quiet inks, for text beside the human's: muted reads at 6.54:1 on
+     the page, accent at 4.66:1 and faint at 4.57:1, where the human's ink
+     reads at 16.50:1. */
+  --muted: #655630;
+  --faint: #7d6e46;
+  --line: #e8dcbd;
+  --accent: #8f6700;
   --stripe: #ffb300;
   /* Diffstat mark pair, teal for added and red for deleted, validated
      against the page surface (CVD-simulated ΔE >= 10, contrast >= 3:1;
@@ -4140,8 +4141,15 @@ CSS = r"""
   --copilot: #6a2fc2;
   --antigravity: #656902;
   --measure: 44rem;
+  --gutter: 3rem;
+  /* The prompts' type size: 17px on a narrow phone, growing with the
+     window to 19px, which it reaches at 830px and keeps. */
+  --prompt-size: clamp(1.0625rem, .98rem + .4vw, 1.1875rem);
   --serif: "Iowan Old Style", Charter, Georgia, "Times New Roman", serif;
-  --sans: ui-sans-serif, -apple-system, "Segoe UI", sans-serif;
+  /* system-ui is the one name for the system's own face that every
+     browser knows; Chrome knows neither ui-sans-serif nor
+     -apple-system. */
+  --sans: system-ui, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; }
@@ -4156,44 +4164,41 @@ body {
   line-height: 1.6;
   text-rendering: optimizeLegibility;
 }
+/* The text column, centered. Its left margin, the gutter the prompts'
+   numbers hang in, never closes up under --gutter: room, on a phone, for
+   four digits beside the rail. Its right margin grows with the window. */
 main {
-  width: min(calc(100% - 2.5rem), var(--measure));
-  margin: 0 auto;
-  padding: 5rem 0 8rem;
+  width: min(calc(100% - var(--gutter) - max(1.25rem, 4%)), var(--measure));
+  margin: 0 auto 0 max(var(--gutter), calc((100% - var(--measure)) / 2));
+  padding: 4rem 0 8rem;
 }
-.masthead { padding-bottom: 2rem; }
 .generator {
-  margin: 0 0 1.1rem;
+  margin: 0 0 .9rem;
   font-family: var(--sans);
-  font-size: .68rem;
-  letter-spacing: .06em;
+  font-size: .75rem;
   color: var(--faint);
 }
 .generator a { color: inherit; text-decoration: none; }
 .generator a:hover { color: var(--accent); text-decoration: underline; }
 h1 {
   margin: 0;
-  font-size: clamp(1.9rem, 5.5vw, 2.9rem);
-  font-weight: 600;
+  font-size: clamp(2.2rem, 7vw, 3.6rem);
+  font-weight: 400;
   letter-spacing: -0.02em;
   line-height: 1.1;
 }
 .deck, .repo-path {
-  margin: .6rem 0 0;
-  color: var(--faint);
-  font-family: var(--sans);
-  font-size: .74rem;
-  letter-spacing: .03em;
-  font-variant-numeric: tabular-nums;
+  margin: .7rem 0 0;
+  color: var(--muted);
+  font-variant-numeric: oldstyle-nums;
 }
-.repo-path { font-family: var(--mono); font-size: .7rem; overflow-wrap: anywhere; }
-.repo-path a { color: var(--muted); text-decoration: none; }
+.repo-path { margin-top: 0; overflow-wrap: anywhere; }
+.repo-path a { color: inherit; text-decoration: none; }
 .repo-path a:hover { color: var(--accent); text-decoration: underline; }
 .controls {
-  margin: .9rem 0 0;
+  margin: .6rem 0 0;
   font-family: var(--sans);
-  font-size: .7rem;
-  letter-spacing: .04em;
+  font-size: .75rem;
   color: var(--faint);
 }
 .controls a { color: var(--muted); text-decoration: none; }
@@ -4207,20 +4212,26 @@ h1 {
 .minimap .nil { fill: var(--line); }
 .minimap a:hover .hit { fill: color-mix(in srgb, var(--accent) 20%, transparent); }
 /* The reading-progress rail, the device Asterisk magazine runs down its
-   left margin: a goldenrod column — the top stripe's vertical sibling —
-   fixed to the viewport's left edge, its height the fraction of the page
-   scrolled past, invisible until the reader has actually set off (the
-   script adds .show past 300px of scroll). One tick per day header hangs
-   on the same percent scale, so the bar's tip touches a day's tick at the
-   exact moment that day reaches the top of the viewport; a tick's label
-   appears on hover and clicking it jumps to the day. The bar's width
-   cedes continuously as the viewport narrows toward the text column, and
-   below 54rem the marks leave entirely. */
+   left margin, at a quarter of its size: a goldenrod column — the top stripe's
+   vertical sibling — fixed to the viewport's left edge, its height the
+   fraction of the page scrolled past, invisible until the reader has
+   actually set off (the script adds .show past 300px of scroll). One tick
+   per day header hangs on the same percent scale, so the bar's tip touches
+   a day's tick at the exact moment that day reaches the top of the
+   viewport; a tick's label appears on hover and clicking it jumps to the
+   day. The bar's width cedes continuously as the viewport narrows toward
+   the numbers in the gutter, down to the top stripe's, and the marks show
+   on wide screens alone (see the one width condition, below). A tick is
+   drawn 12px wide, in the human's ink
+   thinned, so that the many days of a long dialog do not read as a
+   barcode; its box, the pointer's target, is Asterisk's own 46px. Nothing
+   else of a mark catches the pointer: the label, which stands just past
+   the tick as drawn, lies invisible over the gutter. */
 #progress .progress-bar {
   position: fixed;
   top: 0;
   left: 0;
-  width: clamp(6px, calc((100vw - var(--measure)) / 2 - 12px), 32px);
+  width: clamp(4px, calc((100vw - var(--measure)) / 2 - 54px), 8px);
   height: 0;
   opacity: 0;
   background: var(--stripe);
@@ -4231,24 +4242,25 @@ h1 {
   position: fixed;
   left: 0;
   z-index: 11;
-  display: flex;
+  display: none;
   margin-top: -12px;
   color: var(--muted);
   font-family: var(--sans);
-  font-size: .65rem;
-  letter-spacing: .04em;
+  font-size: .75rem;
   font-variant-numeric: tabular-nums;
   text-decoration: none;
   transform: translateX(-100%);
   transition: transform .2s ease;
+  pointer-events: none;
 }
 #progress .tick {
+  pointer-events: auto;
   width: 46px;
   height: 12px;
-  border-bottom: 1px solid var(--ink);
+  background: linear-gradient(color-mix(in srgb, var(--ink) 38%, transparent) 0 0) 0 100% / 12px 1px no-repeat;
 }
 #progress .text {
-  margin-left: .5rem;
+  margin-left: calc(12px - 46px + .5rem);
   padding: .1rem .4rem;
   border: 1px solid var(--line);
   border-radius: .3rem;
@@ -4259,16 +4271,10 @@ h1 {
 #progress .daymark:hover .text { opacity: 1; }
 #progress.show .progress-bar { opacity: 1; }
 #progress.show .daymark { transform: none; }
-@media (max-width: 54rem) {
-  #progress .daymark { display: none; }
-}
 ::selection { background: color-mix(in srgb, var(--accent) 25%, transparent); }
-.exchange:target {
-  background: var(--reply-bg);
-  border-radius: .45rem;
-  padding: 1.1rem 1.25rem;
-  margin: 2.6rem -1.25rem 0;
-}
+/* The exchange whose number or time was followed: a honey wash off its
+   stripe, and nothing that would move it. */
+.exchange:target { background: linear-gradient(to right, color-mix(in srgb, var(--stripe) 22%, var(--bg)), var(--bg)); }
 /* The clock. Every time and date on the page is written in UTC, so the
    file reads the same whoever runs sourcery, and each day header names
    that zone at the far end of its rule (the script swaps in the viewer's
@@ -4280,25 +4286,28 @@ h1 {
   justify-content: space-between;
   align-items: baseline;
   gap: 1rem;
-  margin: 3.8rem 0 0;
-  padding-bottom: .4rem;
-  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  margin: 4.2rem 0 0;
+  padding-bottom: .35rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--stripe) 60%, var(--bg));
   color: var(--accent);
   font-family: var(--sans);
-  font-size: .68rem;
-  font-weight: 600;
-  letter-spacing: .14em;
-  font-variant-numeric: tabular-nums;
+  font-size: .75rem;
+  font-weight: 400;
 }
+/* The date itself is set as the prompts are, in their serif and at their
+   size, told from them by its ink. */
+.day time { font-family: var(--serif); font-size: var(--prompt-size); font-variant-numeric: oldstyle-nums; }
 .day .zone { color: var(--muted); font-weight: 400; }
-.exchange { margin: 2.6rem 0 0; border-left: 3px solid var(--provider); padding-left: 0.85rem; }
+.exchange { margin: 2.4rem 0 0; border-left: 2px solid var(--provider); padding-left: 1rem; scroll-margin-top: 1.6rem; }
+.day + .exchange { margin-top: 1.5rem; }
 .exchange.claude { --provider: var(--claude); }
 .exchange.codex { --provider: var(--codex); }
 .exchange.copilot { --provider: var(--copilot); }
 .exchange.antigravity { --provider: var(--antigravity); }
 .exchange.claudeai { --provider: var(--claude); }
 .exchange.codebuff { --provider: var(--claude); }
-/* The exchange's header: the speaker label — the human's display name
+/* The exchange's header: the prompt's number, hung in the gutter; the
+   speaker label — the human's display name
    set above their turn, the way a play script or an interview transcript
    names whoever speaks next — and across from it, on the label's
    baseline, the prompt's time. The label is in the human's own serif, its
@@ -4306,18 +4315,18 @@ h1 {
    name is data, so its case must survive), in the agent name's ink;
    the meta line no longer repeats the name. */
 .exchange > header {
+  position: relative;
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 1.1rem;
-  margin: 0 0 .1rem;
 }
 .speaker {
   margin: 0;
   color: var(--muted);
-  font-size: 1.06rem;
+  font-size: .9375rem;
   font-variant-caps: small-caps;
-  letter-spacing: .08em;
+  letter-spacing: .06em;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -4328,12 +4337,23 @@ h1 {
   flex: none;
   color: var(--faint);
   font-family: var(--sans);
-  font-size: .68rem;
-  letter-spacing: .05em;
+  font-size: .75rem;
   font-variant-numeric: tabular-nums;
   text-decoration: none;
 }
 .exchange > header a.anchor:hover { text-decoration: underline; }
+/* The prompt's number, the permalink too, hangs in the gutter like a
+   verse's: its right edge the same distance from the stripe whatever its
+   digits, and set to match the label beside it, at its size and on its
+   baseline, in the old-style figures that go with small capitals. */
+.exchange > header a.number {
+  position: absolute;
+  right: calc(100% + 1rem + 2px + .55rem);
+  font-family: var(--serif);
+  font-size: .9375rem;
+  line-height: 1.5;
+  font-variant-numeric: oldstyle-nums tabular-nums;
+}
 /* The prompt's diffstat closes the meta line, with the agent's other
    numbers, never squeezed by the items before it. Numbers
    wear the metadata ink; polarity lives in the blocks (and in the signs and
@@ -4353,9 +4373,10 @@ pre.prompt {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  text-wrap: pretty;
   tab-size: 4;
   font: inherit;
-  font-size: 1.06rem;
+  font-size: var(--prompt-size);
   line-height: 1.62;
 }
 .attachments {
@@ -4370,37 +4391,45 @@ pre.prompt {
   border: 1px solid var(--line);
   border-radius: .3rem;
 }
-details { margin: .55rem 0 0; }
+details { margin: .5rem 0 0; }
 /* The meta line: the agent's line under the prompt, and the reply's
    toggle. It spans the column and holds no link, so a click anywhere on
-   it does the one thing. */
+   it does the one thing. It is set at 12px, the least any text here is
+   set at, and untracked. */
 summary {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: .6rem;
+  gap: .15rem .6rem;
   list-style: none;
   cursor: pointer;
   user-select: none;
   color: var(--faint);
   font-family: var(--sans);
-  font-size: .68rem;
-  letter-spacing: .05em;
+  font-size: .75rem;
   font-variant-numeric: tabular-nums;
 }
 summary::-webkit-details-marker { display: none; }
+/* Every toggle's triangle, drawn rather than typed, so that it is the
+   same in every browser: the chip's height, on the text's baseline. */
 summary::before {
-  content: "▸";
-  color: var(--accent);
-  font-size: .62rem;
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 8px;
+  background: var(--faint);
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
   transition: transform .12s ease;
 }
 details[open] > summary::before { transform: rotate(90deg); }
 summary:hover { color: var(--muted); }
-/* The agent's numbers, the working time then the diffstat, sit at the
-   line's far end: the first of them takes the free space on its left. */
-summary > .elapsed, summary > .diffstat { margin-left: auto; }
-summary > .elapsed + .diffstat { margin-left: 0; }
+/* The agent's numbers, the working time then the diffstat, sit at the far
+   end of whatever row of the line they land on. The working time takes a
+   row's free space on its left, all but a ten-thousandth of it, so the
+   diffstat beside it follows it; a diffstat takes the whole of a row it
+   shares with no working time. */
+summary > .elapsed { flex-grow: 9999; text-align: right; }
+summary > .diffstat { flex-grow: 1; justify-content: flex-end; }
 /* The agent's marks in the meta line: a small square chip wearing the
    provider color (the same hue as the edge stripe) and the agent's name a
    step louder than the rest of the line — promoted ink, never the mark
@@ -4420,28 +4449,28 @@ summary > .elapsed + .diffstat { margin-left: 0; }
    disclosures: .reply hides behind the meta line, and .ballot is a
    disclosure of its own, a slip showing the first line of its question
    until opened.
-   The slip is quiet on purpose: against the page it is 1.06:1, so no
+   The slip is quiet on purpose: against the page it is 1.05:1, so no
    machine container is a dark mass, and the human's ink on the page
-   (15.96:1) outdoes every ink here, so typed words are the darkest text.
-   On the slip the ink reads at 7.15:1; the bright ink, for links and the
-   human's pick, at 8.58:1; the dim ink, for ballot questions, unpicked
-   options and quotations, at 4.89:1. Code sits on a deeper tint of the
-   slip (9% of the ink mixed in), where the ink reads at 6.24:1. */
+   (16.50:1) outdoes every ink here, so typed words are the darkest text.
+   On the slip the ink reads at 7.53:1; the bright ink, for links and the
+   human's pick, at 9.03:1; the dim ink, for ballot questions, unpicked
+   options and quotations, at 5.15:1. Code sits on a deeper tint of the
+   slip, where the ink reads at 6.63:1. */
 .machine {
-  --m-bg: #f4e9cf;
+  --m-bg: #f3f0dc;
   --m-ink: #14572e;
   --m-bright: #0f4a26;
   --m-dim: #3f6e50;
-  --m-line: #8fb39a;
-  --m-code: #e0dcc1;
+  --m-line: #b4c8ac;
+  --m-code: #e4e3c9;
   font-family: var(--mono);
   background: var(--m-bg);
   color: var(--m-ink);
   border: 1px solid var(--m-line);
 }
 .ballot {
-  margin: 1rem 0 .6rem;
-  padding: .65rem .85rem;
+  margin: .9rem 0 .5rem;
+  padding: .5rem .75rem;
   border-radius: .3rem;
   font-size: .8rem;
   line-height: 1.6;
@@ -4452,13 +4481,13 @@ summary > .elapsed + .diffstat { margin-left: 0; }
    and may shrink under its text's width, so a closed ballot shows the
    question's first line, cut with an ellipsis; open, the question reads
    whole, line breaks kept, above the options. */
-.ballot > summary { font: inherit; letter-spacing: inherit; user-select: text; }
+.ballot > summary { font: inherit; user-select: text; }
 .ballot[open] > summary { margin-bottom: .35rem; }
 .ballot-question {
   flex: 1;
   min-width: 0;
   color: var(--m-dim);
-  font-size: .74rem;
+  font-size: .75rem;
   white-space: pre-wrap;
 }
 .ballot:not([open]) .ballot-question { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -4492,7 +4521,7 @@ summary > .elapsed + .diffstat { margin-left: 0; }
   border-left: 2px solid var(--m-line);
   color: var(--m-dim);
 }
-.reply code { font-size: .95em; }
+.reply code { font-family: inherit; font-size: .95em; }
 .reply :not(pre) > code {
   padding: .05em .25em;
   border-radius: .25rem;
@@ -4503,20 +4532,25 @@ summary > .elapsed + .diffstat { margin-left: 0; }
   padding: .9rem 1rem;
   overflow-x: auto;
   white-space: pre;
+  font-family: inherit;
   border-radius: .3rem;
   background: var(--m-code);
 }
 .reply a { color: var(--m-bright); }
 .reply.empty { font-style: italic; color: var(--m-dim); }
-/* On a screen with room beside the column (the column's 44rem and, each
-   side, an 8rem header, its 1.6rem gap and the rail's 46px day ticks,
-   with a 17px scrollbar to spare), the header
+/* The one width condition. On a screen at least 54rem wide, the gutter
+   widens, with the window, to hold the header (8rem, its 1.6rem gap)
+   beside the rail's day ticks, the column ceding what the window lacks
+   and, past that,
+   keeping its place or, where the window has room, its center. The header
    leaves the column and hangs to its left, the way a play script sets
    the speaker's name beside the speech: the label on the prompt's first
    line (it takes the prompt's line height), the time under it. A
    narrower screen, and print, keep the header as the row above the
    prompt. */
-@media screen and (min-width: 70rem) {
+@media screen and (min-width: 54rem) {
+  main { --gutter: clamp(11rem, 20%, 12.5rem); }
+  #progress .daymark { display: flex; }
   .exchange { position: relative; }
   .exchange > header {
     position: absolute;
@@ -4528,15 +4562,23 @@ summary > .elapsed + .diffstat { margin-left: 0; }
     gap: 0;
   }
   .speaker { line-height: 1.62; text-align: right; }
+  /* The number keeps its place beside the stripe, outside the header's
+     box; the label and the time make room for it, and stand down so that
+     the label is on the prompt's baseline. */
+  .exchange > header { padding: .3rem 1.75rem 0 0; }
+  .exchange > header a.number { right: calc(.55rem + 2px - 1.6rem); line-height: 1.62; }
+  /* The time is on the baseline of the prompt's second line, or of the
+     meta line under a prompt of one line. */
+  .speaker + .anchor { margin-top: .6rem; }
 }
 @media print {
-  :root { --bg: white; --ink: black; --faint: #777; --muted: #555; --line: #bbb; --reply-bg: white; --reply-ink: #333; }
+  :root { --bg: white; --ink: black; --faint: #777; --muted: #555; --line: #bbb; }
   #progress { display: none; }
-  main { width: 100%; padding: 0; }
+  main { width: auto; margin: 0 0 0 var(--gutter); padding: 0; }
   .day { break-after: avoid; }
   .exchange { break-inside: avoid; }
   details > .reply { display: block !important; }
-  summary::before { content: ""; }
+  summary::before { content: none; }
 }
 """
 
@@ -4928,7 +4970,8 @@ def render(repo: Path, ledgers: Mapping[str, Sequence[Exchange]], remote: str = 
     time = time_html(number, exchange, at, f' title="{instant_text(at)}"')
     chunks.append(
       f"{credit_tag(number, login, exchange)}"
-      f'\n<header><p class="speaker">{html.escape(display_name(login))}</p>'
+      f'\n<header><a class="anchor number" href="#p{number}">{number}</a>'
+      f'\n<p class="speaker">{html.escape(display_name(login))}</p>'
       f"\n{time}</header>{parts}\n"
       # The disclosure line: what it says of the agent, then the agent's
       # numbers, which end it.
@@ -4985,8 +5028,8 @@ def render(repo: Path, ledgers: Mapping[str, Sequence[Exchange]], remote: str = 
   <h1>{title}</h1>
   <p class="deck">{deck_html}</p>
   <p class="repo-path">{where}</p>
-  <p class="controls"><a href="#" data-omnia="open">expand all</a> · <a href="#" data-omnia="close">collapse all</a></p>
   {minimap(exchanges, instants)}
+  <p class="controls"><a href="#" data-omnia="open">expand all</a> · <a href="#" data-omnia="close">collapse all</a></p>
 </header>
 {body}
 </main>
