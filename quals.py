@@ -4615,6 +4615,77 @@ class RenderQuals(Fixture):
     details_at = page.index("<details>")
     self.assertLess(prompt_at, details_at)
 
+  def test_claude_codes_wrapper_around_a_paste_is_a_mark_and_not_text(self):
+    # Replicata: prompts as Claude Code stores a paste (its 2.1.333 writes
+    # and reads it so): an opening tag with an id of four hex digits alone
+    # on its line, the paste, a closing tag with the same id alone on its
+    # line, a blank line before it and, where more was typed, after it.
+    # Expectata: the page, and the Markdown page, show the paste
+    # character-exact in a span of its own and neither tag, since the human
+    # typed neither and Claude Code shows the human neither. The text reads
+    # the same whether the span is a block or not: one blank line between
+    # the paste and what was typed, the paste's last line break inside the
+    # span; and a prompt that is all paste starts on its first line. Every
+    # other tag of the name is words the human typed or pasted, and is
+    # shown: one with no partner, one of another id, one on a line with
+    # other words, and those inside a paste, even a whole wrapper. Resultata
+    # (2026.12.01-a): the tags shown in the human's ink, in 51 prompts on 28
+    # real pages, and above them, in a prompt that was all paste, an empty
+    # line.
+    wrap = lambda text, id="54d9": f'<pasted_content id="{id}">\n{text}\n</pasted_content id="{id}">\n'
+    esc = lambda text: ace.html.escape(text, quote=False)
+    span = lambda text: f'<span class="pasted">{esc(text)}\n</span>'
+    inner = wrap("inner", "1234").rstrip("\n")
+    for prompt, shown in {
+      "see:\n\n" + wrap("a <b>\n\n  c"): "see:\n\n" + span("a <b>\n\n  c"),
+      "\n\n" + wrap("a"): span("a"),
+      "\n\n" + wrap("a").rstrip("\n"): span("a"),
+      wrap("a"): span("a"),
+      "\n\n" + wrap("a") + "\nand\n\n" + wrap("b", "00ff") + "\n" + wrap("c"):
+        span("a") + "\nand\n\n" + span("b") + "\n" + span("c"),
+      wrap(inner): span(inner),
+      wrap('x\n</pasted_content id="1234">\ny'): span('x\n</pasted_content id="1234">\ny'),
+    }.items():
+      with self.subTest(prompt):
+        for page in (ace.render(self.repo, {LOGIN: [exchange(prompt=prompt)]}),
+                     ace.render_markdown(self.repo, {LOGIN: [exchange(prompt=prompt)]})):
+          self.assertIn(f'<pre class="prompt">{shown}</pre>', page)
+    for prompt in (
+      '<pasted_content id="54d9">\na', 'a\n</pasted_content id="54d9">',
+      '<pasted_content id="54d9">\na\n</pasted_content id="54da">', 'x <pasted_content id="54d9">\na\n</pasted_content id="54d9">',
+      '<pasted_content id="54d9">\na\n</pasted_content id="54d9"> x', '<pasted_content id="54d9">a</pasted_content id="54d9">',
+      '<pasted_content id="p1">\na\n</pasted_content id="p1">', '<pasted_content id="54D9">\na\n</pasted_content id="54D9">',
+      "<pasted_content>\na\n</pasted_content>", '&lt;pasted_content id="54d9"&gt;\na\n&lt;/pasted_content id="54d9"&gt;',
+      "\n\ntyped",
+    ):
+      with self.subTest(prompt):
+        page = ace.render(self.repo, {LOGIN: [exchange(prompt=prompt)]})
+        self.assertIn(f'<pre class="prompt">{esc(prompt)}</pre>', page)
+
+  def test_a_paste_is_told_by_a_hairline_and_nothing_else(self):
+    # Replicata: the stylesheet, for a paste its agent wrapped. Expectata:
+    # it is a block of the prompt set exactly as the words around it, in
+    # their place: no ink, face, size or background of its own, and its
+    # padding gives back what its margin takes and the hairline does not.
+    # What tells it is that hairline, 1px of the human's ink thinned, midway
+    # in the 1rem between the stripe and the words. dreeves (2026-12-01):
+    # "these are my own words and whether i typed them directly or pasted
+    # them in shouldn't matter. but in the screenshot it would in fact be
+    # nice to to distinguish pasted text. perhaps the compromise is to style
+    # it only very subtly differently?" Resultata (2026.12.01-a): nothing
+    # told a paste but its tags.
+    (rule,) = re.findall(r"\n\.pasted \{([^}]*)\}", ace.CSS)
+    self.assertEqual(
+      re.findall(r"\n  ([^\n]*);", rule),
+      [
+        "display: block", "margin-left: -.5rem", "padding-left: calc(.5rem - 1px)",
+        "border-left: 1px solid color-mix(in srgb, var(--ink) 22%, var(--bg))",
+      ],
+    )
+    self.assertEqual(ace.CSS.count(".pasted"), 1)
+    stripe = ace.CSS[ace.CSS.index("\n.exchange {") :].split("}")[0]
+    self.assertIn(" padding-left: 1rem; ", stripe)
+
   def test_header_carries_the_time_and_the_meta_line_provider_and_model(self):
     # The time is the prompt's instant written in UTC (T0 is 10:00
     # UTC), whatever zone the runner is in; see RenderQuals' clock quals.
@@ -4894,8 +4965,10 @@ class RenderQuals(Fixture):
     # Resultata (2026.11.30-a): no number.
     wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 54rem) {") :]
     wide = wide[: wide.index("\n}\n")]
-    self.assertIn("\n  .exchange > header a.number { right: calc(.55rem + 2px - 1.6rem); line-height: 1.62; }", wide)
-    self.assertRegex(wide, r"\n  \.exchange > header \{ padding: [.\d]+rem 1\.75rem 0 0; \}")
+    self.assertIn(
+      "\n  .exchange > header a.number { right: calc(.55rem + 2px - 1.6rem); line-height: round(1.62em, 1px); }", wide
+    )
+    self.assertRegex(wide, r"\n  \.exchange > header \{ padding: round\([.\d]+rem, 1px\) 1\.75rem 0 0; \}")
 
   def test_display_names_are_the_approved_table(self):
     # Replicata: the display table, an expedient stand-in for names
@@ -5356,6 +5429,41 @@ class RenderQuals(Fixture):
     printed = ace.CSS[ace.CSS.index("\n@media print {") :]
     self.assertIn("\n  summary::before { content: none; }\n", printed)
 
+  def test_print_keeps_the_pages_colors(self):
+    # Replicata: the page printed by Chrome with its dialog's defaults,
+    # under which it drops every background and darkens pale text, as
+    # browsers may unless told not to. Expectata: the stylesheet tells
+    # them (print-color-adjust: exact, on the root, inherited by all), on
+    # a white page, so the chips and the diffstat's squares print, and
+    # the faint ink prints fainter than the muted. Resultata
+    # (2026.12.01-a): no chips and no squares, and the prompts' numbers,
+    # the times and the meta line's faint text printed darker than the
+    # names they are to be quieter than.
+    printed = ace.CSS[ace.CSS.index("\n@media print {") :]
+    (root,) = re.findall(r"\n  :root \{([^}]*)\}", printed)
+    self.assertIn(" print-color-adjust: exact; ", root)
+    self.assertIn(" --bg: white; ", root)
+    self.assertEqual(ace.CSS.count("print-color-adjust"), 1)
+    faint, muted = (re.search(rf" {name}: #(\w)\1\1; ", root).group(1) for name in ("--faint", "--muted"))
+    self.assertGreater(int(faint, 16), int(muted, 16))
+
+  def test_a_ballots_question_is_as_large_as_its_options(self):
+    # Replicata: the stylesheet. Expectata: one size in a ballot, its
+    # question's and its options' alike: the ballot's own, which neither
+    # sets over; and its lines' height and its padding are whole pixels,
+    # the padding (7px) being what keeps the question, so set, on the
+    # baseline of the label in the margin (0px off in Chrome 158).
+    # Resultata (2026.12.01-a): the question at 12px over options at
+    # 12.8px, on lines 20.48px apart.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    self.assertRegex(rule(".ballot"), r"\n  font-size: [.\d]+rem;\n")
+    self.assertIn("\n  line-height: round(1.6em, 1px);\n", rule(".ballot"))
+    self.assertIn("\n  padding: round(.45rem, 1px) .75rem;\n", rule(".ballot"))
+    self.assertIn(" font: inherit; ", rule(".ballot > summary"))
+    for part in re.findall(r"\n(\.ballot[^{]* )\{([^}]*)\}", ace.CSS):
+      if part[0] != ".ballot ":
+        self.assertNotIn("font-size", part[1], part[0])
+
   def test_expand_controls_stand_next_to_the_dialog(self):
     # Replicata: a page. Expectata: the controls that open and close
     # every disclosure end the masthead, after the minimap, against the
@@ -5398,11 +5506,11 @@ class RenderQuals(Fixture):
       "\n  .exchange { position: relative; }\n",
       "\n  .exchange > header {\n    position: absolute;\n    right: calc(100% + 1.6rem);\n    width: 8rem;\n"
       "    margin: 0;\n    flex-direction: column;\n    align-items: flex-end;\n    gap: 0;\n  }\n",
-      "\n  .speaker { line-height: 1.62; text-align: right; }",
+      "\n  .speaker { line-height: round(1.62em, 1px); text-align: right; }",
     ):
       self.assertIn(rule, wide)
     prompt = ace.CSS[ace.CSS.index("\npre.prompt {") :]
-    self.assertIn("\n  line-height: 1.62;\n", prompt[: prompt.index("}")])
+    self.assertIn("\n  line-height: round(1.62em, 1px);\n", prompt[: prompt.index("}")])
     self.assertIn("\n  --measure: 44rem;\n", ace.CSS)
     printed = ace.CSS[ace.CSS.index("\n@media print {") :]
     self.assertNotIn("header", printed[: printed.index("\n}\n")])
@@ -5411,23 +5519,38 @@ class RenderQuals(Fixture):
     # Replicata: the stylesheet, on a screen at least 54rem wide, and a
     # prompt of one line. Expectata: the time is lowered (.6rem) onto the
     # baseline a line under the label's, which is the prompt's second
-    # line's, and the meta line's under a prompt of one line: they agree
-    # within .1px in Chrome 158 and in WebKit on macOS, 52.7px and 52.8px
-    # under the exchange's top. So lowered, the header is no taller than
-    # the shortest exchange, and reaches into no other. Resultata
+    # line's, and the meta line's under a prompt of one line. Every
+    # height and space that sets one of these lines beside another is
+    # rounded to a whole pixel, which is where a browser draws a line of
+    # text, so that the prompt's lines are drawn evenly and these with
+    # them: on this repo's page in Chrome 158, at one device pixel to the
+    # px and at two, all 370 gaps between a prompt's lines are 31px and no
+    # label or time of 197 is off its line. (WebKit keeps fractions of a
+    # pixel in a face's height, so there the label is within .1px of its
+    # line and the time within .2px.) So lowered, the header is exactly as
+    # tall as the shortest exchange, and reaches into no other. Resultata
     # (2026.11.30-a): the time 9.7px higher, on no line's baseline.
+    # Resultata (2026.12.01-a): lines of 30.78px, 24.3px and 19.2px, so in
+    # Chrome at one device pixel to the px 23% of the gaps were a pixel
+    # short, 18% of the labels a pixel off the prompt's first line and 10%
+    # of the times a pixel off theirs.
     rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
     rems = lambda name, declarations: float(re.search(rf"[\s{{]{name}: ([.\d]+)rem[;\s]", declarations).group(1))
     wide = ace.CSS[ace.CSS.index("\n@media screen and (min-width: 54rem) {") :]
     wide = wide[: wide.index("\n}\n")]
-    self.assertIn("\n  .exchange > header { padding: .3rem 1.75rem 0 0; }\n", wide)
-    self.assertIn("\n  .speaker + .anchor { margin-top: .6rem; }", wide)
-    self.assertIn("\n  line-height: 1.6;\n", rule("body"))
+    self.assertIn("\n  .exchange > header { padding: round(.3rem, 1px) 1.75rem 0 0; }\n", wide)
+    self.assertIn("\n  .speaker + .anchor { margin-top: round(.6rem, 1px); }", wide)
     self.assertIn("\ndetails { margin: .5rem 0 0; }\n", ace.CSS)
-    header = 0.3 + 1.62 * rems("font-size", rule(".speaker")) + 0.6 + 1.6 * rems("font-size", rule(".exchange > header a.anchor"))
-    shortest = 1.62 * 1.1875 + 0.5 + 1.6 * rems("font-size", rule("summary"))
-    self.assertLessEqual(header, shortest)
-    self.assertGreater(header, shortest - 0.02)
+    for selector in (".exchange > header a.anchor", "summary"):
+      self.assertIn("\n  line-height: round(1.6em, 1px);\n", rule(selector))
+    label, time, meta = (16 * rems("font-size", rule(selector)) for selector in (
+      ".speaker", ".exchange > header a.anchor", "summary"
+    ))
+    header = [round(16 * 0.3), round(1.62 * label), round(16 * 0.6), round(1.6 * time)]
+    shortest = [round(1.62 * 16 * 1.1875), 16 * 0.5, round(1.6 * meta)]
+    self.assertEqual(header, [5, 24, 10, 19])
+    self.assertEqual(shortest, [31, 8, 19])
+    self.assertEqual(sum(header), sum(shortest))
 
   def test_header_time_wears_the_meta_lines_quiet_ink(self):
     # Replicata: the stylesheet. Expectata: the time in the exchange's
@@ -5458,27 +5581,39 @@ class RenderQuals(Fixture):
   def test_meta_line_spans_the_column_with_its_numbers_at_the_far_end(self):
     # Replicata: the stylesheet. Expectata: the meta line is a flex row
     # as wide as the column (display: flex, no width of its own), so the
-    # whole row under the prompt toggles the reply; the
-    # agent's numbers, the working time and the diffstat, sit at the far
-    # end of whatever row they land on: the working time takes a row's
-    # free space on its left, all but a ten-thousandth of it, so a
-    # diffstat beside it follows it, and a diffstat takes the whole of a
-    # row it shares with no working time. Resultata (2026.11.13-b): the
-    # line was only as wide as its text (inline-flex, fit-content), the
-    # working time followed the effort, and the diffstat sat in the
-    # header beside the human's name. Resultata (2026.11.30-a): where
-    # the diffstat alone wrapped (21% of the lines of 28 real pages on a
-    # phone, 13% in a window 709px wide) it stood at its row's near end,
-    # under numbers at the far end.
+    # whole row under the prompt toggles the reply; whatever stands just
+    # before the agent's numbers (the working time and the diffstat)
+    # takes the free space of its row on its right, so the numbers sit at
+    # the row's far end. Where the line does not hold them they wrap, and
+    # a wrapped row starts under the agent's name: the line is padded by
+    # what the triangle and the chip take, and the triangle is drawn back
+    # by as much; print, which leaves the triangle out, leaves the padding
+    # out too. Resultata (2026.11.13-b): the line was only as wide
+    # as its text (inline-flex, fit-content), the working time followed
+    # the effort, and the diffstat sat in the header beside the human's
+    # name. Resultata (2026.11.30-a): where the diffstat alone wrapped
+    # (21% of the lines of 28 real pages on a phone, 13% in a window 709px
+    # wide) it stood at its row's near end, under numbers at the far end.
+    # Resultata (2026.12.01-a): wrapped numbers at their row's far end, so
+    # on a phone nearly every meta line read left, right; three of three
+    # blind reviews of screenshots would start them under the agent's name.
     rule = ace.CSS[ace.CSS.index("\nsummary {") :]
     rule = rule[: rule.index("}")]
     self.assertIn("\n  display: flex;\n", rule)
     self.assertNotIn("width", rule)
     self.assertIn(
-      "\nsummary > .elapsed { flex-grow: 9999; text-align: right; }"
-      "\nsummary > .diffstat { flex-grow: 1; justify-content: flex-end; }\n",
-      ace.CSS,
+      "\nsummary > :not(.elapsed):has(+ :is(.elapsed, .diffstat)) { margin-right: auto; }\n", ace.CSS
     )
+    self.assertNotIn("flex-grow", ace.CSS)
+    self.assertNotIn("margin-left: auto", ace.CSS)
+    triangle = ace.CSS[ace.CSS.index("\nsummary::before {") :].split("}")[0]
+    chip = ace.CSS[ace.CSS.index("\n.chip {") :].split("}")[0]
+    marks = sum(int(re.search(r"[ \n]width: (\d+)px;", part).group(1)) for part in (triangle, chip))
+    gap = float(re.search(r"\n  gap: [.\d]+rem ([.\d]+)rem;\n", rule).group(1))
+    self.assertIn(f"\n  padding-left: calc({marks}px + {2 * gap:g}rem);\n", rule)
+    self.assertIn(f"\n  margin-left: calc(-{marks}px - {2 * gap:g}rem);\n", triangle)
+    printed = ace.CSS[ace.CSS.index("\n@media print {") :]
+    self.assertIn("\n  summary { padding-left: 0; }\n", printed)
 
   def test_nothing_in_the_meta_line_is_a_link(self):
     # Replicata: a page of an exchange showing every part a meta line
@@ -5952,6 +6087,214 @@ class RenderQuals(Fixture):
     parser.feed(ace.markdown_inline('[x](https://e.test/`" onmouseover="alert(1)`)'))
     self.assertEqual([[name for name, _ in attrs] for attrs in parser.attrs], [["href"]])
 
+  def test_reply_items_show_the_numbers_the_agent_wrote(self):
+    # Replicata: a reply whose numbered items stand apart (blank lines, a
+    # paragraph, a table, code, bullets between them), start elsewhere
+    # than at 1, skip, repeat, and close with a parenthesis. Expectata:
+    # each is shown under the number written, so that a prompt saying
+    # "do 3" points at the item the human saw as 3. A number of ten digits
+    # or more (CommonMark's limit, under what a browser's counter holds)
+    # or in digits other than ASCII's opens no item: it is shown as
+    # written, as text. Resultata (2026.12.01-a): a bare <li>, so each run
+    # of items counted from 1 again: 494 replies of 5,270 on 28 real pages
+    # showed an item under a number the agent did not write.
+    reply = (
+      "1. a\n\n2. b\n\nbetween\n\n3. c\n| h |\n|---|\n| d |\n4. e\n```\ncode\n```\n5. f\n- g\n6. h\n\n8) i\n8) j\n"
+      "  1. k\n  2. l\n9) m\n\n999999999. n"
+    )
+    self.assertEqual(
+      re.findall(r'<li value="([0-9]+)">([a-z])</li>', ace.markdown_html(reply)),
+      [("1", "a"), ("2", "b"), ("3", "c"), ("4", "e"), ("5", "f"), ("6", "h"), ("8", "i"), ("8", "j"), ("1", "k"),
+       ("2", "l"), ("9", "m"), ("999999999", "n")],
+    )
+    for text in ("1234567890. x", "\u0663. x"):
+      self.assertEqual(ace.markdown_html(text), f"<p>{text}</p>")
+
+  def test_reply_lists_stand_where_the_agent_indented_them(self):
+    # Replicata: a reply whose lists are nested by two columns, three,
+    # four and a tab, bullets under numbers and numbers under bullets, and
+    # one past a blank line. Expectata: the items of one kind at one
+    # indent in a row are a list, and it stands as many columns in as the
+    # agent wrote it (a tab reaching the next multiple of four) in the
+    # slip's monospace, whose columns are the agent's. Resultata
+    # (2026.12.01-a): every list at the slip's margin, so 685 replies of
+    # 5,270 on 28 real pages lost which items belong under which.
+    html = ace.markdown_html("- a\n  - b\n  * c\n    1. d\n+ e\n\t- f\n1. g\n   - h\n10) i\n\n    - j")
+    self.assertEqual(
+      re.findall(r'<(ul|ol) style="margin-left: ([0-9]+)ch">(.*?)</\1>', html),
+      [
+        ("ul", "0", "<li>a</li>"), ("ul", "2", "<li>b</li><li>c</li>"), ("ol", "4", '<li value="1">d</li>'),
+        ("ul", "0", "<li>e</li>"), ("ul", "4", "<li>f</li>"), ("ol", "0", '<li value="1">g</li>'),
+        ("ul", "3", "<li>h</li>"), ("ol", "0", '<li value="10">i</li>'), ("ul", "4", "<li>j</li>"),
+      ],
+    )
+    self.assertEqual(html.count("<ul"), 6)
+    self.assertEqual(html.count("<ol"), 3)
+
+  def test_reply_tables_are_tables(self):
+    # Replicata: replies holding tables: right under a line of text and
+    # over another, indented, with inline markup and raw HTML, an empty
+    # cell, an escaped pipe, a row of more cells than the header and one
+    # of fewer, and colons in the row of dashes. Expectata: a row of
+    # dashes under a piped row makes the two, and the piped rows after
+    # them, a table, the first row its headings; a cell is what stands
+    # between two pipes, neither escaped, and every one is shown, its
+    # markup read as any line's is. Piped rows over no row of dashes, and
+    # a table inside a block of code, stay text. Resultata
+    # (2026.12.01-a): pipes and dashes, in 312 replies of 5,270 on 28 real
+    # pages.
+    html = ace.markdown_html(
+      "over\n  | a | **b** |\n  |:--|---:|\n  | `c|` | <d> |\n|| e \\| f | g |\n| h |\nunder\n\n| i |\n| j |\n\n"
+      "```\n| k |\n|---|\n```"
+    )
+    self.assertEqual(
+      html,
+      "<p>over</p>\n"
+      "<table><tr><th>a</th><th><strong>b</strong></th></tr>"
+      "<tr><td>`c</td><td>`</td><td>&lt;d&gt;</td></tr>"
+      "<tr><td></td><td>e \\| f</td><td>g</td></tr>"
+      "<tr><td>h</td></tr></table>\n"
+      "<p>under</p>\n"
+      "<p>| i |<br>| j |</p>\n"
+      '<pre class="code"><code>| k |\n|---|</code></pre>',
+    )
+
+  def test_reply_tables_scroll_rather_than_squeeze(self):
+    # Replicata: the stylesheet, for a table in a reply. Expectata: a
+    # table wider than its slip scrolls within it, as a block of code
+    # does, so no page is wider than its window; and the slip's leave to
+    # break a word anywhere, under which a narrow column beside a wide
+    # one would be set one letter a line, stops at the table. Its rows
+    # are told apart by the slip's own hairline, with no box and no
+    # second tint. Resultata (2026.12.01-a): no rule for a table.
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].split("}")[0]
+    for declaration in ("\n  display: block;\n", "\n  overflow-x: auto;\n", "\n  overflow-wrap: break-word;\n"):
+      self.assertIn(declaration, rule(".reply table"))
+    self.assertIn("\n  overflow-wrap: anywhere;\n", rule(".reply"))
+    cell = rule(".reply th, .reply td")
+    self.assertIn("\n  border-bottom: 1px solid var(--m-line);\n", cell)
+    self.assertEqual(re.findall(r"(border[a-z-]*|background): ", cell), ["border-bottom"])
+
+  def test_reply_links_to_files_are_links(self):
+    # Replicata: replies linking files as agents do: by name, with a line
+    # (#L4 or :4), in a directory, by an absolute path, up a directory, to
+    # a heading of the page, with a percent escape, a non-ASCII name, and
+    # names holding the marks of bold and italics. Expectata: each is a
+    # link to the target as written, its text's markup read and its
+    # target's left alone. A target that names any scheme but http, https
+    # and mailto (in any case, or past a control character, which browsers
+    # skip), or holds a space, or is empty, makes no link: all of it is
+    # shown as written. Resultata (2026.12.01-a): [text](target) in 1,166
+    # replies of 5,270 on 28 real pages; and in the links made, bold tags
+    # in the middle of a target holding two double underscores.
+    for target in (
+      "a.py", "a.py#L4", "dir/", "dir/a-b_c.py:42", "/Users/x/y.py:42:7", "../up.md", "./here.md", "#p3", "a%20b.md",
+      "\u00e9t\u00e9.md", "~/x", "m/__init__.py", "a__b__c.py", "x/*a*/**b**.md", "https://e.com/__x__/*y*", "mailto:x@e.com",
+    ):
+      with self.subTest(target):
+        self.assertEqual(ace.markdown_inline(f"see [`t` **u**]({target})!"),
+                         f'see <a href="{target}"><code>t</code> <strong>u</strong></a>!')
+    for target in (
+      "javascript:alert", "JaVaScRiPt:alert", "\x01javascript:alert", "data:text/html,x", "vscode://x", "file:///x", "x:y", "",
+      "a b.md", " a.md",
+    ):
+      with self.subTest(target):
+        self.assertEqual(ace.markdown_inline(f"see [t]({target})"), ace.html.escape(f"see [t]({target})"))
+
+  def test_reply_emphasis_is_italic(self):
+    # Replicata: lines of a reply holding stars. Expectata: words between
+    # single stars that touch them, the first star not inside a word or a
+    # formula and the last not either, are emphasized: alone, in brackets
+    # and quotes, beside punctuation, around and within bold, code and
+    # links. Every other star (a product, a pattern of file names, a
+    # formula's superscript, an escaped one, one in code or in a link's
+    # target, one with no partner on its line, those of a row of them) is
+    # shown as written. Resultata (2026.12.01-a): stars, in 995 replies of
+    # 5,270 on 28 real pages; and three stars a side as bold between two
+    # stars, and most of a row of them gone.
+    for text, html in {
+      "*a b*": "<em>a b</em>",
+      "x *a*, (*b*) \"*c*\"; *d*.": "x <em>a</em>, (<em>b</em>) &quot;<em>c</em>&quot;; <em>d</em>.",
+      "**a *b* c**": "<strong>a <em>b</em> c</strong>",
+      "*a **b** c*": "<em>a <strong>b</strong> c</em>",
+      "***a***": "<strong><em>a</em></strong>",
+      "**a __b__ c**": "<strong>a __b__ c</strong>",
+      "*`a`* and *[b](c.md)*": '<em><code>a</code></em> and <em><a href="c.md">b</a></em>',
+      "[*a*](b.md)": '<a href="b.md"><em>a</em></a>',
+    }.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_inline(text), html)
+    for text in (
+      "2 * 3 * 4", "a*b*c", "*.py and *.md", "f(x)*g(x)*h", "\\(a^*(b)=c\\) and \\(d^*(e)\\)", "\\*a\\*", "\\*a*", "*a\\*", "* a*", "*a *",
+      "*a", "a* b*", "a*b* c", "c *a*b", "*" * 80, "*" * 5000,
+    ):
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_inline(text), text)
+    self.assertEqual(ace.markdown_inline("`*a*` *a [b* c](d.md)"),
+                     '<code>*a*</code> *a <a href="d.md">b* c</a>')
+    self.assertEqual(ace.markdown_html("*a\nb*"), "<p>*a<br>b*</p>")
+
+  def test_reply_text_never_reads_as_the_renderers_own_marks(self):
+    # Replicata: a reply holding code beside the marks that stood, inside
+    # the renderer, for a piece of markup already made: up to
+    # 2026.12.01-a a number between two private-use characters, since
+    # then a number between angle brackets. Expectata: shown as written,
+    # the angle brackets escaped. Resultata (2026.12.01-a): the code
+    # shown twice, and the reply's own characters gone.
+    for mark in ("\ue0000\ue001", "<0>", "&lt;0&gt;"):
+      with self.subTest(mark):
+        self.assertEqual(ace.markdown_inline(f"`c` {mark}"), f"<code>c</code> {ace.html.escape(mark)}")
+
+  def test_no_word_of_a_reply_is_lost_whatever_its_markdown(self):
+    # Replicata: thousands of random replies, made of words and of the
+    # marks Markdown is written in, well formed and not. Expectata: the
+    # reply's HTML closes every tag it opens, in order, so nothing spills
+    # out of its slip; it holds only the tags and attributes the renderer
+    # makes; and every word of the reply is in it, as often as the agent
+    # wrote it, as text, as an item's number, as a link's target or as a
+    # block of code's language.
+    class Reader(HTMLParser):
+      def __init__(self):
+        super().__init__()
+        self.open, self.words = [], []
+
+      def handle_starttag(self, tag, attrs):
+        quals.assertIn(tag, ("p", "br", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "tr", "th", "td",
+                             "blockquote", "pre", "code", "strong", "em", "a"))
+        for name, value in attrs:
+          quals.assertIn((tag, name), {("a", "href"), ("li", "value"), ("ul", "style"), ("ol", "style"),
+                                       ("pre", "class"), ("code", "data-language")})
+          if name not in ("style", "class"):
+            self.words += re.findall(r"[^\W_]+", value)
+        if tag != "br":
+          self.open.append(tag)
+
+      def handle_endtag(self, tag):
+        quals.assertEqual(self.open.pop(), tag)
+
+      def handle_data(self, data):
+        self.words += re.findall(r"[^\W_]+", data)
+
+    quals = self
+    marks = [
+      "*", "*", "**", "***", "_", "__", "`", "``", "\n```\n", "\n```py\n", "|", "| ", "\n|---|", "\n|", "|\n", "\n", "\n", "\n\n",
+      " ", " ", "  ", "\t", "1. ", "\n2. ", "\n10) ", "\n- ", "\n  - ", "\n> ", "\n# ", "[", "](", ")", "<", ">", "&", '"', "'",
+      "https://", "/", ":", "#", "\\", "![", "~~", "---", "<b>", "</p>", "&lt;", "^", "(", "{", "\ue000", "<0>", "</",
+    ]
+    draw = random.Random(20261201)
+    for _ in range(3000):
+      reply = "".join(
+        draw.choice((draw.choice(marks), draw.choice(marks), f"w{draw.randrange(100)}", "a b")) for _ in range(draw.randrange(1, 40))
+      )
+      with self.subTest(reply):
+        reader = Reader()
+        reader.feed(ace.markdown_html(reply))
+        reader.close()
+        self.assertEqual(reader.open, [])
+        # The marks hold words of their own (py, lt, https, 10), counted
+        # alike on both sides.
+        self.assertEqual(sorted(reader.words), sorted(re.findall(r"[^\W_]+", reply)))
+
 
 # ------------------------------------------------------------------- Markdown
 
@@ -6247,6 +6590,28 @@ class CliQuals(Fixture):
     for label in ("Claude Code", "Codex", "Copilot Chat"):
       self.assertIn(label, page)
     self.assertIn(str(out_path), out)
+
+  def test_paste_wrapper_is_kept_in_the_ledger_and_left_out_of_the_page(self):
+    # Replicata: a prompt Claude Code stored with its wrapper around a
+    # paste, exported, then exported again. Expectata: the page marks the
+    # paste and shows neither tag, the ledger holds the prompt
+    # character-exact as stored, and the second run changes neither.
+    # Resultata (2026.12.01-a): the tags on the page.
+    stored = 'see:\n\n<pasted_content id="54d9">\nthe paste\n</pasted_content id="54d9">\n'
+    write_jsonl(
+      self.claude_root / "p" / "s.jsonl",
+      [cu(stored, ts=T0, cwd=str(self.repo)), ca([{"type": "text", "text": "r"}], ts=T1, cwd=str(self.repo))],
+    )
+    out_path = self.tmp / "out.html"
+    _, page = self.generate(out_path)
+    self.assertIn('<pre class="prompt">see:\n\n<span class="pasted">the paste\n</span></pre>', page)
+    self.assertNotIn("pasted_content", page)
+    ledger = self.ledger().read_bytes()
+    _, row = ledger_rows(self.ledger())
+    self.assertEqual(row["prompt"], stored)
+    _, again = self.generate(out_path)
+    self.assertEqual(again, page)
+    self.assertEqual(self.ledger().read_bytes(), ledger)
 
   def test_compressed_codex_rollouts_exported(self):
     # Replicata: the Codex store holds a rollout compressed to

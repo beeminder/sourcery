@@ -91,7 +91,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.01-a"
+VERSION = "2026.12.01-b"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in
@@ -754,6 +754,19 @@ CLAUDE_REJECTED = "User rejected tool use"
 # A pasted text's wrapper in a stored prompt; Claude Code's last-prompt echo
 # of the prompt leaves it out (see claude_echo_read).
 CLAUDE_PASTE_TAG = re.compile(r"</?pasted_content[^>]*>")
+# The wrapper Claude Code puts around a paste, in a prompt escaped for the
+# page: an opening tag alone on its line, the paste, and a closing tag of the
+# same id alone on its line; with, where it opens the prompt, the two line
+# breaks it starts with. Its VS Code extension (2.1.332 and 2.1.333, by their
+# code) has it wrap a paste of more than two line breaks or 800 characters,
+# wherever it was copied from, if it is sent unedited. So a paste may be
+# stored bare, as typing is, and a wrapped one may be the human's own words,
+# composed elsewhere. The page shows neither tag and marks the paste (see
+# prompt_html); the ledger keeps the prompt as stored.
+CLAUDE_PASTE = re.compile(
+  r'(?:\A\n\n)?^&lt;pasted_content id="([0-9a-f]{4})"&gt;\n(.*?\n)&lt;/pasted_content id="\1"&gt;(?:\n|\Z)',
+  re.DOTALL | re.MULTILINE,
+)
 
 # Newer Claude Code stamps user records with an origin kind. Machine origins
 # (background-task notifications, and "peer": another agent's message, e.g.
@@ -4009,32 +4022,57 @@ def display_name(login: str) -> str:
 # ------------------------------------------------------------------ rendering
 
 
+# What a reply's lines are read for. A link's target names http, https or
+# mailto, or else no scheme, having no colon before its first slash or hash.
+# A star that emphasizes touches its words, and is in no word and no formula.
+# A table is piped rows, the second of them of dashes.
+LINK = re.compile(r"\[([^\]]+)\]\(((?:https?://|mailto:)[^\s)]+|(?!\))[\w.~@%+-]*(?:[/#][^\s)]*)?)\)")
+STRONG = re.compile(r"\*\*(?!\*\*)(.+?)\*\*(?!\*)|__(.+?)__")
+EMPHASIS = re.compile(r"(?<![\w*\\^])\*(?![\s*])([^*]+?)(?<![\s*\\])\*(?![\w*])")
+TABLE_ROW = re.compile(r"\s*\|(.*)\|\s*")
+TABLE_TOP = re.compile(r"\s*\|.*\|\s*\n\s*\|(?:\s*:?-+:?\s*\|)+\s*")
+
+
 def markdown_inline(text: str) -> str:
   """Render a deliberately small, inert subset of inline Markdown."""
-  escaped = html.escape(text, quote=True)
+  # A piece of markup, once made, is "stashed": held out of the text, where
+  # its number in angle brackets stands for it (escaped text has no angle
+  # bracket of its own). So nothing reads the stars in a code span or the
+  # underscores in a link's target, and no markup opens inside another and
+  # closes outside it.
   stashed: list[str] = []
 
-  def stash(match: re.Match[str]) -> str:
-    token = f"{len(stashed)}"
-    stashed.append(f"<code>{match.group(2)}</code>")
-    return token
+  def stash(markup: str) -> str:
+    stashed.append(markup)
+    return f"<{len(stashed) - 1}>"
 
-  escaped = re.sub(r"(`+)(.+?)\1", stash, escaped)
-  escaped = re.sub(
-    r"\[([^\]]+)\]\((https?://[^\s)]+|mailto:[^\s)]+)\)",
-    lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>',
-    escaped,
-  )
-  escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
-  escaped = re.sub(r"__(.+?)__", r"<strong>\1</strong>", escaped)
-  for index, fragment in enumerate(stashed):
-    escaped = escaped.replace(f"{index}", fragment)
-  return escaped
+  def unstash(text: str) -> str:
+    return re.sub(r"<([0-9]+)>", lambda m: unstash(stashed[int(m[1])]), text)
+
+  def emphasized(text: str) -> str:
+    return EMPHASIS.sub(r"<em>\1</em>", text)
+
+  def stressed(text: str) -> str:
+    return emphasized(STRONG.sub(lambda m: stash(f"<strong>{emphasized(m[1] or m[2])}</strong>"), text))
+
+  text = html.escape(text, quote=True)
+  text = re.sub(r"(`+)(.+?)\1", lambda m: stash(f"<code>{m[2]}</code>"), text)
+  text = LINK.sub(lambda m: stash(f'<a href="{m[2]}">{stressed(m[1])}</a>'), text)
+  return unstash(stressed(text))
+
+
+def table_row(line: str, tag: str) -> str:
+  """A piped row as a table's, each cell (what stands between two pipes,
+  neither escaped) in the tag given."""
+  cells = re.split(r"(?<!\\)\|", TABLE_ROW.fullmatch(line)[1])
+  return "<tr>" + "".join(f"<{tag}>{markdown_inline(cell.strip())}</{tag}>" for cell in cells) + "</tr>"
 
 
 def markdown_html(text: str) -> str:
   """Render common assistant Markdown without accepting raw HTML."""
   lines = text.splitlines()
+  # The lines that tables open at.
+  tables = {i for i in range(len(lines)) if TABLE_TOP.fullmatch("\n".join(lines[i : i + 2]))}
   out: list[str] = []
   i = 0
   while i < len(lines):
@@ -4064,15 +4102,28 @@ def markdown_html(text: str) -> str:
       i += 1
       continue
 
-    bullet = re.compile(r"^\s*[-*+]\s+(.+)$")
-    numbered = re.compile(r"^\s*\d+[.)]\s+(.+)$")
-    for pattern, tag in ((bullet, "ul"), (numbered, "ol")):
-      if pattern.match(line):
+    if i in tables:
+      rows = [table_row(line, "th")]
+      i += 2
+      while i < len(lines) and TABLE_ROW.fullmatch(lines[i]):
+        rows.append(table_row(lines[i], "td"))
+        i += 1
+      out.append("<table>" + "".join(rows) + "</table>")
+      continue
+
+    # An item shows the number written (of nine digits at most, which any
+    # browser's counter holds), and a list stands as many columns in as it
+    # is written.
+    bullet = re.compile(r"^(?P<indent>\s*)[-*+]\s+(?P<text>.+)$")
+    numbered = re.compile(r"^(?P<indent>\s*)(?P<number>[0-9]{1,9})[.)]\s+(?P<text>.+)$")
+    for pattern, tag, opening in ((bullet, "ul", "<li>"), (numbered, "ol", r'<li value="\g<number>">')):
+      if first := pattern.match(line):
         items: list[str] = []
-        while i < len(lines) and (m := pattern.match(lines[i])):
-          items.append(f"<li>{markdown_inline(m.group(1))}</li>")
+        while i < len(lines) and (m := pattern.match(lines[i])) and m["indent"] == first["indent"]:
+          items.append(f"{m.expand(opening)}{markdown_inline(m['text'])}</li>")
           i += 1
-        out.append(f"<{tag}>" + "".join(items) + f"</{tag}>")
+        columns = len(first["indent"].expandtabs(4))
+        out.append(f'<{tag} style="margin-left: {columns}ch">' + "".join(items) + f"</{tag}>")
         break
     else:
       if line.startswith(">"):
@@ -4087,7 +4138,7 @@ def markdown_html(text: str) -> str:
       paragraph = [line]
       i += 1
       while i < len(lines) and lines[i].strip() != "":
-        if re.match(r"^\s*(```+|~~~+|#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>)", lines[i]):
+        if i in tables or re.match(r"^\s*(```+|~~~+|#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>)", lines[i]):
           break
         paragraph.append(lines[i])
         i += 1
@@ -4338,6 +4389,7 @@ h1 {
   color: var(--faint);
   font-family: var(--sans);
   font-size: .75rem;
+  line-height: round(1.6em, 1px);
   font-variant-numeric: tabular-nums;
   text-decoration: none;
 }
@@ -4377,7 +4429,17 @@ pre.prompt {
   tab-size: 4;
   font: inherit;
   font-size: var(--prompt-size);
-  line-height: 1.62;
+  line-height: round(1.62em, 1px);
+}
+/* A paste its agent wrapped (see CLAUDE_PASTE) is set as the words around
+   it are, since it may be the human's own words composed elsewhere. What
+   tells it is a hairline, midway between the stripe and the words, which
+   it does not move. */
+.pasted {
+  display: block;
+  margin-left: -.5rem;
+  padding-left: calc(.5rem - 1px);
+  border-left: 1px solid color-mix(in srgb, var(--ink) 22%, var(--bg));
 }
 .attachments {
   margin-top: .75rem;
@@ -4401,22 +4463,27 @@ summary {
   flex-wrap: wrap;
   align-items: baseline;
   gap: .15rem .6rem;
+  padding-left: calc(14px + 1.2rem);
   list-style: none;
   cursor: pointer;
   user-select: none;
   color: var(--faint);
   font-family: var(--sans);
   font-size: .75rem;
+  line-height: round(1.6em, 1px);
   font-variant-numeric: tabular-nums;
 }
 summary::-webkit-details-marker { display: none; }
 /* Every toggle's triangle, drawn rather than typed, so that it is the
-   same in every browser: the chip's height, on the text's baseline. */
+   same in every browser: the chip's height, on the text's baseline. It is
+   drawn back over the line's padding, which is what it and the chip
+   take, so a row the meta line wraps to starts under the agent's name. */
 summary::before {
   content: "";
   flex: none;
   width: 6px;
   height: 8px;
+  margin-left: calc(-14px - 1.2rem);
   background: var(--faint);
   clip-path: polygon(0 0, 100% 50%, 0 100%);
   transition: transform .12s ease;
@@ -4424,12 +4491,9 @@ summary::before {
 details[open] > summary::before { transform: rotate(90deg); }
 summary:hover { color: var(--muted); }
 /* The agent's numbers, the working time then the diffstat, sit at the far
-   end of whatever row of the line they land on. The working time takes a
-   row's free space on its left, all but a ten-thousandth of it, so the
-   diffstat beside it follows it; a diffstat takes the whole of a row it
-   shares with no working time. */
-summary > .elapsed { flex-grow: 9999; text-align: right; }
-summary > .diffstat { flex-grow: 1; justify-content: flex-end; }
+   end of the meta line: what stands before them takes the free space on
+   its right. Wrapped, they start the next row. */
+summary > :not(.elapsed):has(+ :is(.elapsed, .diffstat)) { margin-right: auto; }
 /* The agent's marks in the meta line: a small square chip wearing the
    provider color (the same hue as the edge stripe) and the agent's name a
    step louder than the rest of the line — promoted ink, never the mark
@@ -4470,10 +4534,10 @@ summary > .diffstat { flex-grow: 1; justify-content: flex-end; }
 }
 .ballot {
   margin: .9rem 0 .5rem;
-  padding: .5rem .75rem;
+  padding: round(.45rem, 1px) .75rem;
   border-radius: .3rem;
   font-size: .8rem;
-  line-height: 1.6;
+  line-height: round(1.6em, 1px);
   overflow-wrap: anywhere;
 }
 /* The ballot's toggle is its question, set as the slip is and not as the
@@ -4487,7 +4551,6 @@ summary > .diffstat { flex-grow: 1; justify-content: flex-end; }
   flex: 1;
   min-width: 0;
   color: var(--m-dim);
-  font-size: .75rem;
   white-space: pre-wrap;
 }
 .ballot:not([open]) .ballot-question { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -4513,13 +4576,29 @@ summary > .diffstat { flex-grow: 1; justify-content: flex-end; }
 }
 .reply h2 { font-size: 1.05rem; }
 .reply h3, .reply h4, .reply h5, .reply h6 { font-size: .95rem; }
-.reply ul, .reply ol { margin: .75rem 0; padding-left: 1.4rem; }
+.reply ul, .reply ol { margin: .45rem 0; padding-left: 1.4rem; }
 .reply li + li { margin-top: .25rem; }
 .reply blockquote {
   margin: .9rem 0;
   padding-left: .9rem;
   border-left: 2px solid var(--m-line);
   color: var(--m-dim);
+}
+/* A table wider than its slip scrolls in it, as code does. The leave to
+   break a word anywhere stops here: under it a narrow column beside a wide
+   one is set a letter a line. */
+.reply table {
+  display: block;
+  margin: .9rem 0;
+  overflow-x: auto;
+  overflow-wrap: break-word;
+  border-collapse: collapse;
+}
+.reply th, .reply td {
+  padding: .3rem 1.2rem .3rem 0;
+  border-bottom: 1px solid var(--m-line);
+  text-align: left;
+  vertical-align: top;
 }
 .reply code { font-family: inherit; font-size: .95em; }
 .reply :not(pre) > code {
@@ -4561,23 +4640,30 @@ summary > .diffstat { flex-grow: 1; justify-content: flex-end; }
     align-items: flex-end;
     gap: 0;
   }
-  .speaker { line-height: 1.62; text-align: right; }
+  .speaker { line-height: round(1.62em, 1px); text-align: right; }
   /* The number keeps its place beside the stripe, outside the header's
      box; the label and the time make room for it, and stand down so that
      the label is on the prompt's baseline. */
-  .exchange > header { padding: .3rem 1.75rem 0 0; }
-  .exchange > header a.number { right: calc(.55rem + 2px - 1.6rem); line-height: 1.62; }
+  .exchange > header { padding: round(.3rem, 1px) 1.75rem 0 0; }
+  .exchange > header a.number { right: calc(.55rem + 2px - 1.6rem); line-height: round(1.62em, 1px); }
   /* The time is on the baseline of the prompt's second line, or of the
-     meta line under a prompt of one line. */
-  .speaker + .anchor { margin-top: .6rem; }
+     meta line under a prompt of one line. Each height and space that sets
+     one of these lines beside another is rounded to a whole pixel, which
+     is where a browser draws a line of text, so that they are drawn as
+     evenly as they are set. */
+  .speaker + .anchor { margin-top: round(.6rem, 1px); }
 }
 @media print {
-  :root { --bg: white; --ink: black; --faint: #777; --muted: #555; --line: #bbb; }
+  /* Left to itself a browser prints no background, so no chip and no
+     diffstat square, and darkens what is pale, so that faint is no
+     longer fainter than muted. */
+  :root { --bg: white; --ink: black; --faint: #777; --muted: #555; --line: #bbb; print-color-adjust: exact; }
   #progress { display: none; }
   main { width: auto; margin: 0 0 0 var(--gutter); padding: 0; }
   .day { break-after: avoid; }
   .exchange { break-inside: avoid; }
   details > .reply { display: block !important; }
+  summary { padding-left: 0; }
   summary::before { content: none; }
 }
 """
@@ -4845,11 +4931,8 @@ def ballots_html(exchange: Exchange) -> str:
 
 
 def prompt_html(exchange: Exchange) -> str:
-  return (
-    f'<pre class="prompt">{html.escape(exchange.prompt, quote=False)}</pre>'
-    if exchange.prompt != ""
-    else ""
-  )
+  text = CLAUDE_PASTE.sub(r'<span class="pasted">\2</span>', html.escape(exchange.prompt, quote=False))
+  return f'<pre class="prompt">{text}</pre>' if text != "" else ""
 
 
 def attachments_html(exchange: Exchange) -> str:
