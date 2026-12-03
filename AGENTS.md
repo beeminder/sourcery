@@ -78,3 +78,13 @@ A run used to parse every Claude Code and Codex transcript on the machine (9 GB 
 - `CliQuals` runs an hour-fast clock, so every rerun in that class reuses saved readings: the older rerun quals are cache quals too. A cache qual starts with `self.caching()`. The fuzz qual reads random histories of a store with and without a cache; raise `FUZZ_HISTORIES` to run it long (6,000 histories agreed on 2026-11-27).
 - The key sees sourcery.py's bytes on disk, never a patch made in a running process. A qual that changes how a reader behaves between two runs must delete the cache folder between them, or the second run reuses readings the unpatched reader made.
 - A reader often asks `under_dir` about one directory at several points, and a reading that keeps the question from any of them passes every qual in which they all ask. So a new `under_dir` call in a reader gets a qual in which it alone asks about the directory that changes (see the quals around `moving_rollout`). The quals were checked by breaking the cache 33 ways, one at a time, until each break turned a qual red; do the same for any new condition in `consult`.
+
+## claude.ai chats enter a page through claudeai_seed.py (2026.12.01)
+
+claude.ai keeps no transcript store on the machine, so `claudeai_seed.py` seeds a human's ledger from chats saved as claude.ai's web app fetches them (its docstring gives the request, and a console snippet that saves one byte for byte), then renders the page, as `adopt.py` does for sourcery 5 pages. The script was first written in a chat for tricksy (2026-11-27), lived only in that chat's sandbox, and had to be rebuilt from that chat's transcript for bangle; it lives here so that never happens again.
+
+- Seed again whenever a chat grows: each chat is the truth for its own session, and a row the chat no longer yields is refused, never dropped.
+- claude.ai moves a chat's current leaf only when a reply ends, so a chat saved mid-turn has one prompt past its leaf; it is read with an empty reply, which the page shows as still generating until the chat is seeded again.
+- The store-reader rule above holds here: every key, block type, tool, stop reason and file is in an allowlist surveyed from real chats or refused (`test_claudeai_seed_refuses_what_the_chats_have_not_shown`). Surveyed so far: the tricksy chats (2026-11-27) and the bangle chats (2026-12-01), which added the files Write and Edit calls leave on a message.
+- From the Claude desktop app, the built-in browser, once signed in to claude.ai, can save a chat's JSON to ~/Downloads; the human approves each download in the app.
+- The quals were checked by breaking the script 18 ways, one at a time, until each break turned a qual red. Do the same for any new check.

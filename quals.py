@@ -32,6 +32,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import adopt
+import claudeai_seed
 import sourcery as ace
 
 T0 = "2026-03-01T10:00:00.000Z"
@@ -6509,6 +6510,111 @@ OUTSIDE_METHODS = frozenset({
 })
 
 
+# ---------------------------------------- claude.ai chats (claudeai_seed.py)
+
+# A claude.ai chat as its web app fetches it (see claudeai_seed.py), built
+# up from these: every key the chats have shown, and nothing else, so a
+# qual can add one more to see it refused.
+CHAT_ROOT = "00000000-0000-4000-8000-000000000000"
+
+
+def chat_at(seconds):
+  """The instant seconds after T0, written as claude.ai writes times."""
+  return (utc(T0) + dt.timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+def chat_block(kind, start, stop=None, **extra):
+  """One content block of kind thinking, text, tool_use or tool_result,
+  stamped start (and stop) seconds after T0, with extra keys."""
+  base = {
+    "thinking": {"thinking": "hmm", "summaries": [], "cut_off": False, "hidden": False, "thinking_hidden": False,
+                 "truncated": False},
+    "text": {"citations": []},
+    "tool_use": {"integration_name": None, "message": "doing"},
+    "tool_result": {"integration_name": None, "is_error": False},
+  }[kind]
+  times = {"start_timestamp": chat_at(start), "stop_timestamp": chat_at(start if stop is None else stop)}
+  return {"type": kind} | times | base | extra
+
+
+def chat_human(created, text, attachments=(), files=()):
+  return {"sender": "human", "created_at": chat_at(created), "content": [chat_block("text", created, text=text)],
+          "attachments": list(attachments), "files": list(files)}
+
+
+def chat_assistant(created, content, files=(), stop_reason="end_turn"):
+  return {"sender": "assistant", "created_at": chat_at(created), "content": content, "attachments": [],
+          "files": list(files), "stop_reason": stop_reason}
+
+
+def chat_blob(name):
+  """What claude.ai keeps of a file a Write or Edit call wrote."""
+  return {"file_kind": "blob", "file_uuid": f"f-{name}", "file_name": name, "created_at": chat_at(0),
+          "uuid": f"f-{name}", "success": True, "size_bytes": 10, "download_source": "files-api"}
+
+
+def claudeai_chat(messages, uuid="chat-0001", leaf=-1):
+  """A chat of messages, each the next one's parent, its current leaf the
+  message at index leaf."""
+  chained, parent = [], CHAT_ROOT
+  for index, message in enumerate(messages):
+    chained.append({"uuid": f"{uuid}-m{index}", "text": "", "index": index, "updated_at": message["created_at"],
+                    "truncated": False, "sync_sources": [], "parent_message_uuid": parent} | message)
+    parent = chained[-1]["uuid"]
+  return {
+    "uuid": uuid, "name": "Fixture chat", "summary": "", "model": "claude-opus-5-5",
+    "created_at": chained[0]["created_at"], "updated_at": chained[-1]["created_at"],
+    "settings": {"effort_level": "max"}, "is_starred": False, "is_archived": False, "is_wiggle_enabled": False,
+    "workspace_upgraded": False, "is_multiplayer": False, "effective_thinking_mode": "auto", "is_temporary": False,
+    "platform": "web", "current_leaf_message_uuid": chained[leaf]["uuid"], "chat_messages": chained,
+    "offers_allowed": False, "unavailable_actions": [],
+  }
+
+
+CHAT_QUESTION = {
+  "question": "Which?", "header": "Pick", "multiSelect": False,
+  "options": [{"label": "A (Recommended)", "description": "a", "preview": "pre\nview"},
+              {"label": "B", "description": "b"}],
+}
+# The result text of CHAT_QUESTION answered by a click on its first option.
+CHAT_CLICK = (
+  'Your questions have been answered: "Which?"="A (Recommended)" selected preview:\npre\nview. '
+  "You can now continue with these answers in mind."
+)
+
+
+def chat_sample():
+  """The messages of a chat showing every reading claudeai_seed.py makes:
+  a typed prompt with pasted text, its reply's words around a Bash call;
+  a prompt whose reply opens with an AskUserQuestion, clicked, then words
+  and a SendUserMessage; a wakeup's words; a last prompt left with an
+  empty message."""
+  return [
+    chat_human(0, "hello\r\n  there", [{"id": "att1", "file_name": "", "file_size": 6, "file_type": "txt",
+                                        "extracted_content": "PASTED", "created_at": chat_at(0)}]),
+    chat_assistant(10, [
+      chat_block("thinking", 2, 5), chat_block("text", 10, text="Looking."),
+      chat_block("tool_use", 10, id="u1", name="Bash", input={}),
+      chat_block("tool_result", 10, tool_use_id="u1", name="Bash", content=[{"type": "text", "text": "ok"}]),
+      chat_block("text", 10, text="Done."),
+    ]),
+    chat_human(60, "next"),
+    chat_assistant(500, [
+      chat_block("thinking", 61, 62),
+      chat_block("tool_use", 500, id="u2", name="AskUserQuestion", input={"questions": [CHAT_QUESTION]}),
+      chat_block("tool_result", 500, tool_use_id="u2", name="AskUserQuestion",
+                 content=[{"type": "text", "text": CHAT_CLICK}]),
+      chat_block("thinking", 400, 401), chat_block("text", 500, text="Picked A."),
+      chat_block("tool_use", 500, id="u3", name="SendUserMessage", input={"message": "Told you."}),
+      chat_block("tool_result", 500, tool_use_id="u3", name="SendUserMessage",
+                 content=[{"type": "text", "text": "sent"}]),
+    ]),
+    chat_assistant(610, [chat_block("thinking", 600, 601), chat_block("text", 610, text="Agent back.")]),
+    chat_human(700, "ps"),
+    chat_assistant(701, []),
+  ]
+
+
 class CliQuals(Fixture):
   def setUp(self):
     super().setUp()
@@ -8106,7 +8212,8 @@ class CliQuals(Fixture):
     self.assertEqual((code, err), (2, f"Browser failed to open: {out_path.resolve()}\n"))
 
   def test_every_untranslated_error_and_no_other_opens_with_the_paste_line(self):
-    # Replicata: every UserError sourcery.py and adopt.py construct.
+    # Replicata: every UserError sourcery.py, adopt.py and
+    # claudeai_seed.py construct.
     # Expectata: one whose message is still Latin, as the TODO comment
     # right above it marks (AGENTS.md rule 7), opens with LATIN_PREFIX,
     # written out at that very spot, and one a human has translated, its
@@ -8114,7 +8221,7 @@ class CliQuals(Fixture):
     # and its LATIN_PREFIX together. Resultata (2026.11.04-a's first
     # try): no message wrote it; UserError added it to all but the one
     # raised with preface=().
-    for script in (Path(ace.__file__), Path(adopt.__file__)):
+    for script in (Path(ace.__file__), Path(adopt.__file__), Path(claudeai_seed.__file__)):
       source = script.read_text(encoding="utf-8")
       lines = source.splitlines()
       for node in ast.walk(ast.parse(source)):
@@ -9765,6 +9872,238 @@ class CliQuals(Fixture):
     self.adopted(five, out_path)
     self.assertEqual(out_path.read_text(encoding="utf-8"), ace.render_markdown(self.repo, {LOGIN: rows}))
     self.assertEqual(ace.page_credits(out_path), {(LOGIN, ace.holding(e)) for e in rows})
+
+  # ------------------------------------------------------- claudeai_seed.py
+
+  def seed_cli(self, argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+      code = claudeai_seed.run(argv)
+    return code, out.getvalue(), err.getvalue()
+
+  def chat_file(self, chat, name="chat.json"):
+    """chat written as a file in a folder of its own, out of the reach
+    of refused_by's look at the files beside the page."""
+    path = self.tmp / "chats" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(chat), encoding="utf-8")
+    return path
+
+  def seed_argv(self, *chats, login=LOGIN):
+    return [str(self.repo), str(self.tmp / "out.html"), login, *map(str, chats)]
+
+  def seeded(self, *chats, login=LOGIN):
+    """Seed chats into the ledgers beside out.html as login, expecting
+    success. Returns stdout."""
+    code, out, err = self.seed_cli(self.seed_argv(*chats, login=login))
+    self.assertEqual(code, 0, err)
+    return out
+
+  def seeded_rows(self, login=LOGIN):
+    """login's ledger beside out.html, its header left out: one dict per
+    row, its timestamp read back as an instant."""
+    rows = [json.loads(line) for line in self.ledger(login).read_text(encoding="utf-8").splitlines()[1:]]
+    return [row | {"timestamp": dt.datetime.fromisoformat(row["timestamp"])} for row in rows]
+
+  def test_claudeai_seed_reads_prompts_replies_ballots_and_times(self):
+    # Replicata: chat_sample's chat, seeded beside out.html as dreeves.
+    # Expectata: exit 0; dreeves's ledger holds four claude.ai rows, the
+    # chat's uuid their session, its name their title, its model and
+    # effort theirs: the typed prompt with its pasted text after a blank
+    # line, every character kept, its reply the two words around the Bash
+    # call, 8 s of work and 10 s wall; "next", its reply empty, 1 s of
+    # work; the click, a prompt with no typed words, stamped with the
+    # start of the thinking after it, its ballot picking the first
+    # option, its reply the words, the SendUserMessage message and the
+    # wakeup's words, 110 s of work and 210 s wall; "ps", nothing said.
+    # out.html credits every row to dreeves. stdout names the ledger,
+    # then the page, as written, and counts four prompts, four added.
+    # Resultata (2026-12-01): no claudeai_seed.py here; each seeding of
+    # a chat rebuilt one from an old chat's transcript.
+    out = self.seeded(self.chat_file(claudeai_chat(chat_sample())))
+    rows = self.seeded_rows()
+    self.assertEqual(
+      [(r["timestamp"], r["prompt"], r["reply"], r["elapsed"], r["wall"], [b["picked"] for b in r["ballots"]])
+       for r in rows],
+      [
+        (utc(T0), "hello\r\n  there\n\nPASTED", "Looking.\n\nDone.", 8.0, 10.0, []),
+        (utc(T0) + dt.timedelta(seconds=60), "next", "", 1.0, 0.0, []),
+        (utc(T0) + dt.timedelta(seconds=400), "", "Picked A.\n\nTold you.\n\nAgent back.", 110.0, 210.0,
+         [["A (Recommended)"]]),
+        (utc(T0) + dt.timedelta(seconds=700), "ps", "", 0.0, 0.0, []),
+      ],
+    )
+    self.assertEqual(
+      {(r["provider"], r["session"], r["title"], r["model"], r["effort"]) for r in rows},
+      {("claude.ai", "chat-0001", "Fixture chat", "claude-opus-5-5", "max")},
+    )
+    self.assertEqual(ace.page_credits(self.tmp / "out.html"),
+                     {(LOGIN, ("claude.ai", r["timestamp"])) for r in rows})
+    lines = out.splitlines()
+    self.assertEqual([lines[0].endswith(f" {self.ledger().resolve()}"), lines[1].endswith(f" {(self.tmp / 'out.html').resolve()}")], [True, True], out)
+    self.assertRegex(out, r": 4; [^:\n]*: 4\n")
+
+  def test_claudeai_seeding_again_changes_nothing(self):
+    # Replicata: chat_sample's chat seeded twice beside out.html.
+    # Expectata: the second exits 0, every file byte-identical, stdout
+    # counting four prompts and none added. Resultata (2026-12-01): no
+    # claudeai_seed.py here.
+    chat = self.chat_file(claudeai_chat(chat_sample()))
+    self.seeded(chat)
+    before = {path.name: path.read_bytes() for path in self.tmp.iterdir() if path.is_file()}
+    self.assertRegex(self.seeded(chat), r": 4; [^:\n]*: 0\n")
+    self.assertEqual({path.name: path.read_bytes() for path in self.tmp.iterdir() if path.is_file()}, before)
+
+  def test_claudeai_seed_refuses_a_chat_that_no_longer_yields_a_ledgers_prompt(self):
+    # Replicata: chat_sample's chat seeded beside out.html; then a fetch
+    # of it lacking its last prompt ("ps") and what followed. Expectata:
+    # the second refused, naming dreeves's ledger and the time of the
+    # prompt it would drop; nothing written. Resultata (2026-12-01): no
+    # claudeai_seed.py here.
+    self.seeded(self.chat_file(claudeai_chat(chat_sample())))
+    err = self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(claudeai_chat(chat_sample()[:5]), "older.json")))
+    self.assertIn(str(self.ledger()), err)
+    self.assertIn((utc(T0) + dt.timedelta(seconds=700)).isoformat(), err)
+
+  def test_claudeai_seed_reads_a_chat_fetched_mid_turn(self):
+    # Replicata: chat_sample's chat fetched while "ps" is answered: no
+    # message after it yet, and claude.ai's current leaf still the
+    # wakeup's message before it, since claude.ai moves the leaf only
+    # when a reply ends. Expectata: exit 0; the last row is "ps" with an
+    # empty reply, which the page, "ps" being its last exchange, shows
+    # as still generating. Resultata (2026-12-01, seeding the chat in
+    # which claudeai_seed.py was added here): refused as a branched chat.
+    self.seeded(self.chat_file(claudeai_chat(chat_sample()[:6], leaf=4)))
+    last = self.seeded_rows()[-1]
+    self.assertEqual((last["prompt"], last["reply"]), ("ps", ""))
+    self.assertIn(ace.empty_reply_note(True), (self.tmp / "out.html").read_text(encoding="utf-8"))
+
+  def test_claudeai_seed_refuses_a_branch_and_more_than_a_prompt_past_the_leaf(self):
+    # Replicata: chat_sample's chat (1) with a second prompt beside
+    # "next", both answering the first reply, as an edited prompt
+    # leaves them; (2) fetched with its current leaf on "next"'s reply,
+    # three messages before its last. Expectata: each refused, naming
+    # where; nothing written. Resultata (2026-12-01): no claudeai_seed.py
+    # here.
+    branched = claudeai_chat(chat_sample())
+    edited = branched["chat_messages"][2] | {"uuid": "chat-0001-edited"}
+    branched["chat_messages"].append(edited)
+    cases = {
+      "branched": (branched, "chat-0001-m1"),
+      "lagging": (claudeai_chat(chat_sample(), leaf=3), "chat-0001-m3"),
+    }
+    for name, (chat, where) in cases.items():
+      with self.subTest(name):
+        self.assertIn(where, self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat, f"{name}.json"))))
+
+  def test_claudeai_seed_reads_the_files_write_and_edit_stored(self):
+    # Replicata: a reply that writes a.py with Write, then edits it with
+    # Edit, its message holding (1) the two blobs claude.ai keeps of them,
+    # (2) one, (3) none, as the bangle chat showed both (2026-12-01); then
+    # the same holding (4) a third blob, no call left to have written it,
+    # (5) a blob of b.py, which no call wrote, (6) the two, the prompt's
+    # message holding one too. Expectata: (1) to (3) exit 0, the reply its
+    # words alone; (4) to (6) each refused, naming its message; nothing
+    # written. Resultata (2026-12-01, seeding the chat in which
+    # claudeai_seed.py was added here): refused at the first message
+    # holding a file; then, with one blob required per call, refused at a
+    # message whose Write left none.
+    def chat(blobs, prompt_files=()):
+      return claudeai_chat([
+        chat_human(0, "write a.py", files=prompt_files),
+        chat_assistant(10, [
+          chat_block("thinking", 1, 2),
+          chat_block("tool_use", 10, id="w", name="Write", input={"file_path": "/x/a.py", "content": "1"}),
+          chat_block("tool_result", 10, tool_use_id="w", name="Write", content=[{"type": "text", "text": "ok"}]),
+          chat_block("tool_use", 10, id="e", name="Edit", input={"file_path": "/x/a.py", "old_string": "1",
+                                                                  "new_string": "2"}),
+          chat_block("tool_result", 10, tool_use_id="e", name="Edit", content=[{"type": "text", "text": "ok"}]),
+          chat_block("text", 10, text="Wrote it."),
+        ], files=[chat_blob(name) for name in blobs]),
+      ])
+    for kept in (["a.py", "a.py"], ["a.py"], []):
+      with self.subTest(kept=kept):
+        self.seeded(self.chat_file(chat(kept)))
+        self.assertEqual([r["reply"] for r in self.seeded_rows()], ["Wrote it."])
+    for name, (bad, where) in {
+      "third blob": (chat(["a.py", "a.py", "a.py"]), "chat-0001-m1"),
+      "unwritten file": (chat(["a.py", "b.py"]), "chat-0001-m1"),
+      "prompt's blob": (chat(["a.py", "a.py"], prompt_files=[chat_blob("a.py")]), "chat-0001-m0"),
+    }.items():
+      with self.subTest(name):
+        self.assertIn(where, self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(bad, "bad.json"))))
+
+  def test_claudeai_seed_keys_the_chats_show_pass(self):
+    # Replicata: chat_sample's chat carrying each optional key the chats
+    # have shown: the chat's has_assistant_outputs, a text block's
+    # citations_grouping_mode and collapsible, a tool result's meta and
+    # structured_content. Expectata: exit 0, the rows those of the chat
+    # without them. Resultata (2026-12-01): no claudeai_seed.py here.
+    plain = self.chat_file(claudeai_chat(chat_sample()), "plain.json")
+    self.seeded(plain)
+    expected = self.ledger().read_bytes()
+    chat = claudeai_chat(chat_sample()) | {"has_assistant_outputs": True}
+    blocks = chat["chat_messages"][1]["content"]
+    blocks[1] |= {"citations_grouping_mode": "none", "collapsible": False}
+    blocks[3] |= {"meta": None, "structured_content": None}
+    self.seeded(self.chat_file(chat))
+    self.assertEqual(self.ledger().read_bytes(), expected)
+
+  def test_claudeai_seed_refuses_what_the_chats_have_not_shown(self):
+    # Replicata: chat_sample's chat with, one at a time: a key the chats
+    # have not shown on the chat, on a message, on a block; a block of a
+    # type they have not shown; a tool outside the known ones, which
+    # might carry the human's words; a stop reason they have not shown;
+    # a reply's segment opening with no thinking block; a prompt
+    # "Continue", button or typing undecided; a question allowing several
+    # picks; a pasted attachment that is a file. Expectata: each refused,
+    # naming where; nothing written. Resultata (2026-12-01): no
+    # claudeai_seed.py here.
+    def changed(change):
+      chat = claudeai_chat(chat_sample())
+      change(chat, chat["chat_messages"])
+      return chat
+    question = CHAT_QUESTION | {"multiSelect": True}
+    cases = {
+      "chat key": (lambda c, m: c.update(is_shared=False), "chat"),
+      "message key": (lambda c, m: m[1].update(rating=5), "chat-0001-m1"),
+      "block key": (lambda c, m: m[1]["content"][1].update(flagged=True), "chat-0001-m1 #1"),
+      "block type": (lambda c, m: m[1]["content"].insert(1, {"type": "image"}), "chat-0001-m1 #1"),
+      "tool": (lambda c, m: m[1]["content"][2].update(name="SendUserFile"), "chat-0001-m1 #2"),
+      "stop reason": (lambda c, m: m[1].update(stop_reason="max_tokens"), "chat-0001-m1"),
+      "segment": (lambda c, m: m[4]["content"].pop(0), "chat-0001-m4 #0"),
+      "Continue": (lambda c, m: m[2]["content"][0].update(text="Continue"), "chat-0001-m2"),
+      "several picks": (lambda c, m: m[3]["content"][1]["input"].update(questions=[question]), "chat-0001-m3 #2"),
+      "attached file": (lambda c, m: m[0]["attachments"][0].update(file_name="notes.txt"), "chat-0001-m0"),
+    }
+    for name, (change, where) in cases.items():
+      with self.subTest(name):
+        err = self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(changed(change), "bad.json")))
+        self.assertIn(f"\n{where}: ", err)
+
+  def test_claudeai_seed_refuses_a_prompt_another_humans_ledger_holds(self):
+    # Replicata: mister-person's ledger beside out.html holds a claude.ai
+    # prompt at T0, the instant of chat_sample's first; the chat is
+    # seeded as dreeves. Expectata: refused, naming mister-person's
+    # ledger; nothing written. Resultata (2026-12-01): no
+    # claudeai_seed.py here.
+    theirs = exchange(provider="claude.ai", session="their-chat", prompt="hello")
+    self.ledger("mister-person").write_text(ledger_text(self.repo.name, [theirs]), encoding="utf-8")
+    err = self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(claudeai_chat(chat_sample()))))
+    self.assertIn(str(self.ledger("mister-person")), err)
+
+  def test_claudeai_seed_refuses_one_chat_given_twice_and_bad_arguments(self):
+    # Replicata: claudeai_seed.py given (1) one chat in two files, (2)
+    # three arguments, (3) a login that is no GitHub login. Expectata:
+    # each refused, nothing written: (1) naming the chat's uuid, (2) with
+    # the usage text alone, (3) quoting the login. Resultata
+    # (2026-12-01): no claudeai_seed.py here.
+    chat = claudeai_chat(chat_sample())
+    twice = self.seed_argv(self.chat_file(chat, "a.json"), self.chat_file(chat, "b.json"))
+    self.assertIn("chat-0001", self.refused_by(self.seed_cli, twice))
+    self.assertEqual(self.refused_by(self.seed_cli, self.seed_argv()[:3]),
+                     f"{ace.LATIN_PREFIX}\n{claudeai_seed.USAGE}\n")
+    self.assertIn("'-dreeves'", self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat), login="-dreeves")))
 
   # ----------------------------------------------------------- Markdown
 
