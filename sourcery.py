@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.04-a"
+VERSION = "2026.12.04-b"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -4832,13 +4832,16 @@ JS = r"""
   };
   const days = []; // [date, header text], one per day header, in page order
   for (const header of document.querySelectorAll("main > h2.day")) header.remove();
+  const titles = new Map(
+    [...document.querySelectorAll(".minimap a")].map((a) => [a.getAttribute("href"), a.querySelector("title")]),
+  );
   for (const article of document.querySelectorAll("main > article.exchange")) {
     const time = article.querySelector("header time");
     const at = local(time.dateTime);
     const date = `${at.year}-${at.month}-${at.day}`;
     time.textContent = `${at.hour}:${at.minute}`;
     time.parentElement.title = `${date} ${at.weekday} ${at.hour}:${at.minute}:${at.second} ${at.timeZoneName}`;
-    const title = document.querySelector(`.minimap a[href="#${article.id}"] title`);
+    const title = titles.get(`#${article.id}`);
     title.textContent = [time.textContent, ...title.textContent.split(" ").slice(1)].join(" ");
     if (date !== days.at(-1)?.[0]) {
       days.push([date, `${date} ${at.weekday}`]);
@@ -4897,7 +4900,7 @@ sync();
 
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-# TODO: The zone marker on each day header, saying the day and the times
+# The zone marker on each day header, saying the day and the times
 # under it are in Coordinated Universal Time. UTC is the international
 # abbreviation, the same in every language, so it is kept as is rather
 # than put in Latin. The script replaces it with the browser's own name
@@ -5109,7 +5112,7 @@ def elapsed_html(exchange: Exchange) -> str:
   # time: an equal-at-display-precision span repeats the number beside
   # it, and a shorter one (activity credited off records later than the
   # last reply) answers a question nobody asked.
-  # TODO: Says the turn's full span by the wall clock, prompt to final
+  # Says the turn's full span by the wall clock, prompt to final
   # reply, beside the active working time already shown.
   wall = (
     f" · {elapsed_text(exchange.wall)} wall-clock time"
@@ -5948,7 +5951,7 @@ def run(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None)
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     write_output(cache_file, json.dumps({"key": key, "runs": runs + 1, "readings": readings}))
     output = options.output.resolve()
-    # TODO: Reports success with each path written (the runner's
+    # Reports success with each path written (the runner's
     # ledger, then the page), the number of exported prompts, and how
     # many of them each human's ledger holds, by login.
     print(
