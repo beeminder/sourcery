@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.04-b"
+VERSION = "2026.12.04-c"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -2806,6 +2806,13 @@ ANTIGRAVITY_MACHINE = frozenset({4, 5, 7, 8, 9, 17, 21, 23, 25, 81, 83, 85, 90, 
 # surveyed as machine notifications; any other kind (e.g. a user-queued
 # message) is refused.
 ANTIGRAVITY_SYSTEM_KINDS = frozenset({"task_notification"})
+# The CLI also sends this notice without a message kind. Its default inbox
+# format can carry arbitrary text, so all three copies must be this notice.
+ANTIGRAVITY_RESTART = (
+  "[Notice] All your background tasks have been stopped due to server restart. "
+  "Interrupted subagents are being resumed automatically and may report back on their own. "
+  "Please resume your work and restart tasks as needed."
+)
 # Generic tool names (step 132, metadata field 4.2) surveyed as carrying no
 # words from the human; any other tool (e.g. ask_question) is refused.
 ANTIGRAVITY_TOOLS = frozenset({
@@ -2824,6 +2831,14 @@ ANTIGRAVITY_DB_TABLES = frozenset({
 # this tool has not seen.
 ANTIGRAVITY_EMPTIED = 5
 ANTIGRAVITY_STATUSES = frozenset({2, 3, ANTIGRAVITY_EMPTIED, 6, 7})
+# Live SQLite steps carry the usual headers (1, 4, 5) and the tool (140)
+# or planner (20) payload. A waiting command also carries the permission
+# request (56). A completed interaction (147) can hold a typed response.
+ANTIGRAVITY_LIVE_STEPS = frozenset({
+  (ANTIGRAVITY_TOOL, "run_command", 1, (1, 4, 5, 140)),      # pending
+  (ANTIGRAVITY_TOOL, "run_command", 9, (1, 4, 5, 56, 140)),  # waiting for approval
+  (ANTIGRAVITY_PLANNER, None, 8, (1, 4, 5, 20)),              # generating
+})
 # The fields each payload may carry; anything else is a shape this tool has
 # not seen (an attachment, say) and must not pass quietly. On USER, 18 is a
 # small integer config message and 19 is the turn UUID; on PLANNER, 14 is an
@@ -2967,6 +2982,25 @@ def antigravity_time(stamp: int | bytes | None) -> dt.datetime:
   return dt.datetime.fromtimestamp(seconds, tz=UTC) + dt.timedelta(microseconds=nanos // 1000)
 
 
+def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) -> bool:
+  """Recognize the CLI's server-restart notice in its model, display and inbox forms."""
+  if sorted(n for n, _ in payload) != [1, 2, 4]:
+    return False
+  display, inbox = pb_message(payload, 2), pb_message(payload, 4)
+  stamp = antigravity_time(pb_get(inbox, 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+  return (
+    pb_text(payload, 1) ==
+    f"[Message] timestamp={stamp} sender=system priority=MESSAGE_PRIORITY_NORMAL content={ANTIGRAVITY_RESTART}"
+    and sorted(n for n, _ in display) == [1, 4, 10]
+    and pb_text(display, 1) == "System Message" and pb_get(display, 4) == 1
+    and pb_message(display, 10) == [(1, ANTIGRAVITY_RESTART.encode())]
+    and sorted(n for n, _ in inbox) == [1, 2, 3, 4, 5, 6, 11]
+    and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", pb_text(inbox, 1) or "") is not None
+    and pb_text(inbox, 2) == session and pb_text(inbox, 3) == "system"
+    and pb_text(inbox, 4) == ANTIGRAVITY_RESTART and pb_get(inbox, 5) == 2 and pb_get(inbox, 11) == 1
+  )
+
+
 def antigravity_pb_load(
   path: Path, key: bytes
 ) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
@@ -3096,9 +3130,12 @@ def antigravity_parse(
   pending = 0.0  # seconds the agent spent in steps since the last emitted message
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
-    if status not in ANTIGRAVITY_STATUSES:
-      raise ValueError(f"step status {status}")
     meta = pb_message(step, 5)
+    tool = pb_text(pb_message(meta, 4), 2) if kind == ANTIGRAVITY_TOOL else None
+    if status not in ANTIGRAVITY_STATUSES and (
+      kind, tool, status, tuple(sorted(n for n, _ in step))
+    ) not in ANTIGRAVITY_LIVE_STEPS:
+      raise ValueError(f"step status {status}")
     created = antigravity_time(pb_get(meta, 1))
     if kind == ANTIGRAVITY_USER:
       payload = pb_message(step, 19)
@@ -3123,11 +3160,11 @@ def antigravity_parse(
         pending = 0.0
       continue
     if kind == ANTIGRAVITY_SYSTEM_MESSAGE:
-      msg_kind = pb_text(pb_message(step, 114), 3)
-      if msg_kind not in ANTIGRAVITY_SYSTEM_KINDS:
+      payload = pb_message(step, 114)
+      msg_kind = pb_text(payload, 3)
+      if msg_kind not in ANTIGRAVITY_SYSTEM_KINDS and not antigravity_restart(payload, session):
         raise ValueError(f"system message {msg_kind!r}")
     elif kind == ANTIGRAVITY_TOOL:
-      tool = pb_text(pb_message(meta, 4), 2)
       if tool not in ANTIGRAVITY_TOOLS:
         raise ValueError(f"tool {tool!r}")
     elif kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE:

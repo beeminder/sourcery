@@ -11632,6 +11632,7 @@ def agmeta(created, start=None, end=None, model=1008, turn="turn-1"):
 
 
 AG_ARTIFACT = "file:///Users/someone/.gemini/antigravity/brain/conv-1/implementation_plan.md"
+AG_PERMISSION_REQUEST = pbm(56, pbm(21, pbm(1, pbb(1, "command"), pbb(2, "pwd"))))
 
 
 def aguser(text, created, workspace=None, status=3, click=None, extra=b""):
@@ -11649,7 +11650,7 @@ def aguser(text, created, workspace=None, status=3, click=None, extra=b""):
   return pbm(2, pbv(1, 14), pbv(4, status), agmeta(created, model=None), pbm(19, *payload, extra))
 
 
-def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1008, turn="turn-1", extra=b""):
+def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1008, turn="turn-1", extra=b"", status=3):
   payload = []
   if text is not None:
     payload += [pbb(1, text), pbb(8, text)]
@@ -11657,7 +11658,7 @@ def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1
     payload.append(pbb(3, thinking))
   if tool:
     payload.append(pbm(7, pbb(1, "call-1"), pbb(2, "list_dir"), pbb(3, "{}")))
-  return pbm(2, pbv(1, 15), pbv(4, 3), agmeta(created, start, end, model, turn), pbm(20, *payload, extra))
+  return pbm(2, pbv(1, 15), pbv(4, status), agmeta(created, start, end, model, turn), pbm(20, *payload, extra))
 
 
 def agnotify(created, start, end, text, model=1008, turn="turn-1"):
@@ -11706,7 +11707,7 @@ def write_ag(root, cid, plain):
   return path
 
 
-def agtool(name, created, start=None, end=None, model=1535, status=3, turn="turn-1"):
+def agtool(name, created, start=None, end=None, model=1535, status=3, turn="turn-1", extra=b""):
   """A type-132 generic tool step as Antigravity's .db store writes it."""
   meta_parts = [agstamp(1, created), pbm(4, pbb(1, "call-1"), pbb(2, name), pbb(3, "{}"))]
   if start is not None:
@@ -11715,7 +11716,7 @@ def agtool(name, created, start=None, end=None, model=1535, status=3, turn="turn
     meta_parts.append(pbv(11, model))
   meta_parts.append(pbb(12, turn))
   payload = pbm(140, pbm(1, pbb(1, "arg"), pbb(2, "val")), pbm(2, pbb(1, "ok")))
-  return pbm(2, pbv(1, 132), pbv(4, status), pbm(5, *meta_parts), payload)
+  return pbm(2, pbv(1, 132), pbv(4, status), pbm(5, *meta_parts), payload, extra)
 
 
 def agsysmsg(kind, created, text="[Message] done", turn="turn-1"):
@@ -11790,6 +11791,70 @@ class AntigravityQuals(Fixture):
   def parse(self, plain, repo=None):
     path = write_ag(self.tmp / "ag", "conv-1", plain)
     return ace.antigravity_exchanges(path, repo or self.repo, AG_TEST_KEY)
+
+  def test_live_step_statuses_the_stores_show_pass(self):
+    # Replicata: a command waits for approval (9), two commands are pending
+    # (1), and the planner is generating (8). Expectata: keep the prompt,
+    # available reply text and recorded spans. Resultata: "step status 9".
+    steps = [aguser("p", T0), agtool("run_command", T0, T0, T1, status=9, extra=AG_PERMISSION_REQUEST),
+             agtool("run_command", T1, status=1), agtool("run_command", T1, status=1),
+             agplanner(T1, None, None, text="partial reply", status=8)]
+    with open_ag_db(self.tmp, "live", steps, workspace=self.repo.as_uri()) as path:
+      exchanges, held = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply, e.elapsed) for e in exchanges],
+                     [("p", "partial reply", (utc(T1) - utc(T0)).total_seconds())])
+    self.assertEqual(held, {("Antigravity", utc(T0))})
+
+  def test_live_status_on_an_unrecognized_step_or_tool_stays_refused(self):
+    for name, step in {
+      "pending prompt": aguser("words", T1, status=1),
+      "generating tool": agtool("run_command", T1, status=8),
+      "waiting planner": agplanner(T1, None, None, text="words", status=9),
+      "waiting question": agtool("ask_question", T1, status=9, extra=AG_PERMISSION_REQUEST),
+      "waiting file read": agtool("read_file", T1, status=9, extra=AG_PERMISSION_REQUEST),
+      "permission response on a waiting command": agtool("run_command", T1, status=9,
+          extra=AG_PERMISSION_REQUEST + pbm(147, pbm(2, pbm(21, pbb(5, "words typed when declining"))))),
+      "unknown status": agtool("run_command", T1, status=99),
+    }.items():
+      with self.subTest(name), open_ag_db(self.tmp, "unknown", [aguser("p", T0), step],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_system_restart_notices_the_stores_show_pass(self):
+    # Replicata: after a server restart the CLI inserts a kindless system
+    # message in Etherpad, with the notice in the model, display and inbox
+    # copies. Expectata: retain the surrounding exchange. A change to any
+    # copy or its provenance is refused. Resultata: "system message None".
+    notice = ("[Notice] All your background tasks have been stopped due to server restart. "
+              "Interrupted subagents are being resumed automatically and may report back on their own. "
+              "Please resume your work and restart tasks as needed.")
+    wrapped = "[Message] timestamp=2026-03-01T10:00:00Z sender=system priority=MESSAGE_PRIORITY_NORMAL content=" + notice
+    def notification(model=wrapped, display=notice, inbox=notice, sender="system", extra=b"", block_extra=b""):
+      render = pbm(2, pbb(1, "System Message"), pbv(4, 1), pbm(10, pbb(1, display), block_extra))
+      message = pbm(4, pbb(1, "12345678-abcd-4321-9abc-123456789abc"), pbb(2, "conv-1"),
+                    pbb(3, sender), pbb(4, inbox), pbv(5, 2), agstamp(6, T0), pbv(11, 1))
+      return agstep(101, T1, None, None, payload=pbm(114, pbb(1, model), render, message, extra))
+    def read(step):
+      with open_ag_db(self.tmp, "conv-1", [aguser("prompt", T0), step, agplanner(T1, T1, T2, text="reply")],
+                      workspace=self.repo.as_uri()) as path:
+        return ace.antigravity_exchanges(path, self.repo)
+    exchanges, held = read(notification())
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("prompt", "reply")])
+    self.assertEqual(held, {("Antigravity", utc(T0))})
+    for label, change in {
+      "model text": {"model": wrapped + " more words"},
+      "display text": {"display": notice + " more words"},
+      "inbox text": {"inbox": notice + " more words"},
+      "sender": {"sender": "user"},
+      "unknown kind": {"extra": pbb(3, "user_queued_message")},
+      "unknown field": {"extra": pbb(9, "more words")},
+      "another content block": {"block_extra": pbb(2, "more words")},
+    }.items():
+      with self.subTest(label), self.assertRaises(ace.UserError) as caught:
+        read(notification(**change))
+      self.assertIn("conv-1.db", str(caught.exception))
 
   def test_key_is_read_from_the_installed_binary_by_digest(self):
     # Replicata: a binary holding many letter runs, one of them the key.
