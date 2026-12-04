@@ -71,7 +71,7 @@ def adopted_login(text: str) -> str:
   """The login text names, lowercased, as sourcery lowercases the login gh
   reports; anything that is no GitHub login is refused."""
   if not sourcery.GITHUB_LOGIN.fullmatch(text):
-    # TODO: Says the login given is no GitHub login (letters, digits,
+    # Says the login given is no GitHub login (letters, digits,
     # and single hyphens, 1 to 39 characters, no hyphen at either end),
     # quoting it, then the usage text.
     raise UserError(f"{LATIN_PREFIX}\n" f"Nomen GitHub invalidum: {text!r}\n\n{USAGE}")
@@ -86,13 +86,13 @@ def snapshot(page: Path, repo: Path) -> list[Exchange]:
     # someone typed, and the page must give back exactly what it holds.
     text = page.read_bytes().decode("utf-8")
   except (OSError, UnicodeDecodeError) as exc:
-    # TODO: Says the page to adopt could not be read as a UTF-8 file (it
+    # Says the page to adopt could not be read as a UTF-8 file (it
     # may be missing, a directory, unreadable, or not text), gives the
     # reason, and that nothing was written.
     raise UserError(f"{LATIN_PREFIX}\n" f"Pagina legi non potest: {page}\n{exc}\nNihil scriptum est.") from exc
   found = SNAPSHOT.findall(text)
   if len(found) != 1:
-    # TODO: Says the page carries not one snapshot but this many, so it
+    # Says the page carries not one snapshot but this many, so it
     # is no page sourcery 5 wrote and there is nothing to adopt: a page
     # sourcery 6 wrote needs no adopting (run sourcery.py on it), and
     # any other file is no sourcery page. Nothing was written.
@@ -111,14 +111,14 @@ def snapshot(page: Path, repo: Path) -> list[Exchange]:
     # no titles.
     exchanges = [sourcery.thaw(frozen, page, sourcery.ROW_SHAPES[1]) for frozen in data["exchanges"]]
   except (ValueError, TypeError, UserError) as exc:
-    # TODO: Says the page's snapshot is malformed, gives the reason, and
+    # Says the page's snapshot is malformed, gives the reason, and
     # that nothing was written.
     raise UserError(
       f"{LATIN_PREFIX}\n"
       f"Memoria paginae corrupta est: {page}\n{exc}\nNihil scriptum est."
     ) from exc
   if data["repo"] != repo.name:
-    # TODO: Says the page's snapshot belongs to another project, naming
+    # Says the page's snapshot belongs to another project, naming
     # both, and nothing was written. A snapshot names its project by the
     # name of the directory sourcery ran in: if this checkout's
     # directory (named) is that same project after all, rename the
@@ -137,7 +137,7 @@ def run(argv: Sequence[str] | None = None) -> int:
   args = list(sys.argv[1:] if argv is None else argv)
   try:
     if len(args) != 4:
-      # TODO: The usage text (see USAGE), shown when adopt.py is not
+      # The usage text (see USAGE), shown when adopt.py is not
       # given exactly four arguments.
       raise UserError(f"{LATIN_PREFIX}\n{USAGE}")
     repo = sourcery.canonical_repo(Path(args[0]).expanduser())
@@ -157,7 +157,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     claimed = sorted(h for h in map(holding, rows) if owners.get(h, login) != login)
     if claimed:
       (provider, when), owner = claimed[0], owners[claimed[0]]
-      # TODO: Says the page to adopt holds a prompt (agent and time)
+      # Says the page to adopt holds a prompt (agent and time)
       # that another human's ledger holds already, naming that human's
       # login and ledger: each prompt belongs to one human, so the
       # page cannot be adopted as the login given (named). Perhaps the
@@ -181,7 +181,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     # Two readings of one prompt are refused as sourcery refuses them,
     # among the rows adoption would write and render. A row the page
     # gave has no ledger line yet, so it is cited by the page.
-    # TODO: Says to delete the stale reading's line, a ledger's line as
+    # Says to delete the stale reading's line, a ledger's line as
     # cited, or, for a reading cited by the page, its line in the page's
     # snapshot, then rerun.
     sourcery.check_readings(

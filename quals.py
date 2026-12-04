@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -3542,7 +3543,7 @@ class CodexQuals(Fixture):
     # gap ending at one is not working time.
     machine = [
       cxitem({"type": kind, "id": f"m{n}"}, ts=T1)
-      for n, kind in enumerate(["SubAgentActivity", "McpToolCall", "CommandExecution", "Extension",
+      for n, kind in enumerate(["SubAgentActivity", "McpToolCall", "CommandExecution",
                                 "WebSearch", "ContextCompaction", "ImageView", "CollabAgentToolCall"])
     ]
     records = rewritten([cxmeta(str(self.repo)), cxuser("go", ts=T0), *machine, cxagent("done", ts=T2)])
@@ -3622,6 +3623,31 @@ class CodexQuals(Fixture):
     self.assertIn("codex_exchanges", str(ctx.exception))
     elsewhere = self.path([cxmeta("/elsewhere"), cxuser("go"), cxitem(item)], "elsewhere.jsonl")
     self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
+  def test_extension_items_without_a_string_kind_or_cross_matched_refused(self):
+    # Replicata: a rollout holds an Extension item missing its kind, or
+    # carrying a non-string kind, or whose kind is a non-Extension mute
+    # item type, or a non-Extension item whose type is an Extension kind.
+    # Expectata: each is refused, citing the file and line, in a session
+    # read for the repo; ignored in a session elsewhere. Resultata
+    # (2026.12.01-b): passed in silence, because "Extension" and the
+    # Extension kinds sat together in CODEX_MUTE_ITEMS behind one | match.
+    items = {
+      "no kind": {"type": "Extension", "id": "e1", "payload": "words"},
+      "null kind": {"type": "Extension", "kind": None, "id": "e2"},
+      "object kind": {"type": "Extension", "kind": {"name": "web.search"}, "id": "e3"},
+      "item type as extension kind": {"type": "Extension", "kind": "WebSearch", "id": "e4"},
+      "extension kind as item type": {"type": "web.search", "id": "e5"},
+    }
+    for name, item in items.items():
+      with self.subTest(name):
+        path = self.path([cxmeta(str(self.repo)), cxuser("go"), cxitem(item), cxagent("done", ts=T2)], f"{name}.jsonl")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:3\n", str(ctx.exception))
+        self.assertIn("codex_exchanges", str(ctx.exception))
+        elsewhere = self.path([cxmeta("/elsewhere"), cxuser("go"), cxitem(item)], f"{name}-elsewhere.jsonl")
+        self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
 
   def test_unseen_event_kinds_and_record_types_refused_in_sessions_read_for_the_repo(self):
     # Replicata: a rollout holds an event_msg of a kind, or a record of
@@ -7744,7 +7770,7 @@ class CliQuals(Fixture):
     # the row broken across lines, and the ledger refused.
     text = (
       'quote " backslash \\ slash / bs \b ff \f nl \n cr \r tab \t nul \x00 del \x7f '
-      "ls   ps   lit \\u003c amp & lt < gt > tag </script> cmt <!-- --> cdata ]]> "
+      "ls  ps  lit \\u003c amp & lt < gt > tag </script> cmt <!-- --> cdata ]]> "
       "astral \U0001F41D combining é crlf \r\n vt \x0b fs \x1c gs \x1d rs \x1e nel \x85 "
       'credit <article class="exchange claude" id="p1" data-login="x">'
     )
@@ -8160,6 +8186,87 @@ class CliQuals(Fixture):
       self.assertIn(text, page)
     self.assertIn("Prompts: 2", out)
 
+  def test_antigravity_conversation_left_without_a_prompt_refused(self):
+    # Replicata: a run reads an Antigravity conversation's prompt into the
+    # ledger; then the conversation stays in the store yielding no holding
+    # — either still carrying the repo's workspace with its prompt emptied,
+    # or having lost its workspace too (as when a protobuf schema change
+    # moves user steps or workspace URIs out of sight). Expectata: exit 2
+    # naming the session and its file, nothing written — the canary every
+    # other store's sessions get; meanwhile an unrelated workspace-less
+    # conversation never in the ledger does not trip it, and deleting the
+    # file keeps the ledger's prompt. Resultata (2026.12.01-b): exit 0,
+    # antigravity_exchanges never reporting to session_seen.
+    ws = self.repo.as_uri()
+    conv = write_ag(self.antigravity_root, "conv-1", agconv([
+      aguser("antigravity prompt", T0, workspace=ws),
+      agnotify(T0, T1, T2, "antigravity reply"),
+    ]))
+    write_ag(self.antigravity_root, "conv-unrelated", agconv([aguser("no workspace", T0)], cid="conv-unrelated"))
+    out_path = self.tmp / "out.html"
+    self.generate(out_path)
+    cases = {
+      "workspace kept, prompts emptied": agconv([
+        aguser(None, T0, workspace=ws, status=5),
+        agnotify(T0, T1, T2, "antigravity reply"),
+      ]),
+      "workspace and prompts gone": agconv([
+        aguser(None, T0, status=5),
+        agstep(82, T0, None, None, model=None, status=5),
+      ]),
+      "steps moved to unseen top-level field": b"".join([pbb(1, "owner-1"), pbb(99, "moved"), pbb(6, "conv-1")]),
+    }
+    for name, plain in cases.items():
+      with self.subTest(name):
+        write_ag(self.antigravity_root, "conv-1", plain)
+        err = self.refused([str(self.repo), str(out_path)])
+        self.assertIn(f"Sessio Antigravity conv-1 in reposito transcriptorum adhuc est ({conv})", err)
+        self.assertIn("Nihil scriptum est.", err)
+    conv.unlink()
+    out, page = self.generate(out_path)
+    self.assertIn("Prompts: 1", out)
+    self.assertIn("antigravity prompt", page)
+
+  def test_antigravity_db_with_wal_sidecars_reaches_the_page_and_orphan_sidecars_refused(self):
+    # Replicata: Antigravity stores a conversation in SQLite WAL mode
+    # (<uuid>.db with live uncheckpointed .db-wal and .db-shm sidecars
+    # beside it), with no .pb file and no Antigravity binary key on disk.
+    # Expectata: the page shows its prompt, reply, and model without
+    # calling antigravity_key; an orphan .db-wal or .db-shm with no .db
+    # beside it is refused; and if the .db stays in the store yielding no
+    # prompt, check_sessions refuses as for every other store. Resultata
+    # (2026.12.04-a): exit 2 refusing <uuid>.db because collect() allowed
+    # only .pb.
+    ws = self.repo.as_uri()
+    steps = [
+      aguser("db prompt", T0, extra=pbb(18, b"\x1a\x08\n\x06\x08\x00\x18\x01(\x03") + pbb(19, "msg-1")),
+      agtool("read_file", T0, "2026-03-01T10:00:01.000Z", "2026-03-01T10:00:02.000Z"),
+      agplanner(T0, "2026-03-01T10:00:02.000Z", "2026-03-01T10:00:05.000Z", text="db reply", model=1535,
+                extra=pbm(14, pbb(2, b"\x80\x81")) + pbb(15, "resp-id-1")),
+    ]
+    out_path = self.tmp / "out.html"
+    original_key = ace.antigravity_key
+    ace.antigravity_key = lambda: (_ for _ in ()).throw(AssertionError("should not read .pb key for .db"))
+    try:
+      with open_ag_db(self.antigravity_root, "conv-db", steps, workspace=ws, live_wal=True) as db_path:
+        self.assertTrue(db_path.with_suffix(".db-wal").is_file())
+        self.assertTrue(db_path.with_suffix(".db-shm").is_file())
+        out, page = self.generate(out_path)
+      self.assertIn("Prompts: 1", out)
+      for text in ("db prompt", "db reply", 'class="exchange antigravity"', "gemini-4-neon-xhigh"):
+        self.assertIn(text, page)
+      for orphan in ("stray.db-wal", "stray.db-shm"):
+        stray = self.antigravity_root / "conversations" / orphan
+        stray.write_bytes(b"orphan")
+        err = self.refused([str(self.repo), str(out_path)])
+        self.assertIn(f"{stray}\n", err)
+        stray.unlink()
+      with open_ag_db(self.antigravity_root, "conv-db", [aguser(None, T0, status=5)], workspace=ws):
+        err = self.refused([str(self.repo), str(out_path)])
+        self.assertIn(f"Sessio Antigravity conv-db in reposito transcriptorum adhuc est ({db_path})", err)
+    finally:
+      ace.antigravity_key = original_key
+
   def test_version_and_help_exit_zero(self):
     code, out, err = self.run_cli(["--version"])
     self.assertEqual((code, out, err), (0, f"{ace.VERSION}\n", ""))
@@ -8211,27 +8318,27 @@ class CliQuals(Fixture):
       ace.webbrowser.open = original
     self.assertEqual((code, err), (2, f"Browser failed to open: {out_path.resolve()}\n"))
 
-  def test_every_untranslated_error_and_no_other_opens_with_the_paste_line(self):
+  def test_latin_prefix_errors_carry_an_english_comment_and_no_todo(self):
     # Replicata: every UserError sourcery.py, adopt.py and
     # claudeai_seed.py construct.
-    # Expectata: one whose message is still Latin, as the TODO comment
-    # right above it marks (AGENTS.md rule 7), opens with LATIN_PREFIX,
-    # written out at that very spot, and one a human has translated, its
-    # TODO gone, does not; so translating one means removing its TODO
-    # and its LATIN_PREFIX together. Resultata (2026.11.04-a's first
-    # try): no message wrote it; UserError added it to all but the one
-    # raised with preface=().
+    # Expectata: Latin errors prefixed with LATIN_PREFIX work as intended
+    # (dreeves, 2026-12-04), so they keep an English recap comment right
+    # above them without a literal "TODO"; and no UserError carries a
+    # "TODO" comment above it (neither a LATIN_PREFIX error nor a
+    # translated English one). Resultata (2026.12.01-b): every
+    # LATIN_PREFIX error carried a TODO marker alongside its prefix.
     for script in (Path(ace.__file__), Path(adopt.__file__), Path(claudeai_seed.__file__)):
       source = script.read_text(encoding="utf-8")
       lines = source.splitlines()
       for node in ast.walk(ast.parse(source)):
         if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "UserError"):
           continue
-        above = itertools.takewhile(lambda line: line.lstrip().startswith("#"), reversed(lines[: node.lineno - 1]))
-        untranslated = any("TODO" in line for line in above)
+        above = list(itertools.takewhile(lambda line: line.lstrip().startswith("#"), reversed(lines[: node.lineno - 1])))
         opens = ast.get_source_segment(source, node.args[0]).startswith('f"{LATIN_PREFIX}\\n')
         with self.subTest(f"{script.name}:{node.lineno}"):
-          self.assertEqual(opens, untranslated)
+          self.assertFalse(any("TODO" in line for line in above))
+          if opens:
+            self.assertTrue(above)
 
   def test_minimum_python_version_enforced_at_parse_time(self):
     # The interpreter's parser is the version check: on Python < 3.10 the
@@ -11540,7 +11647,7 @@ def aguser(text, created, workspace=None, status=3, click=None, extra=b""):
   return pbm(2, pbv(1, 14), pbv(4, status), agmeta(created, model=None), pbm(19, *payload, extra))
 
 
-def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1008, turn="turn-1"):
+def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1008, turn="turn-1", extra=b""):
   payload = []
   if text is not None:
     payload += [pbb(1, text), pbb(8, text)]
@@ -11548,7 +11655,7 @@ def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1
     payload.append(pbb(3, thinking))
   if tool:
     payload.append(pbm(7, pbb(1, "call-1"), pbb(2, "list_dir"), pbb(3, "{}")))
-  return pbm(2, pbv(1, 15), pbv(4, 3), agmeta(created, start, end, model, turn), pbm(20, *payload))
+  return pbm(2, pbv(1, 15), pbv(4, 3), agmeta(created, start, end, model, turn), pbm(20, *payload, extra))
 
 
 def agnotify(created, start, end, text, model=1008, turn="turn-1"):
@@ -11595,6 +11702,86 @@ def write_ag(root, cid, plain):
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_bytes(agseal(plain))
   return path
+
+
+def agtool(name, created, start=None, end=None, model=1535, status=3, turn="turn-1"):
+  """A type-132 generic tool step as Antigravity's .db store writes it."""
+  meta_parts = [agstamp(1, created), pbm(4, pbb(1, "call-1"), pbb(2, name), pbb(3, "{}"))]
+  if start is not None:
+    meta_parts += [agstamp(6, start), agstamp(7, end)]
+  if model is not None:
+    meta_parts.append(pbv(11, model))
+  meta_parts.append(pbb(12, turn))
+  payload = pbm(140, pbm(1, pbb(1, "arg"), pbb(2, "val")), pbm(2, pbb(1, "ok")))
+  return pbm(2, pbv(1, 132), pbv(4, status), pbm(5, *meta_parts), payload)
+
+
+def agsysmsg(kind, created, text="[Message] done", turn="turn-1"):
+  """A type-101 system message step (e.g. task_notification)."""
+  payload = pbm(114, pbb(1, text), pbb(3, kind))
+  return pbm(2, pbv(1, 101), pbv(4, 3), agmeta(created, model=None, turn=turn), payload)
+
+
+@contextlib.contextmanager
+def open_ag_db(root, cid, wrapped_steps, workspace=None, live_wal=False, extra_sql=(), step_overrides=None):
+  """Write an Antigravity .db conversation matching the real SQLite schema.
+  When live_wal is True, keeps an uncheckpointed WAL connection open for
+  the duration of the context so .db-wal and .db-shm exist on disk."""
+  path = root / "conversations" / f"{cid}.db"
+  path.parent.mkdir(parents=True, exist_ok=True)
+  for suffix in ("", "-wal", "-shm"):
+    (path.parent / (path.name + suffix)).unlink(missing_ok=True)
+  con = sqlite3.connect(path)
+  try:
+    if live_wal:
+      con.execute("PRAGMA journal_mode=WAL")
+      con.execute("PRAGMA wal_autocheckpoint=0")
+    con.executescript(
+      "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);"
+      "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0,"
+      " has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob,"
+      " task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);"
+      "CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);"
+      "CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);"
+      "CREATE TABLE parent_references (idx integer PRIMARY KEY, data blob);"
+      "CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY DEFAULT 'main', data blob);"
+      "CREATE TABLE battle_mode_infos (idx integer PRIMARY KEY, data blob);"
+    )
+    con.execute("INSERT INTO trajectory_meta VALUES (?, ?, 4, 22)", (f"traj-{cid}", cid))
+    meta_parts = [agstamp(2, T0), pbb(6, cid)]
+    if workspace is not None:
+      meta_parts = [pbm(1, pbb(1, workspace), pbb(2, workspace)), *meta_parts, pbb(7, workspace)]
+    con.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (b"".join(meta_parts),))
+    overrides = step_overrides or {}
+    for idx, wrapped in enumerate(wrapped_steps):
+      step_bytes = ace.pb_get(ace.wire(wrapped), 2)
+      fields = ace.wire(step_bytes)
+      row = {
+        "step_type": ace.pb_get(fields, 1),
+        "status": ace.pb_get(fields, 4),
+        "has_subtrajectory": 0,
+        "metadata": ace.pb_get(fields, 5),
+        "step_payload": step_bytes,
+        "step_format": 0,
+        **overrides.get(idx, {}),
+      }
+      con.execute(
+        "INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (idx, row["step_type"], row["status"], row["has_subtrajectory"], row["metadata"], row["step_payload"], row["step_format"]),
+      )
+    for sql in extra_sql:
+      con.execute(sql)
+    con.commit()
+    if live_wal:
+      yield path
+    else:
+      con.close()
+      con = None
+      yield path
+  finally:
+    if con is not None:
+      con.close()
 
 
 class AntigravityQuals(Fixture):
@@ -11709,6 +11896,28 @@ class AntigravityQuals(Fixture):
     self.assertEqual(self.parse(agconv([aguser("x", T0, workspace=elsewhere), aguser("y", T1)])), ([], set()))
     self.assertEqual(self.parse(agconv([aguser("x", T0)])), ([], set()))
 
+  def test_session_seen_reports_attributed_and_unattributed_but_not_other_repos(self):
+    # Replicata: antigravity_exchanges reads a conversation in this repo
+    # with a prompt, one in this repo with all prompts emptied, one with
+    # no workspace at all, and one in another repo. Expectata: session_seen
+    # hears (session, True) for the live one, (session, False) for the
+    # emptied and workspace-less ones, and nothing for another repo's.
+    # Resultata (2026.12.01-b): antigravity_exchanges took no session_seen.
+    ws = self.repo.as_uri()
+    elsewhere = (self.tmp / "elsewhere").as_uri()
+    cases = {
+      "live in repo": (agconv([aguser("a", T0, workspace=ws)]), [("conv-1", True)]),
+      "emptied in repo": (agconv([aguser(None, T0, workspace=ws, status=5)]), [("conv-1", False)]),
+      "no workspace": (agconv([aguser("a", T0)]), [("conv-1", False)]),
+      "other repo": (agconv([aguser("a", T0, workspace=elsewhere)]), []),
+    }
+    for name, (plain, expected) in cases.items():
+      with self.subTest(name):
+        seen = []
+        path = write_ag(self.tmp / "ag", "conv-1", plain)
+        ace.antigravity_exchanges(path, self.repo, AG_TEST_KEY, lambda session, held: seen.append((session, held)))
+        self.assertEqual(seen, expected)
+
   def test_two_workspaces_in_one_conversation_fail_loudly(self):
     steps = [aguser("a", T0, workspace=self.repo.as_uri()), aguser("b", T1, workspace=(self.tmp / "other").as_uri())]
     with self.assertRaises(ace.UserError):
@@ -11776,6 +11985,76 @@ class AntigravityQuals(Fixture):
     self.assertEqual(ace.CSS.count("--antigravity:"), 1)
     self.assertIn(".exchange.antigravity { --provider: var(--antigravity); }", ace.CSS)
     self.assertEqual(ace.PROVIDER_SLUGS["Antigravity"], "antigravity")
+
+  def test_db_conversation_reads_prompts_replies_tools_and_wal(self):
+    # Replicata: an Antigravity .db conversation (in live WAL mode, with
+    # uncheckpointed frames in .db-wal) attributed via
+    # trajectory_metadata_blob, holding USER steps with fields 18 and 19,
+    # PLANNER steps with fields 14 and 15 and model enum 1535, a
+    # task_notification system message (101), and every surveyed generic
+    # tool step (132), including a live running (status 2) tool step.
+    # Expectata: exact prompts, replies, model "gemini-4-neon-xhigh",
+    # working time from planner and completed tool spans, holdings, and
+    # session_seen(session, True), without needing any .pb decryption key.
+    # Resultata (2026.12.04-a): antigravity_exchanges only opened sealed .pb.
+    ws = self.repo.as_uri()
+    tools = [
+      agtool(name, T0, f"2026-03-01T10:00:{2 * i + 1:02d}.000Z", f"2026-03-01T10:00:{2 * i + 2:02d}.000Z")
+      for i, name in enumerate(sorted(ace.ANTIGRAVITY_TOOLS))
+    ]
+    steps = [
+      aguser("first prompt", T0, extra=pbb(18, b"\x1a\x08\n\x06\x08\x00\x18\x01(\x03") + pbb(19, "u-1")),
+      *tools,
+      agsysmsg("task_notification", T0),
+      agplanner(T0, "2026-03-01T10:00:20.000Z", "2026-03-01T10:00:23.000Z", text="first reply", model=1535,
+                extra=pbm(14, pbb(2, b"\x80\x81")) + pbb(15, "resp-1")),
+      agtool("run_command", T0, status=2),  # live in-flight tool call (no end timestamp yet)
+    ]
+    seen = []
+    with open_ag_db(self.tmp / "ag", "conv-db", steps, workspace=ws, live_wal=True) as path:
+      exchanges, holdings = ace.antigravity_exchanges(path, self.repo, None, lambda s, h: seen.append((s, h)))
+    self.assertEqual(len(exchanges), 1)
+    ex = exchanges[0]
+    self.assertEqual((ex.prompt, ex.reply, ex.model, ex.session), ("first prompt", "first reply", "gemini-4-neon-xhigh", "conv-db"))
+    self.assertEqual(ex.elapsed, len(tools) + 3.0)
+    self.assertEqual(holdings, {("Antigravity", utc(T0))})
+    self.assertEqual(seen, [("conv-db", True)])
+
+  def test_db_unseen_shapes_fail_loudly(self):
+    # Replicata: an Antigravity .db conversation holding a shape not
+    # surveyed: an unseen tool name on step 132 (ask_question, which may
+    # hold a person's answer), an unseen system message kind on step 101,
+    # non-zero step_format, non-zero has_subtrajectory, an extra SQLite
+    # table, a step_type column disagreeing with the protobuf payload,
+    # two workspaces across metadata and user step, or corrupt bytes.
+    # Expectata: each raises UserError naming the .db file; an unseen tool
+    # in another repo's .db is ignored.
+    ws = self.repo.as_uri()
+    elsewhere = (self.tmp / "elsewhere").as_uri()
+    base = [aguser("p", T0)]
+    cases = {
+      "unseen tool": (base + [agtool("ask_question", T0)], {}, ()),
+      "unseen system message": (base + [agsysmsg("user_queued_message", T0)], {}, ()),
+      "step_format": (base, {0: {"step_format": 1}}, ()),
+      "has_subtrajectory": (base, {0: {"has_subtrajectory": 1}}, ()),
+      "mismatched step_type": (base, {0: {"step_type": 99}}, ()),
+      "mismatched status": (base, {0: {"status": 7}}, ()),
+      "extra table": (base, {}, ("CREATE TABLE extra_prompts (id integer PRIMARY KEY)",)),
+      "two workspaces": ([aguser("p", T0, workspace=elsewhere)], {}, ()),
+    }
+    for name, (steps, overrides, extra_sql) in cases.items():
+      with self.subTest(name):
+        with open_ag_db(self.tmp / "ag", f"bad-{name}", steps, workspace=ws, extra_sql=extra_sql, step_overrides=overrides) as path:
+          with self.assertRaises(ace.UserError) as caught:
+            ace.antigravity_exchanges(path, self.repo)
+          self.assertIn(path.name, str(caught.exception))
+    with open_ag_db(self.tmp / "ag", "other-repo", base + [agtool("ask_question", T0)], workspace=elsewhere) as path:
+      self.assertEqual(ace.antigravity_exchanges(path, self.repo), ([], set()))
+    corrupt = self.tmp / "ag" / "conversations" / "corrupt.db"
+    corrupt.write_bytes(b"not a sqlite database")
+    with self.assertRaises(ace.UserError) as caught:
+      ace.antigravity_exchanges(corrupt, self.repo)
+    self.assertIn("corrupt.db", str(caught.exception))
 
 
 # ------------------------------------------------------------------- ledgers
@@ -12541,7 +12820,7 @@ class LedgerQuals(Fixture):
     # non-ASCII characters kept, every line ending in a newline.
     # Resultata (v5.5.2): no ledgers; the snapshot was one JSON value.
     first = maximal_exchange()
-    second = maximal_exchange(timestamp=utc(T1), prompt="second\nline   é")
+    second = maximal_exchange(timestamp=utc(T1), prompt="second\nline  é")
     text = ace.ledger_text(self.repo.name, [first, second])
     self.assertTrue(text.endswith("\n"))
     lines = text.removesuffix("\n").split("\n")

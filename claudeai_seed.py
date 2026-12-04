@@ -155,7 +155,7 @@ def seeded_login(text: str) -> str:
   """The login text names, lowercased, as sourcery lowercases the login gh
   reports; anything that is no GitHub login is refused."""
   if not sourcery.GITHUB_LOGIN.fullmatch(text):
-    # TODO: Says the login given is no GitHub login (letters, digits,
+    # Says the login given is no GitHub login (letters, digits,
     # and single hyphens, 1 to 39 characters, no hyphen at either end),
     # quoting it, then the usage text.
     raise UserError(f"{LATIN_PREFIX}\n" f"Nomen GitHub invalidum: {text!r}\n\n{USAGE}")
@@ -165,7 +165,7 @@ def seeded_login(text: str) -> str:
 def unread_chat(path: Path, where: str, shape: object) -> UserError:
   """The refusal of a chat holding something this reader does not know:
   where in the chat it is, and the shape itself, as data."""
-  # TODO: Says this claude.ai chat file holds a shape claudeai_seed.py
+  # Says this claude.ai chat file holds a shape claudeai_seed.py
   # does not read, naming where in the chat it is (a message's uuid, and a
   # block's index in it) and quoting the shape: claudeai_seed.py needs
   # updating before this chat can be seeded. Nothing written.
@@ -380,7 +380,7 @@ def run(argv: Sequence[str] | None = None) -> int:
   args = list(sys.argv[1:] if argv is None else argv)
   try:
     if len(args) < 4:
-      # TODO: The usage text (see USAGE), shown when claudeai_seed.py is
+      # The usage text (see USAGE), shown when claudeai_seed.py is
       # given fewer than four arguments.
       raise UserError(f"{LATIN_PREFIX}\n{USAGE}")
     repo = sourcery.canonical_repo(Path(args[0]).expanduser())
@@ -393,7 +393,7 @@ def run(argv: Sequence[str] | None = None) -> int:
       rows = chat_exchanges(Path(chat).expanduser())
       twice = {row.session for row in rows} & {row.session for row in seeded}
       if twice:
-        # TODO: Says two of the chat files given hold the same chat,
+        # Says two of the chat files given hold the same chat,
         # naming its uuid: each chat is to be given once. Nothing written.
         raise UserError(f"{LATIN_PREFIX}\n" f"Idem colloquium bis datum est: {sorted(twice)[0]}\nNihil scriptum est.")
       seeded += rows
@@ -409,7 +409,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     lost = sorted(holding(row) for row in mine if ours(row) and holding(row) not in fresh)
     if lost:
       provider, when = lost[0]
-      # TODO: Says the login's ledger (named) holds a prompt of one of
+      # Says the login's ledger (named) holds a prompt of one of
       # these chats (agent and time) that the chat as given no longer
       # yields: perhaps the file given is an older fetch of the chat. A
       # ledger never drops a prompt, so nothing was written.
@@ -423,7 +423,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     claimed = sorted(h for h in fresh if owners.get(h, login) != login)
     if claimed:
       (provider, when), owner = claimed[0], owners[claimed[0]]
-      # TODO: Says a chat given holds a prompt (agent and time) that
+      # Says a chat given holds a prompt (agent and time) that
       # another human's ledger holds already, naming that human's login
       # and ledger: each prompt belongs to one human, so the chats cannot
       # be seeded as the login given (named). Nothing was written.
@@ -438,7 +438,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     # Two readings of one prompt are refused as sourcery refuses them,
     # among the rows seeding would write and render. A seeded row has no
     # ledger line yet, so it is cited by its chat file.
-    # TODO: Says to delete the stale reading's line from the ledger, as
+    # Says to delete the stale reading's line from the ledger, as
     # cited, then rerun.
     sourcery.check_readings(
       ledgers,

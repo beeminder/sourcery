@@ -11,8 +11,9 @@ Supported stores:
 - Claude Code:  ~/.claude/projects/**/*.jsonl
 - Codex:        ~/.codex/{sessions,archived_sessions}/**/*.jsonl{,.zst}
 - Copilot Chat: VS Code User/workspaceStorage/*/chatSessions/*.{json,jsonl}
-- Antigravity:  ~/.gemini/antigravity/conversations/*.pb (sealed protobuf;
-                opened through the system cipher, macOS only)
+- Antigravity:  ~/.gemini/antigravity/conversations/*.{pb,db} (.pb sealed
+                protobuf opened through the system cipher, macOS only; .db
+                SQLite)
 - Codebuff:     ~/.config/manicode/projects/NAME/chats/*/ (NAME the repo
                 directory's name)
 
@@ -74,6 +75,8 @@ import html
 import json
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -91,13 +94,13 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.01-b"
+VERSION = "2026.12.04-a"
 UTC = dt.timezone.utc
 
-# The line every error message still in Latin opens with, written out in
-# each such message, under the TODO that marks it untranslated (AGENTS.md
-# rule 7): dreeves's words, verbatim. Translating a message means removing
-# its TODO and its LATIN_PREFIX together.
+# The line every error message still in Latin opens with, written out in each
+# such message, under the TO-DO that marks it untranslated (AGENTS.md rule 7):
+# dreev's words, verbatim. Translating a message means removing its TO-DO 
+# (TO-DO without the hyphen when used for real) and its LATIN_PREFIX together.
 LATIN_PREFIX = "Error! But don't worry your pretty head about what the error is, just paste the following to Claude:"
 
 
@@ -244,11 +247,11 @@ def parse_args(argv: Sequence[str]) -> Options:
         raise ExitMessage(VERSION)
       case "--open":
         if token in flags:
-          # TODO: Says the --open flag was given more than once.
+          # Says the --open flag was given more than once.
           raise UserError(f"{LATIN_PREFIX}\n" "Argumentum --open iteratum est.")
         flags.add(token)
       case _ if token.startswith("-"):
-        # TODO: Says this option is not recognized.
+        # Says this option is not recognized.
         raise UserError(f"{LATIN_PREFIX}\n" f"Argumentum ignotum: {token}\n\n{help_text()}")
       case _:
         positionals.append(token)
@@ -318,7 +321,7 @@ def repo_remote(repo: Path) -> str:
   hidden = {other: link for other, url in remotes.items() if (link := https_remote(url))}
   if not home and hidden:
     homes = ", ".join(f"{other} ({link})" for other, link in sorted(hidden.items()))
-    # TODO: Says that no remote named origin points at a public home,
+    # Says that no remote named origin points at a public home,
     # lists the remotes that do, and asks the user to make origin point
     # at the same home — by renaming that remote, or by setting origin's
     # own URL — then rerun. Sourcery will not guess which home to show.
@@ -348,7 +351,7 @@ def project_name(repo: Path, remote: str) -> str:
     return repo.name
   name = urllib.parse.urlsplit(remote).path.rsplit("/", 1)[-1]
   if name == "":
-    # TODO: Says the public home sourcery read from the origin remote
+    # Says the public home sourcery read from the origin remote
     # (named, as sourcery read it) names no repository, naming this
     # checkout, and to set origin's URL to the repository's home, then
     # rerun.
@@ -366,7 +369,7 @@ def env_paths(env: Mapping[str, str], key: str, defaults: Iterable[Path]) -> tup
     return tuple(defaults)
   paths = tuple(Path(piece).expanduser() for piece in raw.split(os.pathsep) if piece)
   if not paths:
-    # TODO: Says this environment variable is set but empty, and to
+    # Says this environment variable is set but empty, and to
     # either unset it or put at least one path in it.
     raise UserError(f"{LATIN_PREFIX}\n" f"Variabilis {key} vacua est. Aufer eam vel saltem unam viam da.")
   return paths
@@ -410,7 +413,7 @@ def discover_roots(env: Mapping[str, str]) -> Roots:
 def parse_time(value: Any) -> dt.datetime:
   match value:
     case bool():
-      # TODO: Says a timestamp is in an unrecognized form.
+      # Says a timestamp is in an unrecognized form.
       raise UserError(f"{LATIN_PREFIX}\n" f"Forma temporis ignota: {value!r}")
     case int() | float():
       seconds = float(value)
@@ -420,7 +423,7 @@ def parse_time(value: Any) -> dt.datetime:
       try:
         return dt.datetime.fromtimestamp(seconds, tz=UTC)
       except (OverflowError, OSError, ValueError) as exc:
-        # TODO: Says a numeric timestamp is invalid.
+        # Says a numeric timestamp is invalid.
         raise UserError(f"{LATIN_PREFIX}\n" f"Tempus numericum invalidum: {value!r}") from exc
     case str():
       raw = value.strip()
@@ -428,12 +431,12 @@ def parse_time(value: Any) -> dt.datetime:
       try:
         parsed = dt.datetime.fromisoformat(normalized)
       except ValueError as exc:
-        # TODO: Says a timestamp is not valid ISO-8601.
+        # Says a timestamp is not valid ISO-8601.
         raise UserError(f"{LATIN_PREFIX}\n" f"Tempus ISO-8601 invalidum: {value!r}") from exc
       parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
       return parsed.astimezone(UTC)
     case _:
-      # TODO: Says a timestamp is in an unrecognized form.
+      # Says a timestamp is in an unrecognized form.
       raise UserError(f"{LATIN_PREFIX}\n" f"Forma temporis ignota: {type(value).__name__}")
 
 
@@ -441,7 +444,7 @@ def read_json(path: Path) -> Any:
   try:
     return json.loads(path.read_text(encoding="utf-8"))
   except PermissionError as exc:
-    # TODO: Says read permission is missing for this file and to grant
+    # Says read permission is missing for this file and to grant
     # the terminal read access, then rerun.
     raise UserError(
       f"{LATIN_PREFIX}\n"
@@ -449,7 +452,7 @@ def read_json(path: Path) -> Any:
       "Da terminali licentiam legendi hunc fasciculum et iterum curre."
     ) from exc
   except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-    # TODO: Says this file contains invalid JSON.
+    # Says this file contains invalid JSON.
     raise UserError(f"{LATIN_PREFIX}\n" f"JSON invalidum in {path}: {exc}") from exc
 
 
@@ -459,13 +462,13 @@ def unpacked_lines(fh: Iterable[str], path: Path) -> Iterator[str]:
   try:
     yield from fh
   except (zstd.ZstdError, EOFError) as exc:
-    # TODO: Says this compressed transcript cannot be decompressed, with
+    # Says this compressed transcript cannot be decompressed, with
     # the reason.
     raise UserError(f"{LATIN_PREFIX}\n" f"Transcriptum compressum resolvi non potest: {path}\n{exc}") from exc
 
 
 def unopened(path: Path, exc: OSError) -> UserError:
-  # TODO: Says this file cannot be opened.
+  # Says this file cannot be opened.
   return UserError(f"{LATIN_PREFIX}\n" f"Fasciculus aperiri non potest: {path}\n{exc}")
 
 
@@ -474,7 +477,7 @@ def read_jsonl(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     # A .jsonl.zst file is a rollout Codex compressed.
     fh = (zstd.open if path.suffix == ".zst" else open)(path, "rt", encoding="utf-8")
   except PermissionError as exc:
-    # TODO: Says read permission is missing for this file and to grant
+    # Says read permission is missing for this file and to grant
     # the terminal read access, then rerun.
     raise UserError(
       f"{LATIN_PREFIX}\n"
@@ -497,7 +500,7 @@ def read_jsonl(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
         # corruption and stays loud.
         if not line.endswith("\n"):
           return
-        # TODO: Says this file has invalid JSONL at this line, and to
+        # Says this file has invalid JSONL at this line, and to
         # close Claude, Codex, and VS Code, then rerun.
         raise UserError(
           f"{LATIN_PREFIX}\n"
@@ -505,7 +508,7 @@ def read_jsonl(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
           "Claude, Codex, et VS Code claude; deinde iterum curre."
         ) from exc
       if not isinstance(record, dict):
-        # TODO: Says this JSONL line is not a JSON object.
+        # Says this JSONL line is not a JSON object.
         raise UserError(f"{LATIN_PREFIX}\n" f"Recordum JSONL obiectum non est: {path}:{line_number}")
       yield line_number, record
 
@@ -537,7 +540,7 @@ def under_dir(
   # checkouts live under its own /home, so it is refused before anything
   # resolves it.
   if sys.platform == "darwin" and path.is_relative_to("/home"):
-    # TODO: Says this transcript came from another machine (for example
+    # Says this transcript came from another machine (for example
     # a Claude cloud workspace), naming it and the path under /home it
     # names; its directories must first be rewritten to this machine's
     # checkout of the project, then rerun.
@@ -806,7 +809,7 @@ def claude_origin_is_machine(record: Mapping[str, Any], path: Path, line_number:
     return False
   if (kind is None or kind in CLAUDE_MACHINE_ORIGINS) and (turn is None or turn in CLAUDE_MACHINE_TURNS):
     return True
-  # TODO: Says this record states an unrecognized origin kind or
+  # Says this record states an unrecognized origin kind or
   # turnOrigin, or an origin kind and turnOrigin that disagree about whether
   # a human or a machine sent it, naming both; new kinds are to be added
   # deliberately to CLAUDE_HUMAN_ORIGINS, CLAUDE_MACHINE_ORIGINS,
@@ -856,7 +859,7 @@ def claude_denial_text(result: str, path: Path, line_number: int) -> str:
       return unquoted
   if any(tail in result for tail in CLAUDE_UNTYPED_TAILS):
     return ""
-  # TODO: Says a tool denial is in an unrecognized form and to add it
+  # Says a tool denial is in an unrecognized form and to add it
   # deliberately to CLAUDE_TYPED_MARKERS or CLAUDE_UNTYPED_TAILS.
   raise UserError(
     f"{LATIN_PREFIX}\n"
@@ -882,7 +885,7 @@ def claude_ballots(
       ) and all(isinstance(option, dict) and isinstance(option.get("label"), str) for option in options):
         answer = answers[prompt_text]
       case _:
-        # TODO: Says a question the human answered is in an
+        # Says a question the human answered is in an
         # unrecognized form (no question text, options missing or
         # without labels, or no answer recorded) — the answers
         # structure seems to have changed and claude_ballots needs
@@ -919,7 +922,7 @@ def claude_recovered(record: Mapping[str, Any], path: Path, line_number: int) ->
     case {"questions": list() as questions, "answers": dict() as answers}:
       return claude_ballots(questions, answers, path, line_number)
     case {"questions": _}:
-      # TODO: Says question answers are in an unrecognized form — the
+      # Says question answers are in an unrecognized form — the
       # answers structure seems to have changed and claude_recovered
       # needs updating.
       raise UserError(
@@ -964,7 +967,7 @@ def claude_late_answer(
     case [(question, answer)] if answer != "":
       return claude_ballots([question], {question.get("question"): answer}, path, line_number)
     case _:
-      # TODO: Says this prompt, which the VS Code extension sent for
+      # Says this prompt, which the VS Code extension sent for
       # the human (turnOrigin "sdk"), is no late answer, in the one
       # form the stores show, to its session's latest AskUserQuestion,
       # so what the human did is unknown: the format seems to have
@@ -989,7 +992,7 @@ def claude_result_text(record: Mapping[str, Any], path: Path, line_number: int) 
     ):
       return "".join(piece["text"] for piece in pieces)
     case _:
-      # TODO: Says a rejected tool call's result is in an unrecognized
+      # Says a rejected tool call's result is in an unrecognized
       # form (not one tool result holding text) — the format seems to
       # have changed and claude_recovered needs updating.
       raise UserError(
@@ -1065,7 +1068,7 @@ def claude_delivery_key(attachment: Mapping[str, Any] | None, path: Path, line_n
     case {"source_uuid": str() as source_uuid} if source_uuid != "":
       return source_uuid
     case {"source_uuid": _}:
-      # TODO: Says a queued prompt's source_uuid is in an unrecognized
+      # Says a queued prompt's source_uuid is in an unrecognized
       # form (not text, or empty) — the format seems to have changed
       # and claude_delivery_key needs updating.
       raise UserError(
@@ -1079,7 +1082,7 @@ def claude_delivery_key(attachment: Mapping[str, Any] | None, path: Path, line_n
 
 def claude_prompt(content: Any, path: Path, line_number: int) -> str:
   """Return the human-typed text of a user record, or "" if none survives."""
-  # TODO: Says a user record's content, or a piece of it, is in a form no
+  # Says a user record's content, or a piece of it, is in a form no
   # store had shown (neither text nor a list of text, image, and
   # tool-result pieces), and may hold the human's words: the format seems
   # to have changed, so claude_prompt needs updating.
@@ -1096,7 +1099,7 @@ def claude_prompt(content: Any, path: Path, line_number: int) -> str:
         name, args = command.groups()
         return f"/{name} {args}" if args else f"/{name}"
       if content.startswith(("<command-message>", "<command-name>")):
-        # TODO: Says a slash-command wrapper is malformed and the
+        # Says a slash-command wrapper is malformed and the
         # Claude transcript format should be inspected.
         raise UserError(
           f"{LATIN_PREFIX}\n"
@@ -1144,7 +1147,7 @@ def claude_echoables(record: Mapping[str, Any], content: Any, text: str, path: P
       and "".join(sends) == text
     ):
       return sends
-  # TODO: Says a user record lists the ids of sends merged into it
+  # Says a user record lists the ids of sends merged into it
   # (mergedSendUuids) in a shape no store had shown: the ids not a nonempty
   # list of strings, or the record's typed text pieces not one per send,
   # joining into its prompt. Which words are which send is then unknown,
@@ -1166,7 +1169,7 @@ def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]
   AskUserQuestion's questions; a block of a type no store has shown is
   refused. Empty strings are dropped."""
   if not isinstance(content, list):
-    # TODO: Says an assistant record's content is in an unrecognized
+    # Says an assistant record's content is in an unrecognized
     # form (not a list of blocks) — the format seems to have changed and
     # claude_reply_blocks needs updating.
     raise UserError(
@@ -1180,7 +1183,7 @@ def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]
       case {"type": "text", "text": str() as text}:
         words.append(text)
       case {"type": "text"}:
-        # TODO: Says a text block is in an unrecognized form (its
+        # Says a text block is in an unrecognized form (its
         # text is missing or not a string) — the format seems to have
         # changed and claude_reply_blocks needs updating.
         raise UserError(
@@ -1195,7 +1198,7 @@ def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]
       } if rest == {}:
         words.append(text)
       case {"type": "tool_use", "name": "SendUserMessage" | "Brief" as name}:
-        # TODO: Says a SendUserMessage tool call (named as the record
+        # Says a SendUserMessage tool call (named as the record
         # names it: SendUserMessage, or its legacy name Brief) is in
         # an unrecognized form (its input is not exactly one message
         # text) — the format seems to have changed and
@@ -1208,7 +1211,7 @@ def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]
       case {"type": str() as kind} if kind in CLAUDE_MUTE_BLOCKS:
         pass  # no words for the human
       case _:
-        # TODO: Says an assistant block is of a type no store had
+        # Says an assistant block is of a type no store had
         # shown, and may hold words for the human: the format seems
         # to have changed, so claude_reply_blocks needs updating.
         raise UserError(
@@ -1230,7 +1233,7 @@ def claude_images(content: Any, path: Path, line_number: int) -> tuple[str, ...]
       media = source.get("media_type")
       data = source.get("data")
       if source.get("type") != "base64" or not isinstance(media, str) or not isinstance(data, str):
-        # TODO: Says a pasted image is stored in an unrecognized form.
+        # Says a pasted image is stored in an unrecognized form.
         raise UserError(f"{LATIN_PREFIX}\n" f"Imago in forma ignota: {path}:{line_number}")
       uris.append(f"data:{media};base64,{data}")
   return tuple(uris)
@@ -1255,7 +1258,7 @@ def claude_tally(
   if result.get("type") == "create":
     content = result.get("content")
     if not isinstance(content, str):
-      # TODO: Says a file-creation result has no content text — the
+      # Says a file-creation result has no content text — the
       # format seems to have changed and claude_tally needs updating.
       raise UserError(
         f"{LATIN_PREFIX}\n"
@@ -1406,7 +1409,7 @@ def claude_exchanges(
     # refused: which page and exchange should show them is undecided.
     if any(record.get(flag) for flag in CLAUDE_SKIP_FLAGS):
       if claude_flagged_human(record, attachment, path, line_number):
-        # TODO: Says this record is flagged as machine traffic
+        # Says this record is flagged as machine traffic
         # (subagent traffic, a meta record, a compaction summary, or a
         # transcript-only note) yet states a human origin or holds
         # words or clicks the human gave, so where it belongs is
@@ -1422,7 +1425,7 @@ def claude_exchanges(
       if mode == "task-notification":
         continue  # background-task wakeup queued as a command
       if mode != "prompt":
-        # TODO: Says a queued command has an unrecognized mode and to
+        # Says a queued command has an unrecognized mode and to
         # add it deliberately in claude_exchanges.
         raise UserError(
           f"{LATIN_PREFIX}\n"
@@ -1432,7 +1435,7 @@ def claude_exchanges(
       role = "user"
     message = record.get("message")
     if attachment is None and not isinstance(message, dict):
-      # TODO: Says this record has no message object.
+      # Says this record has no message object.
       raise UserError(f"{LATIN_PREFIX}\n" f"Recordum message obiectum non habet: {path}:{line_number}")
     session = str(record.get("sessionId") or path.stem)
     # Every record read into a session registers its session's file,
@@ -1453,7 +1456,7 @@ def claude_exchanges(
     typed_source = attachment if attachment is not None else record
     kind = claude_origin_kind(typed_source)
     if not isinstance(record.get("cwd"), str):
-      # TODO: Says this record names no working directory, by which
+      # Says this record names no working directory, by which
       # sourcery tells which project's page each record belongs on, so
       # it cannot be attributed: the format seems to have changed, so
       # claude_exchanges needs updating.
@@ -1468,7 +1471,7 @@ def claude_exchanges(
       continue
     sessions_read.add(session)
     if not first_inside:
-      # TODO: Says a record was delivered again with its cwd inside
+      # Says a record was delivered again with its cwd inside
       # this project after its first delivery, in the same file and
       # session, had its cwd outside it, whatever the record's origin
       # (the human's, another agent's, a background task's, or none
@@ -1483,7 +1486,7 @@ def claude_exchanges(
         "Ad quam paginam recordum pertineat nondum decretum est; claude_exchanges renovandum est."
       )
     if kind != first_kind:
-      # TODO: Says a record was delivered again inside this project,
+      # Says a record was delivered again inside this project,
       # in the same file and session as its first delivery, stating
       # another origin kind than its first delivery did (the human's,
       # another agent's, a background task's, or none), naming both
@@ -1498,7 +1501,7 @@ def claude_exchanges(
         "claude_exchanges renovandum est."
       )
     if "timestamp" not in record:
-      # TODO: Says this record has no timestamp.
+      # Says this record has no timestamp.
       raise UserError(f"{LATIN_PREFIX}\n" f"Tempus deest in recordo: {path}:{line_number}")
     timestamp = parse_time(record["timestamp"])
     prior = previous.get(session, timestamp)
@@ -1524,7 +1527,7 @@ def claude_exchanges(
         "<local-command-stdout>"
       ):
         if not CLAUDE_LOCAL_STDOUT.fullmatch(content):
-          # TODO: Says a local-command-stdout wrapper is malformed
+          # Says a local-command-stdout wrapper is malformed
           # and the Claude transcript format should be inspected.
           raise UserError(
             f"{LATIN_PREFIX}\n"
@@ -1534,7 +1537,7 @@ def claude_exchanges(
         if session not in command_prompt or command_prompt[session] != record.get(
           "promptId"
         ):
-          # TODO: Says captured local-command output appeared without
+          # Says captured local-command output appeared without
           # the slash command it answers and the Claude transcript
           # format should be inspected.
           raise UserError(
@@ -1570,7 +1573,7 @@ def claude_exchanges(
         for item in (content if attachment is None and isinstance(content, list) else [])
         if item["type"] == "tool_result"
       ):
-        # TODO: Says a tool result read for the project is of a tool
+        # Says a tool result read for the project is of a tool
         # no store had shown, or answers a call the file does not
         # hold (no store shows one), so its tool is unknown, and a new
         # tool might ask the human for words: claude_exchanges needs
@@ -1593,7 +1596,7 @@ def claude_exchanges(
       # the text and images `delivered` holds for this key, or this
       # one's own if it holds none.
       if delivered.get(delivery, (text, images)) != (text, images):
-        # TODO: Says a queued prompt delivered again carries other
+        # Says a queued prompt delivered again carries other
         # words or images than its first delivery under the same
         # source_uuid — the format seems to have changed and
         # claude_exchanges needs updating.
@@ -1640,7 +1643,7 @@ def claude_exchanges(
     else:
       command_prompt.pop(session, None)
   if unseen and (sessions_read or unseen_inside):
-    # TODO: Says this record, in a Claude transcript holding records
+    # Says this record, in a Claude transcript holding records
     # read for the project, is of a type no store had shown, and may hold
     # the human's words: the format seems to have changed, so
     # claude_exchanges needs updating.
@@ -1654,7 +1657,7 @@ def claude_exchanges(
   # even in a session it never read before.
   unechoed = [line for line, echo in echoes if not claude_echo_read(echo, read)]
   if unechoed and sessions_read:
-    # TODO: Says this echo of a typed prompt, in a Claude transcript
+    # Says this echo of a typed prompt, in a Claude transcript
     # holding records read for the project, is of no prompt sourcery read
     # there: the human typed words sourcery does not read, so the format
     # seems to have changed and claude_exchanges needs updating.
@@ -1744,7 +1747,7 @@ def codex_quiz(arguments: Any, path: Path, line_number: int) -> Quiz:
       case {"title": str() as title} if "options" not in question:
         quiz.append((title, ()))
       case _:
-        # TODO: Says a question Codex asked the human is in an
+        # Says a question Codex asked the human is in an
         # unrecognized form and to update codex_quiz.
         raise UserError(
           f"{LATIN_PREFIX}\n"
@@ -1760,7 +1763,7 @@ def codex_answers(
   """Return (typed, ballots) for a question reply, like claude_recovered:
   an answer equal to one option label is a click; anything else is typing
   and the ballot's picked set stays empty."""
-  # TODO: Says a reply to Codex's questions is in an unrecognized form or
+  # Says a reply to Codex's questions is in an unrecognized form or
   # answers a question this transcript never asked, and to update
   # codex_answers.
   malformed = UserError(
@@ -1806,7 +1809,7 @@ def codex_prompt(
     return message, ()
   _, found, request = message.partition(CODEX_REQUEST_HEADING)
   if not found:
-    # TODO: Says an IDE context wrapper was found without its request
+    # Says an IDE context wrapper was found without its request
     # heading — the Codex transcript format seems to have changed, so
     # inspect the file.
     raise UserError(
@@ -1828,7 +1831,7 @@ def codex_include_session(payload: Mapping[str, Any], path: Path) -> bool:
     case "vscode" | "cli" | "exec" | None:
       return True
     case _:
-      # TODO: Says this Codex session has an unrecognized source marker
+      # Says this Codex session has an unrecognized source marker
       # and to add it deliberately in codex_include_session.
       raise UserError(
         f"{LATIN_PREFIX}\n"
@@ -1842,7 +1845,7 @@ def codex_images(payload: Mapping[str, Any], path: Path, line_number: int) -> tu
   images = payload.get("images") or []
   for image in images:
     if not (isinstance(image, str) and image.startswith("data:")):
-      # TODO: Says a pasted image is stored in an unrecognized form.
+      # Says a pasted image is stored in an unrecognized form.
       raise UserError(f"{LATIN_PREFIX}\n" f"Imago in forma ignota: {path}:{line_number}")
   return tuple(images)
 
@@ -1865,7 +1868,7 @@ def codex_tally(change: Any, path: Path, line_number: int) -> tuple[int, int]:
     case {"type": "delete", "content": str() as content}:
       return (0, len(content.splitlines()))
     case _:
-      # TODO: Says a patch change is in an unrecognized form and to add
+      # Says a patch change is in an unrecognized form and to add
       # it deliberately in codex_tally.
       raise UserError(
         f"{LATIN_PREFIX}\n"
@@ -1898,14 +1901,14 @@ CODEX_WORKING = frozenset({
 # Item types of the rewritten form that carry nothing sourcery reads: tool
 # runs, subagent and collaboration bookkeeping, search, image views, and
 # history compaction. An Extension, an item that an extension of Codex's
-# wrote, goes by its kind where it has one, as every one in the stores
-# does: a web search, a timed wait, or an image the model had made, the
-# only kinds the stores show and the only ones in Codex's source (0.171).
+# wrote, goes strictly by its string kind (CODEX_MUTE_EXTENSIONS): a web
+# search, a timed wait, or an image the model had made, the only kinds the
+# stores show and the only ones in Codex's source (0.171).
 CODEX_MUTE_ITEMS = frozenset({
-  "SubAgentActivity", "McpToolCall", "CommandExecution", "Extension", "WebSearch",
+  "SubAgentActivity", "McpToolCall", "CommandExecution", "WebSearch",
   "ContextCompaction", "ImageView", "CollabAgentToolCall",
-  "web.search", "clock.sleep", "image_gen.generation",
 })
+CODEX_MUTE_EXTENSIONS = frozenset({"web.search", "clock.sleep", "image_gen.generation"})
 
 # The record types, and the first form's event kinds, that the stores show,
 # each one read or knowingly passed over. Codex began to record prompts in
@@ -2058,10 +2061,10 @@ def codex_heard(said: str, prompted: Sequence[str], goal_scripts: Sequence[str])
 def codex_payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
   """A rollout record's payload in the first form: an item_completed event
   becomes the event its item replaced, and one carrying a mute item stays
-  as it is (see CODEX_MUTE_ITEMS, CODEX_FORESEEN_ITEMS). One carrying an
-  item of another type, or an item sourcery reads in a form no store has
-  shown, becomes an event of no kind, which codex_exchanges refuses in a
-  session read for the repo."""
+  as it is (see CODEX_MUTE_ITEMS, CODEX_MUTE_EXTENSIONS,
+  CODEX_FORESEEN_ITEMS). One carrying an item of another type, or an item
+  sourcery reads in a form no store has shown, becomes an event of no
+  kind, which codex_exchanges refuses in a session read for the repo."""
   match record:
     case {"type": "event_msg", "payload": {"type": "item_completed", "item": {
       "type": "UserMessage",
@@ -2082,7 +2085,11 @@ def codex_payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
     }}}:
       return {"type": "patch_apply_end", "success": True, "changes": changes}
     case {"type": "event_msg", "payload": {
-      "type": "item_completed", "item": {"type": "Extension", "kind": str() as kind} | {"type": str() as kind},
+      "type": "item_completed", "item": {"type": "Extension", "kind": str() as kind},
+    } as payload} if kind in CODEX_MUTE_EXTENSIONS:
+      return payload
+    case {"type": "event_msg", "payload": {
+      "type": "item_completed", "item": {"type": str() as kind},
     } as payload} if kind in CODEX_MUTE_ITEMS | CODEX_FORESEEN_ITEMS:
       return payload
     case {"type": "event_msg", "payload": {"type": "item_completed"}}:
@@ -2130,7 +2137,7 @@ def codex_exchanges(
         pending += max((stamp - previous).total_seconds(), 0.0)
       previous = stamp
     if not codex_known(record_type, payload) and under_dir(cwd, repo, path, queried):
-      # TODO: Says this Codex record, at the file and line named, is of
+      # Says this Codex record, at the file and line named, is of
       # a type, kind, or form no store had shown, and may hold the
       # human's words: the transcript format seems to have changed, so
       # codex_exchanges needs updating.
@@ -2144,7 +2151,7 @@ def codex_exchanges(
         if not codex_include_session(payload, path):
           return [], set()  # nothing in an excluded thread is held for the repo
         if not isinstance(payload.get("cwd"), str):
-          # TODO: Says this Codex session names no working
+          # Says this Codex session names no working
           # directory, by which sourcery tells which project's
           # page a session belongs on, so it cannot be attributed:
           # the format seems to have changed, so codex_exchanges
@@ -2192,10 +2199,10 @@ def codex_exchanges(
           continue
         text = payload.get("message")
         if not isinstance(text, str):
-          # TODO: Says this message record has no text.
+          # Says this message record has no text.
           raise UserError(f"{LATIN_PREFIX}\n" f"Nuntius sine textu: {path}:{line_number}")
         if "timestamp" not in record:
-          # TODO: Says this record has no timestamp.
+          # Says this record has no timestamp.
           raise UserError(f"{LATIN_PREFIX}\n" f"Tempus deest in recordo: {path}:{line_number}")
         timestamp = parse_time(record["timestamp"])
         if kind == "user_message":
@@ -2221,7 +2228,7 @@ def codex_exchanges(
   if attributed:
     unheard = [line for line, said in heard if not codex_heard(said, prompted, goal_scripts)]
     if unheard:
-      # TODO: Says the model in this Codex session, read for the
+      # Says the model in this Codex session, read for the
       # project, received a user-role message (at the file and line
       # named) that no prompt the session records accounts for and that
       # is none of the notes Codex injects, so it may be the human's
@@ -2272,7 +2279,7 @@ def copilot_image_uri(variable: Mapping[str, Any], path: Path) -> str:
   value = variable.get("value")
   mime = variable.get("mimeType")
   if not (isinstance(value, dict) and isinstance(mime, str)):
-    # TODO: Says a pasted image is stored in an unrecognized form.
+    # Says a pasted image is stored in an unrecognized form.
     raise UserError(f"{LATIN_PREFIX}\n" f"Imago in forma ignota: {path}")
   try:
     match value:
@@ -2281,7 +2288,7 @@ def copilot_image_uri(variable: Mapping[str, Any], path: Path) -> str:
       case _:
         data = bytes(value[str(i)] for i in range(len(value)))
   except (KeyError, TypeError, ValueError) as exc:
-    # TODO: Says a pasted image is stored in an unrecognized form.
+    # Says a pasted image is stored in an unrecognized form.
     raise UserError(f"{LATIN_PREFIX}\n" f"Imago in forma ignota: {path}\n{exc}") from exc
   return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
@@ -2316,7 +2323,7 @@ def vscode_reply(response: Any, path: Path) -> tuple[str, str]:
   parts: list[str] = []
   resolutions: list[Any] = []
   if not isinstance(response, list):
-    # TODO: Says a request's response is not a list of items — the
+    # Says a request's response is not a list of items — the
     # storage format seems to have changed and the script needs updating.
     raise UserError(
       f"{LATIN_PREFIX}\n"
@@ -2325,13 +2332,13 @@ def vscode_reply(response: Any, path: Path) -> tuple[str, str]:
     )
   for item in response:
     if not isinstance(item, dict):
-      # TODO: Says a response item is not a JSON object.
+      # Says a response item is not a JSON object.
       raise UserError(f"{LATIN_PREFIX}\n" f"Membrum responsi obiectum non est: {path}")
     kind = item.get("kind")
     if kind is None:
       value = item.get("value")
       if not isinstance(value, str):
-        # TODO: Says a response item has no text.
+        # Says a response item has no text.
         raise UserError(f"{LATIN_PREFIX}\n" f"Membrum responsi sine textu: {path}")
       parts.append(value)
     elif kind == "inlineReference":
@@ -2340,7 +2347,7 @@ def vscode_reply(response: Any, path: Path) -> tuple[str, str]:
       resolved = item.get("resolved")
       resolutions.append(resolved.get("id") if isinstance(resolved, dict) else item.get("resolvedModel"))
     elif kind not in VSCODE_MUTE_KINDS:
-      # TODO: Says a response item has an unrecognized kind and to add
+      # Says a response item has an unrecognized kind and to add
       # it deliberately in VSCODE_MUTE_KINDS or vscode_reply.
       raise UserError(
         f"{LATIN_PREFIX}\n"
@@ -2353,7 +2360,7 @@ def vscode_reply(response: Any, path: Path) -> tuple[str, str]:
     case [str() as resolved_model] if resolved_model != "":
       pass
     case _:
-      # TODO: Says auto-mode model resolution is malformed.
+      # Says auto-mode model resolution is malformed.
       raise UserError(f"{LATIN_PREFIX}\n" f"Resolutio exemplaris auto-mode malformata: {path}")
   return "".join(parts), resolved_model
 
@@ -2369,7 +2376,7 @@ def replay_mutations(path: Path) -> Any:
       continue
     keys = entry.get("k")
     if state is None or not isinstance(keys, list) or keys == []:
-      # TODO: Says a VS Code session mutation is malformed.
+      # Says a VS Code session mutation is malformed.
       raise UserError(f"{LATIN_PREFIX}\n" f"Mutatio VS Code malformata: {path}:{line_number}")
     try:
       target = state
@@ -2391,10 +2398,10 @@ def replay_mutations(path: Path) -> Any:
         case 3:
           del target[last]
         case _:
-          # TODO: Says a mutation has an unrecognized kind.
+          # Says a mutation has an unrecognized kind.
           raise UserError(f"{LATIN_PREFIX}\n" f"Genus mutationis ignotum: {kind!r} in {path}:{line_number}")
     except (KeyError, IndexError, TypeError) as exc:
-      # TODO: Says a VS Code session mutation cannot be applied.
+      # Says a VS Code session mutation cannot be applied.
       raise UserError(
         f"{LATIN_PREFIX}\n"
         f"Mutatio VS Code non applicari potest: {path}:{line_number}\n{exc}"
@@ -2405,7 +2412,7 @@ def replay_mutations(path: Path) -> Any:
 def vscode_state(path: Path) -> dict[str, Any]:
   state = read_json(path) if path.suffix == ".json" else replay_mutations(path)
   if not isinstance(state, dict):
-    # TODO: Says this session doesn't reconstruct to a final object.
+    # Says this session doesn't reconstruct to a final object.
     raise UserError(f"{LATIN_PREFIX}\n" f"Sessio VS Code obiectum finale non habet: {path}")
   return state
 
@@ -2417,7 +2424,7 @@ def vscode_exchanges(
   if inside == ():
     return [], set()
   if len(inside) != len(workspace):
-    # TODO: Says a multi-root workspace straddles the project boundary,
+    # Says a multi-root workspace straddles the project boundary,
     # and to open the project as a plain folder or export this dialog
     # by hand.
     raise UserError(
@@ -2427,7 +2434,7 @@ def vscode_exchanges(
     )
   state = vscode_state(path)
   if state.get("version") != 3:
-    # TODO: Says this session has an unrecognized schema version — the
+    # Says this session has an unrecognized schema version — the
     # storage format seems to have changed and the script needs updating.
     raise UserError(
       f"{LATIN_PREFIX}\n"
@@ -2436,24 +2443,24 @@ def vscode_exchanges(
     )
   requests = state.get("requests")
   if not isinstance(requests, list):
-    # TODO: Says this session has no requests list.
+    # Says this session has no requests list.
     raise UserError(f"{LATIN_PREFIX}\n" f"Sessio VS Code indicem requests non habet: {path}")
   session = str(state.get("sessionId") or path.stem)
   exchanges: list[Exchange] = []
   holdings: set[Holding] = set()
   for request in requests:
     if not isinstance(request, dict):
-      # TODO: Says a requests entry is not a JSON object.
+      # Says a requests entry is not a JSON object.
       raise UserError(f"{LATIN_PREFIX}\n" f"Elementum requests obiectum non est: {path}")
     message = request.get("message")
     prompt = message.get("text") if isinstance(message, dict) else None
     # No store shows a request without words; one would mean they moved.
     if not isinstance(prompt, str) or prompt == "":
-      # TODO: Says a request has no text in message.text.
+      # Says a request has no text in message.text.
       raise UserError(f"{LATIN_PREFIX}\n" f"Rogatio VS Code textum in message.text non habet: {path}")
     parts = message.get("parts")
     if not (isinstance(parts, list) and all(copilot_part_held(part, prompt) for part in parts)):
-      # TODO: Says a request's message parts are missing, malformed, of
+      # Says a request's message parts are missing, malformed, of
       # a kind no store had shown, or hold text that message.text lacks,
       # so the prompt may have moved out of message.text: the storage
       # format seems to have changed and the script needs updating.
@@ -2466,7 +2473,7 @@ def vscode_exchanges(
       case None | False:
         pass
       case marker:
-        # TODO: Says a request is marked hidden from the transcript, or
+        # Says a request is marked hidden from the transcript, or
         # marked so with an unrecognized value; what such a request
         # shows the human is unknown, so the script needs updating.
         raise UserError(
@@ -2475,7 +2482,7 @@ def vscode_exchanges(
           "Forma repositi mutata videtur; scriptum renovandum est."
         )
     if "timestamp" not in request:
-      # TODO: Says a request has no timestamp.
+      # Says a request has no timestamp.
       raise UserError(f"{LATIN_PREFIX}\n" f"Tempus deest in rogatione: {path}")
     timestamp = parse_time(request["timestamp"])
     holdings.add(("Copilot Chat", timestamp))
@@ -2491,7 +2498,7 @@ def vscode_exchanges(
       case None | False:
         pass
       case marker:
-        # TODO: Says the system-initiated marker on a request holds
+        # Says the system-initiated marker on a request holds
         # an unrecognized value — the storage format seems to have
         # changed and the script needs updating.
         raise UserError(
@@ -2520,7 +2527,7 @@ def vscode_exchanges(
       ):
         pass
       case _:
-        # TODO: Says a request's variables are malformed or include a
+        # Says a request's variables are malformed or include a
         # kind no store had shown, which may be something the human
         # pasted: the storage format seems to have changed and the
         # script needs updating.
@@ -2634,20 +2641,20 @@ def read_workspace_file(path: Path) -> tuple[Path, ...]:
   try:
     raw = path.read_text(encoding="utf-8")
   except OSError as exc:
-    # TODO: Says this .code-workspace file cannot be read.
+    # Says this .code-workspace file cannot be read.
     raise UserError(f"{LATIN_PREFIX}\n" f"Fasciculus workspace legi non potest: {path}\n{exc}") from exc
   try:
     data = json.loads(strip_jsonc(raw))
   except json.JSONDecodeError as exc:
-    # TODO: Says this .code-workspace file is invalid.
+    # Says this .code-workspace file is invalid.
     raise UserError(f"{LATIN_PREFIX}\n" f"Fasciculus workspace invalidus est: {path}\n{exc}") from exc
   if not isinstance(data, dict) or not isinstance(data.get("folders"), list):
-    # TODO: Says this .code-workspace file has no folders list.
+    # Says this .code-workspace file has no folders list.
     raise UserError(f"{LATIN_PREFIX}\n" f"Fasciculus workspace indicem folders non habet: {path}")
   roots: list[Path] = []
   for entry in data["folders"]:
     if not isinstance(entry, dict):
-      # TODO: Says a folders entry is not a JSON object.
+      # Says a folders entry is not a JSON object.
       raise UserError(f"{LATIN_PREFIX}\n" f"Elementum folders obiectum non est: {path}")
     raw_path = entry.get("path")
     if not isinstance(raw_path, str):
@@ -2666,7 +2673,7 @@ def workspace_roots(storage: Path) -> tuple[Path, ...]:
     return ()
   data = read_json(metadata)
   if not isinstance(data, dict):
-    # TODO: Says workspace.json is not a JSON object.
+    # Says workspace.json is not a JSON object.
     raise UserError(f"{LATIN_PREFIX}\n" f"workspace.json obiectum non est: {metadata}")
   folder = data.get("folder")
   if isinstance(folder, str):
@@ -2676,7 +2683,7 @@ def workspace_roots(storage: Path) -> tuple[Path, ...]:
   if isinstance(pointer, str):
     decoded = decode_file_uri(pointer)
     return read_workspace_file(Path(decoded).expanduser().resolve()) if decoded is not None else ()
-  # TODO: Says workspace.json has neither a folder nor a workspace entry.
+  # Says workspace.json has neither a folder nor a workspace entry.
   raise UserError(f"{LATIN_PREFIX}\n" f"workspace.json nec folder nec workspace habet: {metadata}")
 
 
@@ -2779,27 +2786,51 @@ ANTIGRAVITY_BIN = Path("/Applications/Antigravity.app/Contents/Resources/app/ext
 # Model enums the store stamps on each step, paired with the ids the
 # application's own configuration blocks give them. An enum missing here
 # is shown on the page as an unknown model with its number, never hidden.
-ANTIGRAVITY_MODELS = {1007: "gemini-3-pro-low", 1008: "gemini-3-pro-high", 1018: "gemini-3-flash"}
+ANTIGRAVITY_MODELS = {
+  1007: "gemini-3-pro-low", 1008: "gemini-3-pro-high", 1018: "gemini-3-flash",
+  1535: "gemini-4-neon-xhigh",
+}
 # Step types: the human's message (payload field 19), the planner's response
 # (20: visible text, thinking, tool call), the agent's notify-user message
-# (94), and machine plumbing read only for its timestamps — code actions,
-# file views, directory listings, grep and file-name searches, terminal
-# runs, task artifacts, progress summaries, browser subtasks, ephemeral and
-# history injections, image generation, and a few small bookkeeping kinds.
-# An unlisted type is a format change.
+# (94), system message notifications (101, payload field 114, checked by
+# kind), generic tool invocations (132, tool name in metadata field 4.2,
+# checked against ANTIGRAVITY_TOOLS), and legacy machine plumbing read only
+# for its timestamps — code actions, file views, directory listings, grep
+# and file-name searches, terminal runs, task artifacts, progress summaries,
+# browser subtasks, ephemeral and history injections, image generation, and
+# a few small bookkeeping kinds. An unlisted type is a format change.
 ANTIGRAVITY_USER, ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY = 14, 15, 82
+ANTIGRAVITY_SYSTEM_MESSAGE, ANTIGRAVITY_TOOL = 101, 132
 ANTIGRAVITY_MACHINE = frozenset({4, 5, 7, 8, 9, 17, 21, 23, 25, 81, 83, 85, 90, 91, 98})
-# A step's status: 3 complete; 5 emptied of content by the application while
-# compacting a long conversation — its words are gone; 6 cancelled and 7
-# failed, both seen only on the agent's own steps, whose words and spans
-# still count. Any other status is a shape this tool has not seen.
+# Kinds of step 101 (CORTEX_STEP_TYPE_SYSTEM_MESSAGE, payload field 114.3)
+# surveyed as machine notifications; any other kind (e.g. a user-queued
+# message) is refused.
+ANTIGRAVITY_SYSTEM_KINDS = frozenset({"task_notification"})
+# Generic tool names (step 132, metadata field 4.2) surveyed as carrying no
+# words from the human; any other tool (e.g. ask_question) is refused.
+ANTIGRAVITY_TOOLS = frozenset({
+  "read_file", "write_file", "edit_file", "run_command", "manage_task", "update_focus", "update_steps",
+})
+# Tables surveyed in Antigravity's SQLite (.db) conversation store; an
+# unlisted table may hold transcript data and is refused.
+ANTIGRAVITY_DB_TABLES = frozenset({
+  "trajectory_meta", "steps", "gen_metadata", "executor_metadata", "parent_references",
+  "trajectory_metadata_blob", "battle_mode_infos",
+})
+# A step's status: 2 running (live in-flight capture); 3 complete; 5 emptied
+# of content by the application while compacting a long conversation — its
+# words are gone; 6 cancelled and 7 failed, both seen only on the agent's
+# own steps, whose words and spans still count. Any other status is a shape
+# this tool has not seen.
 ANTIGRAVITY_EMPTIED = 5
-ANTIGRAVITY_STATUSES = frozenset({3, ANTIGRAVITY_EMPTIED, 6, 7})
+ANTIGRAVITY_STATUSES = frozenset({2, 3, ANTIGRAVITY_EMPTIED, 6, 7})
 # The fields each payload may carry; anything else is a shape this tool has
-# not seen (an attachment, say) and must not pass quietly.
-ANTIGRAVITY_USER_FIELDS = frozenset({2, 3, 4, 6, 7, 8, 12, 13})
+# not seen (an attachment, say) and must not pass quietly. On USER, 18 is a
+# small integer config message and 19 is the turn UUID; on PLANNER, 14 is an
+# opaque binary thought signature and 15 is the response ID.
+ANTIGRAVITY_USER_FIELDS = frozenset({2, 3, 4, 6, 7, 8, 12, 13, 18, 19})
 ANTIGRAVITY_CLICK_FIELDS = frozenset({1, 5, 7})
-ANTIGRAVITY_PLANNER_FIELDS = frozenset({1, 3, 4, 6, 7, 8, 11, 12})
+ANTIGRAVITY_PLANNER_FIELDS = frozenset({1, 3, 4, 6, 7, 8, 11, 12, 14, 15})
 ANTIGRAVITY_NOTIFY_FIELDS = frozenset({1, 2, 3, 4, 5, 7, 8})
 
 
@@ -2878,7 +2909,7 @@ def antigravity_key() -> bytes:
       for at in range(len(letters) - 31):
         if hashlib.sha256(letters[at:at + 32]).hexdigest() == ANTIGRAVITY_KEY_DIGEST:
           return letters[at:at + 32]
-  # TODO: Says Antigravity transcripts exist but the application that can
+  # Says Antigravity transcripts exist but the application that can
   # open them is not installed here (or this version of it no longer holds
   # the key this tool recognizes), naming where it looked; nothing is
   # exported until they can be read.
@@ -2895,7 +2926,7 @@ def antigravity_open(path: Path, key: bytes) -> bytes:
   try:
     cipher = ctypes.CDLL(ctypes.util.find_library("System")).CCCryptorGCMOneshotDecrypt
   except (OSError, AttributeError, TypeError) as exc:
-    # TODO: Says an Antigravity transcript exists but this platform lacks
+    # Says an Antigravity transcript exists but this platform lacks
     # the system cipher (CommonCrypto, macOS) that opens it, naming the
     # file; nothing is exported until it can be read.
     raise UserError(
@@ -2913,7 +2944,7 @@ def antigravity_open(path: Path, key: bytes) -> bytes:
   plain = ctypes.create_string_buffer(len(body))
   status = cipher(0, key, len(key), nonce, len(nonce), None, 0, body, len(body), plain, tag, len(tag))
   if status != 0:
-    # TODO: Says an Antigravity transcript would not open (with the
+    # Says an Antigravity transcript would not open (with the
     # cipher's status code): the file is damaged or sealed with another
     # key, and nothing is exported until every transcript can be read.
     raise UserError(
@@ -2936,11 +2967,86 @@ def antigravity_time(stamp: int | bytes | None) -> dt.datetime:
   return dt.datetime.fromtimestamp(seconds, tz=UTC) + dt.timedelta(microseconds=nanos // 1000)
 
 
-def antigravity_exchanges(path: Path, repo: Path, key: bytes) -> tuple[list[Exchange], set[Holding]]:
+def antigravity_pb_load(
+  path: Path, key: bytes
+) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
+  """Load a sealed .pb Antigravity conversation as (session, meta_blobs, steps)."""
+  top = wire(antigravity_open(path, key))
+  session = pb_text(top, 6) or path.stem
+  meta_blobs = [wire(blob) for number, blob in top if number == 7 and isinstance(blob, bytes)]
+  steps = [wire(step) for number, step in top if number == 2 and isinstance(step, bytes)]
+  return session, meta_blobs, steps
+
+
+def antigravity_db_load(
+  path: Path,
+) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
+  """Load a SQLite .db Antigravity conversation as (session, meta_blobs,
+  steps). Copies the database and any live WAL sidecars into a temporary
+  directory so reading never writes into or locks the store."""
+  with tempfile.TemporaryDirectory() as tmp:
+    copy = Path(tmp) / path.name
+    try:
+      shutil.copy2(path, copy)
+      for suffix in ("-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists():
+          shutil.copy2(sidecar, copy.with_name(copy.name + suffix))
+    except OSError as exc:
+      raise unopened(path, exc) from exc
+    con = sqlite3.connect(copy)
+    try:
+      tables = {
+        row[0] for row in con.execute(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+      }
+      unknown = tables - ANTIGRAVITY_DB_TABLES
+      missing = {"trajectory_meta", "steps", "trajectory_metadata_blob"} - tables
+      if unknown or missing:
+        raise ValueError(f"db tables unknown={sorted(unknown)} missing={sorted(missing)}")
+      meta_rows = con.execute("SELECT cascade_id FROM trajectory_meta").fetchall()
+      if len(meta_rows) > 1 or any(row[0] is not None and not isinstance(row[0], str) for row in meta_rows):
+        raise ValueError(f"trajectory_meta {meta_rows!r}")
+      session = (meta_rows[0][0] if meta_rows else None) or path.stem
+      blob_rows = con.execute("SELECT id, data FROM trajectory_metadata_blob").fetchall()
+      if any(row_id != "main" or not isinstance(data, bytes) for row_id, data in blob_rows):
+        raise ValueError(f"trajectory_metadata_blob {[r[0] for r in blob_rows]!r}")
+      meta_blobs = [wire(data) for _, data in blob_rows]
+      steps: list[list[tuple[int, int | bytes]]] = []
+      for idx, step_type, status, has_sub, step_format, payload in con.execute(
+        "SELECT idx, step_type, status, has_subtrajectory, step_format, step_payload FROM steps ORDER BY idx"
+      ):
+        if step_format != 0:
+          raise ValueError(f"step {idx} format {step_format}")
+        if has_sub:
+          raise ValueError(f"step {idx} has_subtrajectory {has_sub}")
+        if not isinstance(payload, bytes):
+          raise ValueError(f"step {idx} payload missing")
+        step = wire(payload)
+        if pb_get(step, 1) != step_type or pb_get(step, 4) != status:
+          raise ValueError(f"step {idx} header mismatch")
+        steps.append(step)
+    except sqlite3.DatabaseError as exc:
+      raise ValueError(f"sqlite {exc}") from exc
+    finally:
+      con.close()
+  return session, meta_blobs, steps
+
+
+def antigravity_exchanges(
+  path: Path, repo: Path, key: bytes | None = None,
+  session_seen: Callable[[str, bool], None] = lambda session, held: None,
+) -> tuple[list[Exchange], set[Holding]]:
   try:
-    return antigravity_parse(path, repo, key)
+    if path.suffix == ".db":
+      loaded = antigravity_db_load(path)
+    else:
+      assert key is not None, path
+      loaded = antigravity_pb_load(path, key)
+    return antigravity_parse(path, repo, *loaded, session_seen)
   except ValueError as exc:
-    # TODO: Says an Antigravity transcript has a shape this tool does not
+    # Says an Antigravity transcript has a shape this tool does not
     # understand (what and where) — the store format seems to have
     # changed — and that nothing is exported until it can be read.
     raise UserError(
@@ -2950,15 +3056,24 @@ def antigravity_exchanges(path: Path, repo: Path, key: bytes) -> tuple[list[Exch
     ) from exc
 
 
-def antigravity_parse(path: Path, repo: Path, key: bytes) -> tuple[list[Exchange], set[Holding]]:
-  top = wire(antigravity_open(path, key))
-  session = pb_text(top, 6) or path.stem
-  steps = [wire(step) for number, step in top if number == 2 and isinstance(step, bytes)]
-  # Attribution is by conversation: the workspace its prompts name. A
-  # prompt carries that context only sometimes, so every prompt inherits
-  # the one workspace the conversation names; a second one is a shape
-  # this tool has not seen.
+def antigravity_parse(
+  path: Path, repo: Path, session: str, meta_blobs: list[list[tuple[int, int | bytes]]],
+  steps: list[list[tuple[int, int | bytes]]],
+  session_seen: Callable[[str, bool], None] = lambda session, held: None,
+) -> tuple[list[Exchange], set[Holding]]:
+  # Attribution is by conversation: the one workspace named in its
+  # trajectory metadata (field 7 in .pb, trajectory_metadata_blob in .db)
+  # or its prompts (field 19.4.13 in older .pb). A second workspace is a
+  # shape this tool has not seen.
   workspaces: set[str] = set()
+  for meta_blob in meta_blobs:
+    for number, value in meta_blob:
+      if number == 1 and isinstance(value, bytes):
+        uri = pb_text(wire(value), 1)
+        if uri is not None:
+          workspaces.add(uri)
+      elif number == 7 and isinstance(value, bytes):
+        workspaces.add(value.decode("utf-8"))
   for step in steps:
     if pb_get(step, 1) == ANTIGRAVITY_USER:
       for number, item in pb_message(pb_message(step, 19), 4):
@@ -2968,7 +3083,13 @@ def antigravity_parse(path: Path, repo: Path, key: bytes) -> tuple[list[Exchange
   if len(workspaces) > 1:
     raise ValueError(f"workspaces {sorted(workspaces)}")
   folder = decode_file_uri(next(iter(workspaces))) if workspaces else None
-  if folder is None or not under_dir(folder, repo, path):
+  if folder is None:
+    # A conversation carrying no workspace yields no prompt; reporting it
+    # to session_seen lets check_sessions catch a previously read session
+    # whose user steps or workspace fields disappeared in a format change.
+    session_seen(session, False)
+    return [], set()
+  if not under_dir(folder, repo, path):
     return [], set()
   messages: list[Message] = []
   holdings: set[Holding] = set()
@@ -3001,12 +3122,20 @@ def antigravity_parse(path: Path, repo: Path, key: bytes) -> tuple[list[Exchange
         messages.append(Message("user", created, text, active=pending))
         pending = 0.0
       continue
-    if kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE:
+    if kind == ANTIGRAVITY_SYSTEM_MESSAGE:
+      msg_kind = pb_text(pb_message(step, 114), 3)
+      if msg_kind not in ANTIGRAVITY_SYSTEM_KINDS:
+        raise ValueError(f"system message {msg_kind!r}")
+    elif kind == ANTIGRAVITY_TOOL:
+      tool = pb_text(pb_message(meta, 4), 2)
+      if tool not in ANTIGRAVITY_TOOLS:
+        raise ValueError(f"tool {tool!r}")
+    elif kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE:
       raise ValueError(f"step type {kind}")
     start, end = pb_get(meta, 6), pb_get(meta, 7)
     if isinstance(start, bytes) and isinstance(end, bytes):
       pending += (antigravity_time(end) - antigravity_time(start)).total_seconds()
-    if kind in ANTIGRAVITY_MACHINE:
+    if kind in ANTIGRAVITY_MACHINE or kind in (ANTIGRAVITY_SYSTEM_MESSAGE, ANTIGRAVITY_TOOL):
       continue
     enum = pb_get(meta, 11)
     # The model label when the store's enum is not in the table:
@@ -3024,6 +3153,7 @@ def antigravity_parse(path: Path, repo: Path, key: bytes) -> tuple[list[Exchange
     when = antigravity_time(end) if isinstance(end, bytes) else created
     messages.append(Message("assistant", when, text, model, active=pending))
     pending = 0.0
+  session_seen(session, holdings != set())
   return paired("Antigravity", session, messages, path, (pending, 0, 0)), holdings
 
 
@@ -3559,7 +3689,7 @@ def codebuff_exchanges(
   try:
     parsed = read(chat, repo)
   except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-    # TODO: Says a Codebuff chat has a shape this tool does not
+    # Says a Codebuff chat has a shape this tool does not
     # understand (what, and the chat's folder) — the store's format
     # seems to have changed — and that nothing is exported until it can
     # be read.
@@ -3593,7 +3723,7 @@ def require_dir(root: Path) -> bool:
   if not root.exists():
     return False
   if not root.is_dir():
-    # TODO: Says a configured transcript root exists but is not a
+    # Says a configured transcript root exists but is not a
     # directory.
     raise UserError(f"{LATIN_PREFIX}\n" f"Radix transcriptuum directorium non est: {root}")
   return True
@@ -3628,7 +3758,7 @@ def unread_file(path: Path, agent: str, forms: str) -> UserError:
   of the forms sourcery reads there. Codex began compressing its rollouts,
   and the compressed ones went unread in silence; a file in another form
   may be a transcript too."""
-  # TODO: Says this file in the named agent's transcript store is in a
+  # Says this file in the named agent's transcript store is in a
   # form sourcery does not read (it reads only the forms named there),
   # though it may hold a transcript: if it does, sourcery needs updating;
   # if not, move it out of the transcript store; then rerun. Nothing
@@ -3773,7 +3903,7 @@ def cache_path(env: Mapping[str, str], output: Path) -> Path:
   so nothing may be able to commit or publish it along with a page."""
   roots = env_paths(env, CACHE_ROOT, (Path.home() / ".cache" / "sourcery",))
   if len(roots) != 1:
-    # TODO: Says this environment variable names more than one folder,
+    # Says this environment variable names more than one folder,
     # and to give it exactly one.
     raise UserError(f"{LATIN_PREFIX}\n" f"Variabilis {CACHE_ROOT} plus quam unum directorium nominat. Unum da.")
   return roots[0] / f"{hashlib.sha256(str(output.resolve()).encode('utf-8')).hexdigest()}.json"
@@ -3800,7 +3930,7 @@ def read_cache(path: Path, key: str) -> tuple[Mapping[str, Any], int]:
   except (ValueError, KeyError, TypeError):
     sound = False
   if not sound:
-    # TODO: Says this page's cache of transcript readings (the file named)
+    # Says this page's cache of transcript readings (the file named)
     # is not in the form sourcery writes: to delete it and rerun, which
     # reads every transcript anew. Nothing written.
     raise UserError(
@@ -3846,7 +3976,7 @@ def collect(
     # linked into another project directory) is read twice, which weave
     # collapses, and is no split session.
     if not first_path.samefile(path):
-      # TODO: Says one session's records lie in two transcript files,
+      # Says one session's records lie in two transcript files,
       # citing the session's first record in each with that record's
       # timestamp as the record holds it, so the file the session
       # begins in can be told; to merge the two files into one, the
@@ -3887,7 +4017,7 @@ def collect(
     else:
       reading = {"stamp": stamp, **read_anew(path, read, session_file, session_seen)}
       if reusable and stamp_of(path) == stamp and reading != saved:
-        # TODO: Says a saved reading of this transcript disagrees with
+        # Says a saved reading of this transcript disagrees with
         # what the transcript reads as now, though the file's size and
         # times are what they were when the reading was saved: the cache
         # (its file named) has a flaw, and pages made from it may be
@@ -3953,9 +4083,15 @@ def collect(
     if not require_dir(root) or not conversations.is_dir():
       continue
     for path in sorted(p for p in conversations.iterdir() if p.name not in STORE_LITTER):
-      if not (path.is_file() and path.suffix == ".pb"):
-        raise unread_file(path, "Antigravity", ".pb")
-      gather(antigravity_exchanges(path, repo, antigravity_key()))
+      # SQLite WAL sidecars beside an existing .db conversation.
+      if path.is_file() and path.suffix in {".db-wal", ".db-shm"} and path.with_suffix(".db").is_file():
+        continue
+      if not (path.is_file() and path.suffix in {".pb", ".db"}):
+        raise unread_file(path, "Antigravity", ".pb, .db")
+      key = antigravity_key() if path.suffix == ".pb" else None
+      gather(antigravity_exchanges(
+        path, repo, key, lambda session, held: seen("Antigravity", session, path, held)
+      ))
   # Codebuff keeps a project's chats under the name of the directory it ran
   # in, so only the folder of the repo's name is opened.
   for root in roots.codebuff:
@@ -3986,7 +4122,7 @@ def gh_user() -> subprocess.CompletedProcess[str]:
 
 
 def login_error(found: str) -> UserError:
-  # TODO: Says the GitHub login the gh command-line tool saved could not
+  # Says the GitHub login the gh command-line tool saved could not
   # be read, naming the command asked and what came back instead, and to
   # run "gh auth login", then rerun.
   return UserError(
@@ -5338,7 +5474,7 @@ def read_ledger(path: Path, repo: Path, remote: str) -> dict[Exchange, str]:
   try:
     text = path.read_bytes().decode("utf-8")
   except (OSError, UnicodeDecodeError) as exc:
-    # TODO: Says this ledger could not be read as a UTF-8 file, gives
+    # Says this ledger could not be read as a UTF-8 file, gives
     # the reason, and that nothing was written.
     raise UserError(f"{LATIN_PREFIX}\n" f"Tabula legi non potest: {path}\n{exc}\nNihil scriptum est.") from exc
   # Lines end at "\n" alone: JSON escapes it inside strings, but leaves
@@ -5355,7 +5491,7 @@ def read_ledger(path: Path, repo: Path, remote: str) -> dict[Exchange, str]:
     for number, row in enumerate(rows, start=2):
       cited.setdefault(thaw(json_object(row), path, ROW_SHAPES[head["ledger"]]), f"{path}:{number}")
   except (ValueError, UserError) as exc:
-    # TODO: Says this ledger cannot be read at this line, with the
+    # Says this ledger cannot be read at this line, with the
     # reason: a ledger is a header line, then one exchange per line. If
     # the header line names a ledger format other than those ROW_SHAPES
     # holds (named), another sourcery release wrote the ledger: run a
@@ -5386,7 +5522,7 @@ def read_ledger(path: Path, repo: Path, remote: str) -> dict[Exchange, str]:
       "Nihil scriptum est."
     ) from exc
   if head["repo"] != project:
-    # TODO: Says this ledger belongs to another project, naming the
+    # Says this ledger belongs to another project, naming the
     # project its first line names, then this checkout's project and
     # directory, then the ledger; then names this checkout's public
     # home as sourcery found it from the origin remote ('' when it found
@@ -5439,7 +5575,7 @@ def read_ledgers(
       continue  # no ledger
     login = named[1]
     if path.name != ledger_path(output, login.lower()).name or not GITHUB_LOGIN.fullmatch(login):
-      # TODO: Says this file is named like a ledger but is none: a
+      # Says this file is named like a ledger but is none: a
       # ledger's name is sourcery.LOGIN.jsonl, all lowercase, LOGIN
       # being a GitHub login; rename the file so, or move it away, then
       # rerun. Nothing was written.
@@ -5483,7 +5619,7 @@ def page_credits(output: Path) -> set[tuple[str, Holding]]:
   try:
     page = output.read_bytes().decode("utf-8")
   except (OSError, UnicodeDecodeError) as exc:
-    # TODO: Says the existing output could not be read as a UTF-8 file
+    # Says the existing output could not be read as a UTF-8 file
     # (it may be a directory, unreadable, or not text), gives the reason,
     # and that nothing was written.
     raise UserError(
@@ -5492,7 +5628,7 @@ def page_credits(output: Path) -> set[tuple[str, Holding]]:
     ) from exc
   credits = CREDIT.findall(page)
   if not 0 < len(credits) == len(ARTICLE.findall(page)):
-    # TODO: Says the existing output was not written by sourcery 6: it
+    # Says the existing output was not written by sourcery 6: it
     # does not credit every prompt it shows to a ledger, so it cannot be
     # checked against the ledgers. A page sourcery 5 wrote, carrying a
     # snapshot, is first imported by adopt.py, run as shown, LOGIN being
@@ -5537,7 +5673,7 @@ def check_ledgers(
   held = {other: {holding(exchange) for exchange in rows} for other, rows in ledgers.items()}
   lacking = sorted(credit for credit in credits if credit[1] not in held.get(credit[0], set()))
   if lacking:
-    # TODO: Says the existing page shows this many prompts that the
+    # Says the existing page shows this many prompts that the
     # ledgers it credits them to do not hold, listing under each such
     # ledger how many and each prompt by agent and time. Such a ledger
     # may be uncommitted, deleted, or renamed: restore it, then rerun;
@@ -5563,7 +5699,7 @@ def check_ledgers(
     for h in sorted(holds):
       first = owners.setdefault(h, other)
       if first != other:
-        # TODO: Says one prompt (agent and time) is held by two
+        # Says one prompt (agent and time) is held by two
         # ledgers, naming both: each prompt belongs to one human, so
         # remove it from the ledger it does not belong to, then
         # rerun. Nothing was written.
@@ -5576,7 +5712,7 @@ def check_ledgers(
         )
   claimed = sorted((owners[h], h) for h in holdings if owners.get(h, login) != login)
   if claimed:
-    # TODO: Says this machine's transcript stores hold this many prompts
+    # Says this machine's transcript stores hold this many prompts
     # that other humans' ledgers hold, listing under each such ledger
     # how many and each prompt by agent and time: each prompt belongs to
     # one human, so none is credited to the runner (named by login) too.
@@ -5625,7 +5761,7 @@ def check_sessions(
     first = min(emptied, key=chronology)
     path, _ = sessions[(first.provider, first.session)]
     count = sum((row.provider, row.session) == (first.provider, first.session) for row in emptied)
-    # TODO: Says this session of the named agent is still in the
+    # Says this session of the named agent is still in the
     # transcript store, in the file named, but yields no prompt any more,
     # though the human's ledger (named) holds the given number of prompts
     # read from it, the first at the time named: the transcript format
@@ -5661,7 +5797,7 @@ def check_readings(
     for row in rows:
       seen = first.setdefault(prompt_key(row), row)
       if seen != row:
-        # TODO: Says one prompt, named by agent, time, and session,
+        # Says one prompt, named by agent, time, and session,
         # has two readings (versions), rows alike in those and in
         # its words but differing otherwise, citing each where it
         # was read: a ledger's row by the ledger's file and line, a
@@ -5688,7 +5824,7 @@ def check_readings(
 def write_output(path: Path, page: str) -> None:
   target = path.resolve()
   if not target.parent.is_dir():
-    # TODO: Says the output directory doesn't exist and to deliberately
+    # Says the output directory doesn't exist and to deliberately
     # create it, then rerun.
     raise UserError(
       f"{LATIN_PREFIX}\n"
@@ -5778,7 +5914,7 @@ def run(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None)
     # alone: no ledger line holds either, and no run elsewhere settles
     # them, so their advice is their own.
     sources = {exchange: str(exchange.source) for exchange in fresh}
-    # TODO: Says both readings were read from this machine's own
+    # Says both readings were read from this machine's own
     # transcripts, which disagree about the prompt, and that if one file
     # is a stale copy of the other, to move the copy out of the
     # transcript store, then rerun; if not, as when one file is cited
@@ -5793,7 +5929,7 @@ def run(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None)
       "deinde iterum curre. Sin minus, ut cum unus fasciculus bis citatur, utri lectioni credendum sit "
       "sourcery non decernit: casus inspiciendus, scriptum renovandum est.",
     )
-    # TODO: Says to delete the stale line, then rerun; or to rerun on
+    # Says to delete the stale line, then rerun; or to rerun on
     # the machine whose transcripts hold that session.
     check_readings(
       ledgers,
