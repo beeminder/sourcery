@@ -627,7 +627,12 @@ CLAUDE_CANNED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 # value an id, a tool name, or a fixed word; data-flow-incomplete, {type,
 # v, sessionId}, marks that list as having lost entries; and derived-from
 # lists the sessions this one continues, each {type, id, via}, via saying
-# how: resume or compact). The
+# how: resume or compact; and, from 2.1.337 on, api-request-route, {type,
+# provider, credential, sessionId}, where the session's requests went: the
+# binary writes each field only as a word from a fixed list (provider
+# anthropic, bedrock, vertex, and the like; credential login, key, token,
+# cloud, gateway, or none), "other" for any word outside it, or
+# "unrecorded" in both). The
 # session's custom-title is read, in the one shape the stores show (see
 # claude_record_known). Typed prompts once hid in attachment records
 # nobody had classified, so a record of any other type, or of none, in a
@@ -638,7 +643,7 @@ CLAUDE_RECORDS = frozenset({
   "api-request", "api-request-blob", "api-request-shape", "atis-latch", "file-history-snapshot",
   "file-history-delta", "bridge-session", "mode", "frame-link", "artifact-autoreact-ledger",
   "artifact-comment-monitor", "cost-state", "tools-used", "permission-mode", "agent-name", "pr-link",
-  "session-owner", "data-flow-records", "data-flow-incomplete", "derived-from",
+  "session-owner", "data-flow-records", "data-flow-incomplete", "derived-from", "api-request-route",
 })
 
 # Record types the stores have not shown in session files read for a repo

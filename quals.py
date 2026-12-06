@@ -2311,10 +2311,13 @@ class ClaudeQuals(Fixture):
     # records Claude Code 2.1.327 began writing: a data-flow-records
     # list of each kind of entry the stores show (a tool call, a model
     # response, an event), the data-flow-incomplete mark, and the
-    # derived-from list of the sessions this one continues. Expectata:
+    # derived-from list of the sessions this one continues; and the
+    # api-request-route records Claude Code 2.1.337 writes, each naming
+    # where the session's requests went in two fixed words. Expectata:
     # the file yields its exchange, these records holding ids, tool
     # names, and fixed words alone. Resultata (2026.11.16-a): refused,
-    # each being a record of an unseen type.
+    # each being a record of an unseen type; and (2026.12.05, etherpad)
+    # likewise at the first api-request-route.
     cwd = str(self.repo)
     quiet = [
       {"type": kind, "sessionId": "cs1"}
@@ -2341,7 +2344,10 @@ class ClaudeQuals(Fixture):
          {"type": "derived-from", "v": 1, "sessionId": "cs1", "sessions": [
            {"type": "claude_code_session", "id": "cs0", "via": "resume"},
            {"type": "claude_code_session", "id": "cs0", "via": "compact"},
-         ]}]
+         ]},
+         {"type": "api-request-route", "provider": "anthropic", "credential": "login", "sessionId": "cs1"},
+         {"type": "api-request-route", "provider": "unrecorded", "credential": "unrecorded",
+          "sessionId": "cs1"}]
     got = ace.claude_exchanges(
       self.path([*quiet, cu("go", cwd=cwd), ca([{"type": "text", "text": "done"}], cwd=cwd)]), self.repo
     )[0]
