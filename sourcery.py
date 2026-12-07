@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.04-c"
+VERSION = "2026.12.06-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -2820,8 +2820,12 @@ ANTIGRAVITY_RESTART = (
 )
 # Generic tool names (step 132, metadata field 4.2) surveyed as carrying no
 # words from the human; any other tool (e.g. ask_question) is refused.
+# schedule sets a timer whose Prompt the model writes; it fires back into
+# the conversation as a task_notification system message (powersum,
+# 2026-12-06).
 ANTIGRAVITY_TOOLS = frozenset({
   "read_file", "write_file", "edit_file", "run_command", "manage_task", "update_focus", "update_steps",
+  "schedule",
 })
 # Tables surveyed in Antigravity's SQLite (.db) conversation store; an
 # unlisted table may hold transcript data and is refused.
@@ -2852,6 +2856,30 @@ ANTIGRAVITY_USER_FIELDS = frozenset({2, 3, 4, 6, 7, 8, 12, 13, 18, 19})
 ANTIGRAVITY_CLICK_FIELDS = frozenset({1, 5, 7})
 ANTIGRAVITY_PLANNER_FIELDS = frozenset({1, 3, 4, 6, 7, 8, 11, 12, 14, 15})
 ANTIGRAVITY_NOTIFY_FIELDS = frozenset({1, 2, 3, 4, 5, 7, 8})
+# A step's top-level fields (the Step message in the CLI's own protobuf
+# descriptors, ~/.gemini/bin/agy) that the stores show: the header (type 1,
+# status 4, metadata 5); the payload of each step type surveyed; error
+# details (31); the agent's request for permission (56); the permissions
+# granted so far (133) and the human's answer to a request (147), both
+# checked by antigravity_permissions; a background command's task details
+# (148: its id, log path, and the model's title and progress); an
+# extensions block, which has no fields (158); and a browser subtask's
+# nested trajectory (6). Any other field, such as user annotations (69),
+# attachments (155) or a generic sub-step (159), may hold what a person
+# typed or attached.
+ANTIGRAVITY_STEP_FIELDS = frozenset({
+  1, 4, 5, 6, 31, 56, 133, 147, 148, 158,
+  9, 10, 13, 14, 15, 19, 20, 24, 28, 30, 34, 93, 94, 95, 97, 103, 104, 111, 114, 140,
+})
+# A system message's fields (payload 114) that the stores show: the text
+# the model reads (1), its display (2), its kind (3) and its inbox copy (4).
+# Any other, such as media (6), is a shape this tool has not seen.
+ANTIGRAVITY_SYSTEM_FIELDS = frozenset({1, 2, 3, 4})
+# The fields the stores show in each kind of entry of a step's permissions
+# (133): file access (1: path, allow, scope, whether granted on this step)
+# and command grants (2: resource, allow, scope, action, target). A grant's
+# instruction typed when denying (4) is refused.
+ANTIGRAVITY_PERMISSION_FIELDS = {1: frozenset({1, 3, 4, 5}), 2: frozenset({1, 2, 3, 5, 6})}
 
 
 def wire(data: bytes) -> list[tuple[int, int | bytes]]:
@@ -3006,6 +3034,32 @@ def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) ->
   )
 
 
+def antigravity_permissions(step: list[tuple[int, int | bytes]]) -> None:
+  """Refuse a step's permissions (133) or the human's answer to a
+  permission request (147) in any shape the stores have not shown. An
+  answer can hold words typed when denying, an edited command, an answer
+  to a question, or a pattern to persist; the stores show only allowing
+  or denying (1), a scope (2), and persisting the agent's own suggestion
+  (4), wrapped as "action(pattern)"."""
+  for number, entry in pb_message(step, 133):
+    if number not in ANTIGRAVITY_PERMISSION_FIELDS or not isinstance(entry, bytes) or (
+      {n for n, _ in wire(entry)} - ANTIGRAVITY_PERMISSION_FIELDS[number]
+    ):
+      raise ValueError(f"permission entry {number}")
+  interaction = pb_message(step, 147)  # request (1) and response (2)
+  request = pb_message(pb_message(interaction, 1), 21)  # resource (1), suggested pattern (2)
+  response = pb_message(interaction, 2)  # trajectory id (1), step index (2), permission answer (21)
+  answer = pb_message(response, 21)
+  persisted = pb_message(answer, 4)
+  suggested = f"{pb_text(pb_message(request, 1), 1)}({pb_text(request, 2)})"
+  if (
+    {n for n, _ in interaction} - {1, 2} or {n for n, _ in response} - {1, 2, 21}
+    or {n for n, _ in answer} - {1, 2, 4} or {n for n, _ in persisted} - {1}
+    or pb_text(persisted, 1) not in (None, suggested)
+  ):
+    raise ValueError("completed interaction")
+
+
 def antigravity_pb_load(
   path: Path, key: bytes
 ) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
@@ -3135,6 +3189,10 @@ def antigravity_parse(
   pending = 0.0  # seconds the agent spent in steps since the last emitted message
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
+    unknown = {n for n, _ in step} - ANTIGRAVITY_STEP_FIELDS
+    if unknown:
+      raise ValueError(f"step {kind} top-level fields {sorted(unknown)}")
+    antigravity_permissions(step)
     meta = pb_message(step, 5)
     tool = pb_text(pb_message(meta, 4), 2) if kind == ANTIGRAVITY_TOOL else None
     if status not in ANTIGRAVITY_STATUSES and (
@@ -3167,8 +3225,11 @@ def antigravity_parse(
     if kind == ANTIGRAVITY_SYSTEM_MESSAGE:
       payload = pb_message(step, 114)
       msg_kind = pb_text(payload, 3)
-      if msg_kind not in ANTIGRAVITY_SYSTEM_KINDS and not antigravity_restart(payload, session):
-        raise ValueError(f"system message {msg_kind!r}")
+      known = msg_kind in ANTIGRAVITY_SYSTEM_KINDS and {n for n, _ in payload} <= ANTIGRAVITY_SYSTEM_FIELDS
+      # A system message the application emptied keeps no payload at all.
+      emptied = status == ANTIGRAVITY_EMPTIED and payload == []
+      if not (known or emptied or antigravity_restart(payload, session)):
+        raise ValueError(f"system message {msg_kind!r} fields {sorted(n for n, _ in payload)}")
     elif kind == ANTIGRAVITY_TOOL:
       if tool not in ANTIGRAVITY_TOOLS:
         raise ValueError(f"tool {tool!r}")

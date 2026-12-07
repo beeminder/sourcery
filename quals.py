@@ -11639,6 +11639,19 @@ def agmeta(created, start=None, end=None, model=1008, turn="turn-1"):
 
 AG_ARTIFACT = "file:///Users/someone/.gemini/antigravity/brain/conv-1/implementation_plan.md"
 AG_PERMISSION_REQUEST = pbm(56, pbm(21, pbm(1, pbb(1, "command"), pbb(2, "pwd"))))
+# A step's permission state (133) as the .db stores show it once a
+# command has been granted.
+AG_GRANTS = pbm(133, pbm(2, pbm(1, pbb(1, "command"), pbb(2, "npm test")), pbv(2, 1), pbv(3, 2),
+                         pbb(5, "command"), pbb(6, "npm test")))
+
+
+def agdecision(*answer, response=b"", interaction=b""):
+  """A completed interaction (147): the agent's permission request, which
+  suggests persisting the pattern "npm test *", and the human's response,
+  whose permission answer holds the given fields."""
+  request = pbm(1, pbm(21, pbm(1, pbb(1, "command"), pbb(2, "npm test")), pbb(2, "npm test *"),
+                           pbb(5, "Run the tests")))
+  return pbm(147, request, pbm(2, pbb(1, "traj-1"), pbv(2, 3), pbm(21, *answer), response), interaction)
 
 
 def aguser(text, created, workspace=None, status=3, click=None, extra=b""):
@@ -12093,6 +12106,85 @@ class AntigravityQuals(Fixture):
     self.assertEqual(holdings, {("Antigravity", utc(T0))})
     self.assertEqual(seen, [("conv-db", True)])
 
+  def test_emptied_system_messages_and_schedule_tool_the_stores_show_pass(self):
+    # Replicata: a .db conversation (powersum, 2026-12-06) in which the
+    # application emptied system message steps (status 5, nothing but
+    # type, status and metadata), and in which the model called the
+    # schedule tool, its Prompt argument written by the model and its
+    # firing returned as a task_notification. Expectata: the exchange
+    # reaches the page. Resultata: "system message None", and past it
+    # "tool 'schedule'".
+    emptied = pbm(2, pbv(1, 101), pbv(4, ace.ANTIGRAVITY_EMPTIED), agmeta(T0, model=None))
+    steps = [aguser("p", T0), emptied, agtool("schedule", T0), agsysmsg("task_notification", T0),
+             agplanner(T0, None, None, text="r")]
+    with open_ag_db(self.tmp / "ag", "emptied", steps, workspace=self.repo.as_uri()) as path:
+      exchanges, held = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    self.assertEqual(held, {("Antigravity", utc(T0))})
+
+  def test_permission_answers_the_stores_show_pass(self):
+    # Replicata: .db tool steps, complete and cancelled, carrying the
+    # permission state (133) and the completed interaction (147) the CLI
+    # writes once the human answers a permission request: allowing the
+    # command, alone or persisting exactly the pattern the agent
+    # suggested, wrapped as the stores show it ("command(npm test *)").
+    # Expectata: the exchange reaches the page. Resultata: none; this
+    # pins the shapes 48 such steps in the stores show (2026-12-06)
+    # against the refusals of the qual below.
+    for status in (3, 6):
+      for answer in [(pbv(1, 1), pbv(2, 2)), (pbv(1, 1), pbv(2, 2), pbm(4, pbb(1, "command(npm test *)")))]:
+        steps = [aguser("p", T0), agtool("run_command", T0, status=status, extra=AG_GRANTS + agdecision(*answer)),
+                 agplanner(T0, None, None, text="r")]
+        with self.subTest(status=status, persisted=len(answer)), \
+             open_ag_db(self.tmp / "ag", f"granted-{status}-{len(answer)}", steps,
+                        workspace=self.repo.as_uri()) as path:
+          exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+          self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+
+  def test_step_fields_that_may_hold_a_persons_words_stay_refused(self):
+    # Replicata: a finished step (complete, cancelled or failed) carrying
+    # a field of the CLI's Step message that can hold what a person typed
+    # or attached: user annotations (69), attachments (155), a generic
+    # sub-step (159); a completed interaction (147) whose response holds
+    # words typed when denying, an edited command, an answer to a
+    # question, an elicitation, or a persisted pattern the agent did not
+    # suggest; permission state (133) holding words typed when denying;
+    # or a task notification carrying media. Expectata: each is refused,
+    # naming the file. Resultata (2026-12-06): each passed in silence,
+    # since a step's top-level fields were checked only on live statuses.
+    denied = AG_GRANTS + agdecision(pbv(1, 0), pbb(5, "words typed when denying"))
+    cases = {
+      "user annotations": agtool("run_command", T0, extra=pbm(69, pbm(1, pbb(1, "words")))),
+      "attachments": agtool("run_command", T0, extra=pbm(155, pbb(1, "type.googleapis.com/x"), pbb(2, "words"))),
+      "generic sub-step": agtool("run_command", T0, extra=pbm(159, pbb(1, "words"))),
+      **{f"denied with words, status {status}": agtool("run_command", T0, status=status, extra=denied)
+         for status in (3, 6, 7)},
+      "edited command": agtool("run_command", T0, extra=agdecision(pbv(1, 1), pbb(6, "npm test --typed"))),
+      "answer to a question": agtool("run_command", T0, extra=agdecision(
+        response=pbm(22, pbm(1, pbb(1, "my answer"))))),
+      "elicitation": agtool("run_command", T0, extra=agdecision(
+        response=pbm(20, pbb(1, "accept"), pbb(2, '{"name": "words"}')))),
+      "persisted pattern the agent did not suggest": agtool("run_command", T0, extra=agdecision(
+        pbv(1, 1), pbv(2, 2), pbm(4, pbb(1, "command(npm run typed)")))),
+      "persisted deny pattern": agtool("run_command", T0, extra=agdecision(
+        pbv(1, 0), pbv(2, 2), pbm(4, pbb(2, "command(npm test *)")))),
+      "unseen field of a completed interaction": agtool("run_command", T0, extra=agdecision(
+        pbv(1, 1), interaction=pbb(9, "words"))),
+      "permission grant with words typed when denying": agtool("run_command", T0, extra=pbm(133, pbm(
+        2, pbm(1, pbb(1, "command"), pbb(2, "npm test")), pbv(2, 0), pbb(4, "words")))),
+      "unseen permission entry": agtool("run_command", T0, extra=pbm(133, pbm(3, pbb(1, "words")))),
+      "permission entry that is a number": agtool("run_command", T0, extra=pbm(133, pbv(2, 1))),
+      "task notification with media": pbm(
+        2, pbv(1, 101), pbv(4, 3), agmeta(T0, model=None),
+        pbm(114, pbb(1, "[Message] done"), pbb(3, "task_notification"), pbm(6, pbb(1, "image/png")))),
+    }
+    for name, step in cases.items():
+      with self.subTest(name), open_ag_db(self.tmp / "ag", "worded", [aguser("p", T0), step],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
   def test_db_unseen_shapes_fail_loudly(self):
     # Replicata: an Antigravity .db conversation holding a shape not
     # surveyed: an unseen tool name on step 132 (ask_question, which may
@@ -12108,6 +12200,11 @@ class AntigravityQuals(Fixture):
     cases = {
       "unseen tool": (base + [agtool("ask_question", T0)], {}, ()),
       "unseen system message": (base + [agsysmsg("user_queued_message", T0)], {}, ()),
+      "complete system message without payload": (
+        base + [pbm(2, pbv(1, 101), pbv(4, 3), agmeta(T0, model=None))], {}, ()),
+      "emptied system message of an unseen kind": (
+        base + [pbm(2, pbv(1, 101), pbv(4, ace.ANTIGRAVITY_EMPTIED), agmeta(T0, model=None),
+                    pbm(114, pbb(1, "words"), pbb(3, "user_queued_message")))], {}, ()),
       "step_format": (base, {0: {"step_format": 1}}, ()),
       "has_subtrajectory": (base, {0: {"has_subtrajectory": 1}}, ()),
       "mismatched step_type": (base, {0: {"step_type": 99}}, ()),
