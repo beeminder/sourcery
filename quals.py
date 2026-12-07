@@ -235,6 +235,13 @@ def ca(blocks, ts=T1, cwd=None, session="cs1", mid="m1", model="claude-opus-4-8"
   return record
 
 
+def claude_signature(kind):
+  """A thinking block's signature holding the block kind the API server
+  tags it with, where Claude Code's narration classifier reads it (field
+  2.1.8)."""
+  return binascii.b2a_base64(pbm(2, pbm(1, pbb(8, kind))), newline=False).decode()
+
+
 def ct(name, tid, ts, cwd, session="cs1"):
   """An assistant record holding nothing but the tool call `tid` names,
   written before that call's result, as Claude Code writes every call.
@@ -315,7 +322,7 @@ class ClaudeQuals(Fixture):
     cwd = str(self.repo)
     records = [
       cu("go", cwd=cwd),
-      ca([{"type": "thinking", "thinking": "hmm"}], cwd=cwd, mid="mA"),
+      ca([{"type": "thinking", "thinking": "hmm", "signature": claude_signature("thinking")}], cwd=cwd, mid="mA"),
       ca([{"type": "text", "text": "Part one."}], cwd=cwd, mid="mA"),
       ca([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}], cwd=cwd, mid="mA"),
       ca([{"type": "text", "text": "Part two."}], ts=T2, cwd=cwd, mid="mB", effort="xhigh"),
@@ -327,6 +334,62 @@ class ClaudeQuals(Fixture):
     self.assertEqual(got[0].model, "claude-opus-4-8")
     self.assertEqual(got[0].effort, "xhigh")
     self.assertEqual(got[0].elapsed, 600.0)  # prompt at T0, last reply block at T2
+
+  def test_narration_blocks_join_the_reply_in_order(self):
+    # Replicata: the API server sends Claude Code its summaries of the
+    # model's prose between tool calls as thinking blocks of kind
+    # "narration", which Claude Code's panel shows inline, and the model's
+    # reasoning as thinking blocks of kind "thinking" (often emptied); a
+    # turn holds an empty reasoning block, a narration block, a text
+    # block, a tool call, a reasoning block with words, a second narration
+    # block, and a closing text block. Expectata: the reply holds both
+    # narration blocks and both texts, in order, and no reasoning.
+    # Resultata (2026.12.06-a, guessum): the narration left out, every
+    # thinking block being taken for words not meant for the human, so a
+    # reply whose first text block came seventeen minutes into the turn
+    # seemed to start mid-way.
+    cwd = str(self.repo)
+    records = [
+      cu("go", cwd=cwd),
+      ca([{"type": "thinking", "thinking": "", "signature": claude_signature("thinking")}], cwd=cwd, mid="mA"),
+      ca([{"type": "thinking", "thinking": "Checking the schema first.", "signature": claude_signature("narration")}],
+         cwd=cwd, mid="mA"),
+      ca([{"type": "text", "text": "The schema is fine."}], cwd=cwd, mid="mA"),
+      ca([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}], cwd=cwd, mid="mA"),
+      ca([{"type": "thinking", "thinking": "The user wants a deploy.", "signature": claude_signature("thinking")}],
+         cwd=cwd, mid="mB"),
+      ca([{"type": "thinking", "thinking": "Next the deploy script.", "signature": claude_signature("narration")}],
+         cwd=cwd, mid="mB"),
+      ca([{"type": "text", "text": "Done."}], ts=T2, cwd=cwd, mid="mB"),
+    ]
+    got = ace.claude_exchanges(self.path(records), self.repo)[0]
+    self.assertEqual(
+      [(e.prompt, e.reply) for e in got],
+      [("go", "Checking the schema first.\n\nThe schema is fine.\n\nNext the deploy script.\n\nDone.")],
+    )
+
+  def test_thinking_blocks_of_unseen_forms_refused(self):
+    # Replicata: an assistant record read for the repo holds a thinking
+    # block whose thinking is missing or no string, or whose signature is
+    # missing, no string, not base64 (or base64 with a stray character),
+    # or holds no block kind or a kind no store shows. Expectata: refused,
+    # citing the file and line, since its words may belong in the reply.
+    # Resultata (2026.12.06-a): passed in silence.
+    cwd = str(self.repo)
+    note = claude_signature("narration")
+    for name, block in {
+      "thinking missing": {"type": "thinking", "signature": note},
+      "thinking not a string": {"type": "thinking", "thinking": ["words"], "signature": note},
+      "signature missing": {"type": "thinking", "thinking": "words"},
+      "signature not a string": {"type": "thinking", "thinking": "words", "signature": 7},
+      "signature not base64": {"type": "thinking", "thinking": "words", "signature": "s"},
+      "stray character": {"type": "thinking", "thinking": "words", "signature": note[:4] + "!" + note[4:]},
+      "no kind": {"type": "thinking", "thinking": "words",
+                  "signature": binascii.b2a_base64(pbm(2, pbm(1, pbb(9, "narration"))), newline=False).decode()},
+      "unseen kind": {"type": "thinking", "thinking": "words", "signature": claude_signature("summary")},
+    }.items():
+      with self.subTest(name):
+        self.refused_at([cu("go", cwd=cwd), ca([block], cwd=cwd)], 2)
 
   def test_send_user_message_alone_is_the_reply(self):
     # Replicata: an agent in a Claude-desktop cloud workspace answers
@@ -2304,20 +2367,23 @@ class ClaudeQuals(Fixture):
     # request logs, file-history snapshots, the session's mode and
     # permission mode, bridge, frame, artifact, and cost state, the
     # tools a session used, the name its agent goes by, the pull
-    # requests it opened, and the account and organization that own it.
-    # None changes what a file yields.
+    # requests it opened, the account and organization that own it, and
+    # auto mode's counts of denials. None changes what a file yields.
     #
     # Replicata: a session file read for the repo also holds the three
     # records Claude Code 2.1.327 began writing: a data-flow-records
     # list of each kind of entry the stores show (a tool call, a model
     # response, an event), the data-flow-incomplete mark, and the
-    # derived-from list of the sessions this one continues; and the
+    # derived-from list of the sessions this one continues; the
     # api-request-route records Claude Code 2.1.337 writes, each naming
-    # where the session's requests went in two fixed words. Expectata:
-    # the file yields its exchange, these records holding ids, tool
-    # names, and fixed words alone. Resultata (2026.11.16-a): refused,
-    # each being a record of an unseen type; and (2026.12.05, etherpad)
-    # likewise at the first api-request-route.
+    # where the session's requests went in two fixed words; and the
+    # denial-counts record Claude Code 2.1.335 writes, auto mode's counts
+    # of denials in a row and in all. Expectata: the file yields its
+    # exchange, these records holding ids, tool names, fixed words, and
+    # numbers alone. Resultata (2026.11.16-a): refused, each being a
+    # record of an unseen type; (2026.12.05, etherpad) likewise at the
+    # first api-request-route; and (2026.12.06-a, richter) likewise at
+    # the first denial-counts.
     cwd = str(self.repo)
     quiet = [
       {"type": kind, "sessionId": "cs1"}
@@ -2347,7 +2413,8 @@ class ClaudeQuals(Fixture):
          ]},
          {"type": "api-request-route", "provider": "anthropic", "credential": "login", "sessionId": "cs1"},
          {"type": "api-request-route", "provider": "unrecorded", "credential": "unrecorded",
-          "sessionId": "cs1"}]
+          "sessionId": "cs1"},
+         {"type": "denial-counts", "sessionId": "cs1", "consecutive": 0, "total": 2}]
     got = ace.claude_exchanges(
       self.path([*quiet, cu("go", cwd=cwd), ca([{"type": "text", "text": "done"}], cwd=cwd)]), self.repo
     )[0]
@@ -2684,7 +2751,7 @@ class ClaudeQuals(Fixture):
     cwd = str(self.repo)
     self.refused_at([cu("go", cwd=cwd), ca([{"type": "output_text", "text": "words"}], cwd=cwd)], 2)
     known = [
-      {"type": "thinking", "thinking": "mull", "signature": "s"},
+      {"type": "thinking", "thinking": "mull", "signature": claude_signature("thinking")},
       {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
       {"type": "fallback", "from": "claude-opus-5-5", "to": "claude-sonnet-5-5"},
       {"type": "text", "text": "done"},
@@ -8222,7 +8289,7 @@ class CliQuals(Fixture):
         aguser(None, T0, status=5),
         agstep(82, T0, None, None, model=None, status=5),
       ]),
-      "steps moved to unseen top-level field": b"".join([pbb(1, "owner-1"), pbb(99, "moved"), pbb(6, "conv-1")]),
+      "steps moved to an unread top-level field": b"".join([pbb(1, "owner-1"), AG_CASCADE, pbb(9, "moved"), pbb(6, "conv-1")]),
     }
     for name, plain in cases.items():
       with self.subTest(name):
@@ -8234,6 +8301,31 @@ class CliQuals(Fixture):
     out, page = self.generate(out_path)
     self.assertIn("Prompts: 1", out)
     self.assertIn("antigravity prompt", page)
+
+  def test_antigravity_refusal_stops_the_run(self):
+    # Replicata: a page made from an Antigravity conversation; then the
+    # store gains a sealed conversation in the repo that the reader
+    # refuses, one holding a step of a type no store has shown or one
+    # marked as a subagent's. Expectata: the rerun exits 2, naming the
+    # refused file, and leaves the page and ledger untouched, as a refusal
+    # inside any other store's reader does. Resultata: as expected
+    # (2026.12.07-a); until this qual, a collect() that swallowed the
+    # Antigravity reader's refusals passed every qual.
+    ws = self.repo.as_uri()
+    write_ag(self.antigravity_root, "conv-1", agconv([
+      aguser("antigravity prompt", T0, workspace=ws),
+      agnotify(T0, T1, T2, "antigravity reply"),
+    ]))
+    out_path = self.tmp / "out.html"
+    self.generate(out_path)
+    cases = {
+      "unseen step type": agconv([aguser("p", T1, workspace=ws), agstep(999, T1, T1, T2)], cid="conv-2"),
+      "subagent's kind": agconv([aguser("p", T1, workspace=ws)], cid="conv-2", top=pbv(4, 4) + pbv(8, 16)),
+    }
+    for name, plain in cases.items():
+      with self.subTest(name):
+        path = write_ag(self.antigravity_root, "conv-2", plain)
+        self.assertIn(str(path), self.refused([str(self.repo), str(out_path)]))
 
   def test_antigravity_db_with_wal_sidecars_reaches_the_page_and_orphan_sidecars_refused(self):
     # Replicata: Antigravity stores a conversation in SQLite WAL mode
@@ -11690,8 +11782,14 @@ def agstep(kind, created, start, end, model=1008, payload=b"", status=3, turn="t
   return pbm(2, pbv(1, kind), pbv(4, status), agmeta(created, start, end, model, turn), payload)
 
 
-def agconv(steps, cid="conv-1", created=T0):
-  return b"".join([pbb(1, "owner-1"), *steps, pbb(6, cid), pbm(7, agstamp(2, created), pbb(3, "x"))])
+# A sealed conversation's kind, as every sealed store shows it: a Cascade
+# conversation (trajectory type 4) begun in the app's Cascade client
+# (source 1).
+AG_CASCADE = pbv(4, 4) + pbv(8, 1)
+
+
+def agconv(steps, cid="conv-1", created=T0, top=AG_CASCADE):
+  return b"".join([pbb(1, "owner-1"), *steps, top, pbb(6, cid), pbm(7, agstamp(2, created), pbb(3, "x"))])
 
 
 # The quals never touch the application's real key: fixtures are sealed with
@@ -11895,6 +11993,24 @@ class AntigravityQuals(Fixture):
       ace.ANTIGRAVITY_BIN = self.tmp / "absent"
       with self.assertRaises(ace.UserError):
         finder()
+    finally:
+      ace.ANTIGRAVITY_BIN, ace.ANTIGRAVITY_KEY_DIGEST = original
+
+  def test_key_is_read_from_a_language_server_with_no_platform_suffix(self):
+    # Replicata: the key in a binary named as Antigravity 2.0.6 names its
+    # language server, language_server, with no platform suffix (1.15.8
+    # named it language_server_macos_arm). Expectata: the finder returns
+    # the key. Resultata (2026.12.06-a): refused, the finder having looked
+    # only for language_server_*.
+    key = b"ThirtyTwoLettersOfLocalStoreKeyx"
+    binary = self.tmp / "bin" / "language_server"
+    binary.parent.mkdir()
+    binary.write_bytes(b"\x00" * 64 + b"prefixLetters" + key + b"\x00")
+    finder = ace.antigravity_key.__wrapped__
+    original = ace.ANTIGRAVITY_BIN, ace.ANTIGRAVITY_KEY_DIGEST
+    try:
+      ace.ANTIGRAVITY_BIN, ace.ANTIGRAVITY_KEY_DIGEST = binary.parent, hashlib.sha256(key).hexdigest()
+      self.assertEqual(finder(), key)
     finally:
       ace.ANTIGRAVITY_BIN, ace.ANTIGRAVITY_KEY_DIGEST = original
 
@@ -12184,6 +12300,209 @@ class AntigravityQuals(Fixture):
         with self.assertRaises(ace.UserError) as caught:
           ace.antigravity_exchanges(path, self.repo)
         self.assertIn(str(path), str(caught.exception))
+
+  def test_step_types_foreseen_in_the_schema_pass(self):
+    # Replicata: between a prompt and its reply, a .db conversation holds
+    # a step of each type that the Antigravity CLI's protobuf schema
+    # (~/.gemini/bin/agy, 2026-12-04) names and no store has shown, whose
+    # payload the schema shows to hold ids, paths, numbers, the model's
+    # own words, or what its tools, files, pages and terminals return; each
+    # step carries the payload field the schema gives its type and spans
+    # a second. Expectata: the exchange reaches the page with the reply
+    # alone, every span counting as work, and no type is both foreseen
+    # and among those the stores show. Resultata (2026.12.06-a): refused,
+    # each being a step of an unseen type.
+    foreseen = {
+      1: 7, 10: 16, 13: 22, 27: 36, 28: 37, 29: 38, 31: 40, 32: 41, 33: 42, 34: 43, 40: 49, 47: 58, 49: 60, 51: 62,
+      52: 63, 53: 64, 54: 65, 55: 66, 56: 67, 57: 68, 60: 72, 61: 73, 62: 74, 63: 75, 64: 76, 65: 77, 66: 78,
+      67: 79, 68: 80, 73: 85, 74: 86, 75: 87, 76: 88, 77: 89, 78: 90, 79: 91, 80: 92, 84: 96, 86: 98, 87: 100,
+      88: 101, 89: 102, 92: 105, 93: 106, 94: 107, 95: 108, 96: 109, 97: 110, 99: 112, 100: 113, 102: 115,
+      104: 117, 105: 118, 106: 119, 107: 120, 108: 121, 109: 122, 110: 123, 111: 124, 112: 127, 113: 125, 114: 126,
+      116: 129, 117: 130, 119: 132, 120: 134, 121: 135, 122: 136, 123: 137, 124: 138, 125: 139, 126: 141,
+      128: 142, 129: 144, 130: 145, 133: 149, 134: 150, 135: 151, 137: 153, 139: 156, 140: 157,
+    }
+    self.assertEqual(ace.ANTIGRAVITY_FORESEEN_STEPS, foreseen)
+    shown = ace.ANTIGRAVITY_MACHINE | {ace.ANTIGRAVITY_USER, ace.ANTIGRAVITY_PLANNER, ace.ANTIGRAVITY_NOTIFY,
+                                       ace.ANTIGRAVITY_SYSTEM_MESSAGE, ace.ANTIGRAVITY_TOOL}
+    self.assertEqual(set(foreseen) & shown, set())
+
+    def at(seconds):
+      return (utc(T0) + dt.timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    steps = [aguser("p", T0)]
+    for i, (kind, field) in enumerate(sorted(foreseen.items())):
+      steps.append(agstep(kind, T0, at(2 * i + 1), at(2 * i + 2), payload=pbm(field, pbb(1, "machine words"))))
+    steps.append(agplanner(T0, None, None, text="r"))
+    with open_ag_db(self.tmp / "ag", "foreseen", steps, workspace=self.repo.as_uri()) as path:
+      exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply, e.elapsed) for e in exchanges], [("p", "r", float(len(foreseen)))])
+
+  def test_step_types_that_may_hold_a_persons_words_stay_refused(self):
+    # Replicata: a .db conversation read for the repo holds a step of a
+    # type the CLI's schema names that is deliberately not foreseen. Most
+    # can hold a person's words: a plan's goal (plan input, and git
+    # commit, which carries one), a manager's or a proposal's feedback, a
+    # choice of tool call or of trajectory with its reason, the clipboard,
+    # an inline edit's instruction (propose code), an MCP app's input (MCP
+    # tool), reviewers' comments (critique), a code review's prompt, the
+    # answers to the agent's questions, and settings' prompt sections
+    # (config). Finish holds the words of a final reply, which sourcery
+    # would have to read; agency tool calls and RPC actions hold bodies
+    # the schema leaves opaque. Expectata: each refused, naming the file,
+    # until a store shows one and it is surveyed; ignored in a
+    # conversation elsewhere. Resultata: as expected (2026.12.06-b); this
+    # guards the foreseen types against being widened to make a refusal
+    # go away.
+    refused = {2: 12, 3: 8, 6: 11, 24: 32, 38: 47, 39: 48, 41: 50, 42: 52, 45: 55, 59: 71, 103: 116, 118: 131,
+               131: 146, 136: 152, 138: 154, 141: 160}
+    elsewhere = (self.tmp / "elsewhere").as_uri()
+    for kind, field in refused.items():
+      steps = [aguser("p", T0), agstep(kind, T0, None, None, payload=pbm(field, pbb(1, "words")))]
+      with self.subTest(kind):
+        with open_ag_db(self.tmp / "ag", f"refused-{kind}", steps, workspace=self.repo.as_uri()) as path:
+          with self.assertRaises(ace.UserError) as caught:
+            ace.antigravity_exchanges(path, self.repo)
+          self.assertIn(str(path), str(caught.exception))
+        with open_ag_db(self.tmp / "ag", f"elsewhere-{kind}", steps, workspace=elsewhere) as path:
+          self.assertEqual(ace.antigravity_exchanges(path, self.repo), ([], set()))
+
+  def test_tools_foreseen_in_the_stores_tool_definitions_pass(self):
+    # Replicata: between a prompt and its reply, a .db conversation holds
+    # a generic tool step calling each tool that every .db store shows
+    # the CLI offering the model (its definitions, in gen_metadata,
+    # 2026-12-06) and no store shows called, whose arguments the model
+    # writes and whose result the CLI returns: defining subagents, listing
+    # and killing them, listing plugin accounts, and searching the web and
+    # the marketplace. Expectata: the exchange reaches the page, and no
+    # tool is both foreseen and among those the stores show called.
+    # Resultata (2026.12.06-a): refused, each being an unseen tool.
+    foreseen = ["define_subagent", "list_plugin_accounts", "manage_subagents", "search_marketplace", "search_web"]
+    self.assertEqual(ace.ANTIGRAVITY_FORESEEN_TOOLS, frozenset(foreseen))
+    self.assertEqual(ace.ANTIGRAVITY_FORESEEN_TOOLS & ace.ANTIGRAVITY_TOOLS, frozenset())
+    steps = [aguser("p", T0), *(agtool(name, T0) for name in foreseen), agplanner(T0, None, None, text="r")]
+    with open_ag_db(self.tmp / "ag", "tools", steps, workspace=self.repo.as_uri()) as path:
+      exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+
+  def test_tools_that_may_hold_a_persons_words_stay_refused(self):
+    # Replicata: a .db conversation holds a generic tool step calling a
+    # tool the CLI offers or names that is deliberately not foreseen:
+    # ask_question, whose result holds the human's answers, and
+    # ask_custom_permission, which asks the human for a permission.
+    # Expectata: each refused, naming the file. Resultata: as expected
+    # (2026.12.06-b); this guards the foreseen tools against being widened
+    # to make a refusal go away.
+    for name in ["ask_question", "ask_custom_permission"]:
+      with self.subTest(name), open_ag_db(self.tmp / "ag", f"tool-{name}", [aguser("p", T0), agtool(name, T0)],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_tools_and_steps_that_start_or_message_another_agent_stay_refused(self):
+    # Replicata: a .db conversation read for the repo calls a tool the CLI
+    # offers that starts or messages another agent (invoke_subagent,
+    # swarm, run_workflow, send_message), or holds the schema's step for
+    # invoking a subagent (127). Expectata: each refused, naming the file:
+    # the agent started or messaged reads words the model wrote in a
+    # user's place, and no store shows yet how its conversation is marked.
+    # Resultata: as expected (2026.12.06-a). A draft of 2026.12.06-b
+    # admitted them, and a subagent's sealed (.pb) conversation would then
+    # have reached the page as the human's.
+    steps = {name: agtool(name, T0) for name in ["invoke_subagent", "swarm", "run_workflow", "send_message"]}
+    steps[127] = agstep(127, T0, None, None, payload=pbm(143, pbb(1, "subagent")))
+    for name, step in steps.items():
+      with self.subTest(name), open_ag_db(self.tmp / "ag", f"agent-{name}", [aguser("p", T0), step],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_conversations_of_unseen_kinds_stay_refused(self):
+    # Replicata: .db conversations that trajectory_meta marks as a
+    # subagent's (source 16, CORTEX_TRAJECTORY_SOURCE_SUBAGENT), a
+    # browser subtask's (type 20), or one begun in the app's Cascade
+    # client (source 1, the kind only .pb files show), or does not mark at
+    # all (no row), one holding a reference to a parent conversation, and
+    # one whose battle mode ran its prompt again in child conversations
+    # under other models. Expectata: each refused, naming the file: a
+    # child conversation's user step holds words the model wrote or
+    # repeats the human's, and the stores show only Cascade conversations
+    # begun in the editor (type 4, source 22), each in one trajectory_meta
+    # row, with neither table holding a row. Resultata (2026.12.06-a):
+    # each read as the human's own conversation.
+    cases = {
+      "subagent": "UPDATE trajectory_meta SET source = 16",
+      "browser subtask": "UPDATE trajectory_meta SET trajectory_type = 20",
+      "begun in the app": "UPDATE trajectory_meta SET source = 1",
+      "no kind": "DELETE FROM trajectory_meta",
+      "parent reference": "INSERT INTO parent_references VALUES (0, x'0a03616263')",
+      "battle mode": "INSERT INTO battle_mode_infos VALUES (0, x'0a03616263')",
+    }
+    for name, sql in cases.items():
+      with self.subTest(name), open_ag_db(self.tmp / "ag", "kind", [aguser("p", T0), agplanner(T0, None, None, text="r")],
+                                          workspace=self.repo.as_uri(), extra_sql=(sql,)) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_sealed_conversations_of_unseen_kinds_stay_refused(self):
+    # Replicata: sealed (.pb) conversations whose Trajectory, the schema's
+    # top-level message, marks them as a subagent's (source 16), a browser
+    # subtask's (type 20), or one begun in the editor (source 22, the kind
+    # only .db files show), or marks no kind, or marks its source twice
+    # (1, then 16, which protobuf reads as the last), or holds a reference
+    # to a parent conversation (5), battle mode's child conversations (10),
+    # or a field the schema does not define (11 holding bytes, 12 a
+    # number). Expectata: each refused, naming the file, since the sealed
+    # stores show only Cascade conversations begun in the app's Cascade
+    # client (type 4, source 1) holding fields 1 to 4 and 6 to 9; one of
+    # that shape, with generator (3) and executor (9) metadata, reaches the
+    # page; and both allowlists are exactly those the stores show, pinned
+    # whole as the foreseen sets are, so widening either turns this qual
+    # red. Resultata (2026.12.06-a): each read as the human's own
+    # conversation.
+    self.assertEqual(ace.ANTIGRAVITY_PB_FIELDS, frozenset({1, 2, 3, 4, 6, 7, 8, 9}))
+    self.assertEqual(ace.ANTIGRAVITY_TRAJECTORIES, {".db": frozenset({(4, 22)}), ".pb": frozenset({(4, 1)})})
+    ws = self.repo.as_uri()
+    steps = [aguser("p", T0, workspace=ws), agplanner(T0, None, None, text="r")]
+    seen = AG_CASCADE + pbm(3) + pbm(9, pbv(1, 1), pbv(2, 1), pbv(3, 1))
+    exchanges, _ = self.parse(agconv(steps, top=seen))
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    cases = {
+      "subagent": pbv(4, 4) + pbv(8, 16),
+      "begun in the editor": pbv(4, 4) + pbv(8, 22),
+      "browser subtask": pbv(4, 20) + pbv(8, 1),
+      "no kind": b"",
+      "source marked twice": AG_CASCADE + pbv(8, 16),
+      "parent reference": AG_CASCADE + pbm(5, pbb(1, "abc")),
+      "battle mode": AG_CASCADE + pbm(10, pbb(1, "abc")),
+      "undefined field": AG_CASCADE + pbb(11, "abc"),
+      "undefined number field": AG_CASCADE + pbv(12, 1),
+    }
+    for name, top in cases.items():
+      with self.subTest(name):
+        with self.assertRaises(ace.UserError) as caught:
+          self.parse(agconv(steps, top=top))
+        self.assertIn("conv-1.pb", str(caught.exception))
+
+  def test_nested_trajectory_only_on_a_browser_subtask(self):
+    # Replicata: a sealed conversation in which a browser subtask (85)
+    # carries its nested trajectory (field 6), as the stores show, and
+    # one in which a code action (5) carries one. Expectata: the first
+    # reaches the page; the second is refused, since no store shows a
+    # nested trajectory on another step type and the steps nested in one
+    # are not read. Resultata (2026.12.06-a): the field passed on a step
+    # of any type.
+    ws = self.repo.as_uri()
+    nested = pbm(6, pbb(1, "nested"))
+    subtask = agstep(85, T0, None, None, payload=pbm(97, pbb(1, "task")) + nested)
+    exchanges, _ = self.parse(agconv([aguser("p", T0, workspace=ws), subtask, agnotify(T0, None, None, "r")]))
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    action = agstep(5, T0, None, None, payload=pbm(10, pbb(1, "edit")) + nested)
+    with self.assertRaises(ace.UserError) as caught:
+      self.parse(agconv([aguser("p", T0, workspace=ws), action]))
+    self.assertIn("conv-1.pb", str(caught.exception))
 
   def test_db_unseen_shapes_fail_loudly(self):
     # Replicata: an Antigravity .db conversation holding a shape not

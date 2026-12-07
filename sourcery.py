@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.06-a"
+VERSION = "2026.12.07-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -632,7 +632,11 @@ CLAUDE_CANNED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 # binary writes each field only as a word from a fixed list (provider
 # anthropic, bedrock, vertex, and the like; credential login, key, token,
 # cloud, gateway, or none), "other" for any word outside it, or
-# "unrecorded" in both). The
+# "unrecorded" in both); and, from 2.1.335 on, denial-counts, {type,
+# sessionId, consecutive, total}: auto mode's counts of denials in a row
+# and in all, which the binary saves from its consecutiveDenials and
+# totalDenials counters whenever either changes and reads back only as
+# two whole numbers. The
 # session's custom-title is read, in the one shape the stores show (see
 # claude_record_known). Typed prompts once hid in attachment records
 # nobody had classified, so a record of any other type, or of none, in a
@@ -644,6 +648,7 @@ CLAUDE_RECORDS = frozenset({
   "file-history-delta", "bridge-session", "mode", "frame-link", "artifact-autoreact-ledger",
   "artifact-comment-monitor", "cost-state", "tools-used", "permission-mode", "agent-name", "pr-link",
   "session-owner", "data-flow-records", "data-flow-incomplete", "derived-from", "api-request-route",
+  "denial-counts",
 })
 
 # Record types the stores have not shown in session files read for a repo
@@ -731,9 +736,19 @@ CLAUDE_FORESEEN_ATTACHMENTS = frozenset({
 })
 
 # Assistant block types the stores show that carry no words for the human:
-# thinking, tool calls (but SendUserMessage, whose message is reply), and
-# model fallback notices.
-CLAUDE_MUTE_BLOCKS = frozenset({"thinking", "tool_use", "fallback"})
+# tool calls (but SendUserMessage, whose message is reply) and model
+# fallback notices.
+CLAUDE_MUTE_BLOCKS = frozenset({"tool_use", "fallback"})
+# The block kinds the API server tags thinking blocks with, in their
+# signatures (a base64 protobuf, the kind at field 2.1.8, where the Claude
+# Code binary's narration classifier and its VS Code panel read it):
+# "narration", which Claude Code's own schema calls "server summaries of the
+# prose between tool calls, not the model's own reasoning", and which the
+# panel shows inline in the reply; and "thinking", the model's reasoning,
+# which the panel folds behind a "Thought for Ns" toggle. Every thinking
+# block in ~/.claude/projects is of one of the two (2026-12-07); any other
+# kind, or none (signatures from before the tag carry none), is refused.
+CLAUDE_THINKING_KINDS = frozenset({"narration", "thinking"})
 
 # Built-in tools whose results the stores show, every one read or knowingly
 # passed over: AskUserQuestion's answers are read, a rejection's reason is
@@ -1166,13 +1181,14 @@ def claude_echoables(record: Mapping[str, Any], content: Any, text: str, path: P
 
 def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]:
   """The words of an assistant record that make up its reply, in content
-  order: its text blocks, and the message of each SendUserMessage tool
-  call, Brief being that tool's legacy name (an agent in a Claude-desktop
-  cloud workspace can speak to the human through that tool alone, writing
-  no text block). Every other block stays out of the reply, even one the
-  harness also shows the human, such as ExitPlanMode's plan or
-  AskUserQuestion's questions; a block of a type no store has shown is
-  refused. Empty strings are dropped."""
+  order: its text blocks, its thinking blocks of kind narration, which
+  Claude Code shows the human inline (see CLAUDE_THINKING_KINDS), and the
+  message of each SendUserMessage tool call, Brief being that tool's legacy name (an agent
+  in a Claude-desktop cloud workspace can speak to the human through that
+  tool alone, writing no text block). Every other block stays out of the
+  reply, even one the harness also shows the human, such as ExitPlanMode's
+  plan or AskUserQuestion's questions; a block of a type no store has shown
+  is refused. Empty strings are dropped."""
   if not isinstance(content, list):
     # Says an assistant record's content is in an unrecognized
     # form (not a list of blocks) — the format seems to have changed and
@@ -1187,13 +1203,20 @@ def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]
     match item:
       case {"type": "text", "text": str() as text}:
         words.append(text)
-      case {"type": "text"}:
-        # Says a text block is in an unrecognized form (its
-        # text is missing or not a string) — the format seems to have
-        # changed and claude_reply_blocks needs updating.
+      case {"type": "thinking", "thinking": str() as text, "signature": str() as signature} if (
+        (block_kind := claude_thinking_kind(signature)) in CLAUDE_THINKING_KINDS
+      ):
+        if block_kind == "narration":
+          words.append(text)
+      case {"type": "text" | "thinking"}:
+        # Says a text or thinking block is in an unrecognized form
+        # (its words are missing or not a string, or a thinking block's
+        # signature holds a block kind no store had shown, or none),
+        # naming the block's type — the format seems to have changed and
+        # claude_reply_blocks needs updating.
         raise UserError(
           f"{LATIN_PREFIX}\n"
-          f"Membrum text in forma ignota: {path}:{line_number}\n"
+          f"Membrum {item['type']} in forma ignota: {path}:{line_number}\n"
           "Forma mutata videtur; claude_reply_blocks renovandum est."
         )
       case {
@@ -1225,6 +1248,17 @@ def claude_reply_blocks(content: Any, path: Path, line_number: int) -> list[str]
           "Forma mutata videtur; claude_reply_blocks renovandum est."
         )
   return [text for text in words if text != ""]
+
+
+def claude_thinking_kind(signature: str) -> str | None:
+  """The block kind the API server tagged a thinking block with, read from
+  its signature as the Claude Code binary's narration classifier reads it;
+  None when the signature holds none in that form, as signatures from
+  before the tag do."""
+  try:
+    return pb_text(pb_message(pb_message(wire(base64.b64decode(signature, validate=True)), 2), 1), 8)
+  except ValueError:
+    return None
 
 
 def claude_images(content: Any, path: Path, line_number: int) -> tuple[str, ...]:
@@ -2787,7 +2821,11 @@ def paired(
 # each run reads it out of the installed binary, recognizing it by the
 # digest below, so this file never states it.
 ANTIGRAVITY_KEY_DIGEST = "2516d3eccb18071460c54f73addcc3893c8d49a44c56b49b506b37a03c1e2d9f"
-ANTIGRAVITY_BIN = Path("/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin")
+# Where the application keeps that binary. Antigravity 2.0.6 keeps it as
+# language_server in Contents/Resources/bin; 1.15.8 kept it as
+# language_server_macos_arm in Contents/Resources/app/extensions/antigravity/bin,
+# a folder 2.0.6 lacks.
+ANTIGRAVITY_BIN = Path("/Applications/Antigravity.app/Contents/Resources/bin")
 # Model enums the store stamps on each step, paired with the ids the
 # application's own configuration blocks give them. An enum missing here
 # is shown on the page as an unknown model with its number, never hidden.
@@ -2807,6 +2845,31 @@ ANTIGRAVITY_MODELS = {
 ANTIGRAVITY_USER, ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY = 14, 15, 82
 ANTIGRAVITY_SYSTEM_MESSAGE, ANTIGRAVITY_TOOL = 101, 132
 ANTIGRAVITY_MACHINE = frozenset({4, 5, 7, 8, 9, 17, 21, 23, 25, 81, 83, 85, 90, 91, 98})
+# Step types no store has shown, admitted ahead of the stores (2026.12.06-b)
+# and read like ANTIGRAVITY_MACHINE only for their spans, each with the
+# payload field it alone may carry. The CLI's own protobuf schema
+# (~/.gemini/bin/agy, 2026-12-04: the CortexStepType enum and Step's
+# payload oneof) shows every field of each to hold ids, paths, numbers,
+# the model's own words (its tool calls, edits, searches, the responses it
+# suggests), or what its tools, files, pages and terminals return. The
+# rest of the schema's types stay refused: invoke subagent (see
+# ANTIGRAVITY_FORESEEN_TOOLS), finish (the words of a final reply, which
+# sourcery would have to read), plan input and git commit (a plan's
+# goal), propose code (an inline edit's instruction), MCP tool (an MCP
+# app's input), manager and proposal feedback, tool-call and trajectory
+# choices (a choice and its reason), clipboard, critique (reviewers'
+# comments), start code review (its prompt), ask question (the answers),
+# config (prompt sections that settings may hold), and agency tool calls
+# and RPC actions (bodies the schema leaves opaque).
+ANTIGRAVITY_FORESEEN_STEPS = {
+  1: 7, 10: 16, 13: 22, 27: 36, 28: 37, 29: 38, 31: 40, 32: 41, 33: 42, 34: 43, 40: 49, 47: 58, 49: 60, 51: 62,
+  52: 63, 53: 64, 54: 65, 55: 66, 56: 67, 57: 68, 60: 72, 61: 73, 62: 74, 63: 75, 64: 76, 65: 77, 66: 78,
+  67: 79, 68: 80, 73: 85, 74: 86, 75: 87, 76: 88, 77: 89, 78: 90, 79: 91, 80: 92, 84: 96, 86: 98, 87: 100,
+  88: 101, 89: 102, 92: 105, 93: 106, 94: 107, 95: 108, 96: 109, 97: 110, 99: 112, 100: 113, 102: 115,
+  104: 117, 105: 118, 106: 119, 107: 120, 108: 121, 109: 122, 110: 123, 111: 124, 112: 127, 113: 125, 114: 126,
+  116: 129, 117: 130, 119: 132, 120: 134, 121: 135, 122: 136, 123: 137, 124: 138, 125: 139, 126: 141,
+  128: 142, 129: 144, 130: 145, 133: 149, 134: 150, 135: 151, 137: 153, 139: 156, 140: 157,
+}
 # Kinds of step 101 (CORTEX_STEP_TYPE_SYSTEM_MESSAGE, payload field 114.3)
 # surveyed as machine notifications; any other kind (e.g. a user-queued
 # message) is refused.
@@ -2827,12 +2890,49 @@ ANTIGRAVITY_TOOLS = frozenset({
   "read_file", "write_file", "edit_file", "run_command", "manage_task", "update_focus", "update_steps",
   "schedule",
 })
+# Generic tools no store shows called, admitted ahead of the stores
+# (2026.12.06-b). Every .db store shows the CLI offering the model the same
+# 18 tools (their definitions, in gen_metadata); these take arguments the
+# model writes and return what the CLI says: defining subagents, listing
+# and killing them, listing plugin accounts, and searching the web or the
+# marketplace. The tools that start or message another agent stay
+# refused, as does step type 127 (invoke subagent): invoke_subagent,
+# swarm, run_workflow and send_message. The agent they start or message
+# reads words the model wrote in a user's place, and no store shows yet
+# how its conversation is marked. ask_question (the human's answers) and
+# ask_custom_permission (a permission the human is asked for) stay refused.
+ANTIGRAVITY_FORESEEN_TOOLS = frozenset({
+  "define_subagent", "list_plugin_accounts", "manage_subagents", "search_marketplace", "search_web",
+})
 # Tables surveyed in Antigravity's SQLite (.db) conversation store; an
 # unlisted table may hold transcript data and is refused.
 ANTIGRAVITY_DB_TABLES = frozenset({
   "trajectory_meta", "steps", "gen_metadata", "executor_metadata", "parent_references",
   "trajectory_metadata_blob", "battle_mode_infos",
 })
+# The kinds of conversation each store shows, as (trajectory_type, source):
+# in every .db, trajectory_meta's one row, a Cascade conversation (4) begun
+# in the editor (22, CORTEX_TRAJECTORY_SOURCE_VSCODE); in every .pb, fields
+# 4 and 8 of the Trajectory it holds, a Cascade conversation begun in the
+# app's Cascade client (1, CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT). Any
+# other, such as a subagent's (source 16) or a browser subtask's (type 20),
+# may open with a user step whose words the model wrote.
+ANTIGRAVITY_TRAJECTORIES = {".db": frozenset({(4, 22)}), ".pb": frozenset({(4, 1)})}
+# Tables the .db stores show only empty: a conversation's references to a
+# parent conversation, and battle mode's record of the child conversations
+# that ran its prompt again under other models, which repeat the human's
+# words.
+ANTIGRAVITY_EMPTY_TABLES = ("parent_references", "battle_mode_infos")
+# The fields of the Trajectory a .pb holds (the schema's top-level message)
+# that the stores show: its id (1), steps (2), generator metadata (3), type
+# (4), cascade id (6), metadata (7), source (8) and executor metadata (9).
+# Its parent references (5) and battle mode infos (10), the fields behind
+# ANTIGRAVITY_EMPTY_TABLES, and any field the schema lacks are refused.
+# Admitting a field reads nothing in it: the generator metadata keeps the
+# requests sent to the model, whose user messages repeat typed prompts,
+# and nothing compares those with the steps, just as the .db reader never
+# opens its gen_metadata table.
+ANTIGRAVITY_PB_FIELDS = frozenset({1, 2, 3, 4, 6, 7, 8, 9})
 # A step's status: 2 running (live in-flight capture); 3 complete; 5 emptied
 # of content by the application while compacting a long conversation — its
 # words are gone; 6 cancelled and 7 failed, both seen only on the agent's
@@ -2862,15 +2962,18 @@ ANTIGRAVITY_NOTIFY_FIELDS = frozenset({1, 2, 3, 4, 5, 7, 8})
 # details (31); the agent's request for permission (56); the permissions
 # granted so far (133) and the human's answer to a request (147), both
 # checked by antigravity_permissions; a background command's task details
-# (148: its id, log path, and the model's title and progress); an
-# extensions block, which has no fields (158); and a browser subtask's
-# nested trajectory (6). Any other field, such as user annotations (69),
+# (148: its id, log path, and the model's title and progress); and an
+# extensions block, which has no fields (158). A step of a foreseen type
+# may carry its own payload (ANTIGRAVITY_FORESEEN_STEPS), and a browser
+# subtask (85) its nested trajectory (6), whose steps are the subtask's own
+# and are not read. Any other field, such as user annotations (69),
 # attachments (155) or a generic sub-step (159), may hold what a person
 # typed or attached.
 ANTIGRAVITY_STEP_FIELDS = frozenset({
-  1, 4, 5, 6, 31, 56, 133, 147, 148, 158,
+  1, 4, 5, 31, 56, 133, 147, 148, 158,
   9, 10, 13, 14, 15, 19, 20, 24, 28, 30, 34, 93, 94, 95, 97, 103, 104, 111, 114, 140,
 })
+ANTIGRAVITY_NESTED = {85: 6}
 # A system message's fields (payload 114) that the stores show: the text
 # the model reads (1), its display (2), its kind (3) and its inbox copy (4).
 # Any other, such as media (6), is a shape this tool has not seen.
@@ -2950,7 +3053,7 @@ def pb_message(fields: list[tuple[int, int | bytes]], number: int) -> list[tuple
 def antigravity_key() -> bytes:
   """The application's own store key, read out of its installed binary:
   the one 32-letter window whose digest matches."""
-  for binary in sorted(ANTIGRAVITY_BIN.glob("language_server_*")):
+  for binary in sorted(ANTIGRAVITY_BIN.glob("language_server*")):
     data = binary.read_bytes()
     for run in re.finditer(rb"[A-Za-z]{32,}", data):
       letters = run.group()
@@ -3065,6 +3168,10 @@ def antigravity_pb_load(
 ) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
   """Load a sealed .pb Antigravity conversation as (session, meta_blobs, steps)."""
   top = wire(antigravity_open(path, key))
+  unknown = {n for n, _ in top} - ANTIGRAVITY_PB_FIELDS
+  trajectory = (pb_get(top, 4), pb_get(top, 8))
+  if unknown or trajectory not in ANTIGRAVITY_TRAJECTORIES[".pb"]:
+    raise ValueError(f"trajectory fields unknown={sorted(unknown)} kind={trajectory}")
   session = pb_text(top, 6) or path.stem
   meta_blobs = [wire(blob) for number, blob in top if number == 7 and isinstance(blob, bytes)]
   steps = [wire(step) for number, step in top if number == 2 and isinstance(step, bytes)]
@@ -3098,10 +3205,16 @@ def antigravity_db_load(
       missing = {"trajectory_meta", "steps", "trajectory_metadata_blob"} - tables
       if unknown or missing:
         raise ValueError(f"db tables unknown={sorted(unknown)} missing={sorted(missing)}")
-      meta_rows = con.execute("SELECT cascade_id FROM trajectory_meta").fetchall()
-      if len(meta_rows) > 1 or any(row[0] is not None and not isinstance(row[0], str) for row in meta_rows):
+      meta_rows = con.execute("SELECT cascade_id, trajectory_type, source FROM trajectory_meta").fetchall()
+      if len(meta_rows) != 1 or any(
+        (cascade is not None and not isinstance(cascade, str)) or (kind, source) not in ANTIGRAVITY_TRAJECTORIES[".db"]
+        for cascade, kind, source in meta_rows
+      ):
         raise ValueError(f"trajectory_meta {meta_rows!r}")
-      session = (meta_rows[0][0] if meta_rows else None) or path.stem
+      session = meta_rows[0][0] or path.stem
+      for table in ANTIGRAVITY_EMPTY_TABLES:
+        if con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+          raise ValueError(f"{table} rows")
       blob_rows = con.execute("SELECT id, data FROM trajectory_metadata_blob").fetchall()
       if any(row_id != "main" or not isinstance(data, bytes) for row_id, data in blob_rows):
         raise ValueError(f"trajectory_metadata_blob {[r[0] for r in blob_rows]!r}")
@@ -3189,7 +3302,9 @@ def antigravity_parse(
   pending = 0.0  # seconds the agent spent in steps since the last emitted message
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
-    unknown = {n for n, _ in step} - ANTIGRAVITY_STEP_FIELDS
+    unknown = {n for n, _ in step} - ANTIGRAVITY_STEP_FIELDS - {
+      ANTIGRAVITY_FORESEEN_STEPS.get(kind), ANTIGRAVITY_NESTED.get(kind)
+    }
     if unknown:
       raise ValueError(f"step {kind} top-level fields {sorted(unknown)}")
     antigravity_permissions(step)
@@ -3231,14 +3346,16 @@ def antigravity_parse(
       if not (known or emptied or antigravity_restart(payload, session)):
         raise ValueError(f"system message {msg_kind!r} fields {sorted(n for n, _ in payload)}")
     elif kind == ANTIGRAVITY_TOOL:
-      if tool not in ANTIGRAVITY_TOOLS:
+      if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS:
         raise ValueError(f"tool {tool!r}")
-    elif kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE:
+    elif kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE and (
+      kind not in ANTIGRAVITY_FORESEEN_STEPS
+    ):
       raise ValueError(f"step type {kind}")
     start, end = pb_get(meta, 6), pb_get(meta, 7)
     if isinstance(start, bytes) and isinstance(end, bytes):
       pending += (antigravity_time(end) - antigravity_time(start)).total_seconds()
-    if kind in ANTIGRAVITY_MACHINE or kind in (ANTIGRAVITY_SYSTEM_MESSAGE, ANTIGRAVITY_TOOL):
+    if kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY):
       continue
     enum = pb_get(meta, 11)
     # The model label when the store's enum is not in the table:
