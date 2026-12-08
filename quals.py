@@ -8289,7 +8289,7 @@ class CliQuals(Fixture):
         aguser(None, T0, status=5),
         agstep(82, T0, None, None, model=None, status=5),
       ]),
-      "steps moved to an unread top-level field": b"".join([pbb(1, "owner-1"), AG_CASCADE, pbb(9, "moved"), pbb(6, "conv-1")]),
+      "steps moved to an unread top-level field": agconv([], top=AG_CASCADE + pbb(9, "moved")),
     }
     for name, plain in cases.items():
       with self.subTest(name):
@@ -11788,8 +11788,8 @@ def agstep(kind, created, start, end, model=1008, payload=b"", status=3, turn="t
 AG_CASCADE = pbv(4, 4) + pbv(8, 1)
 
 
-def agconv(steps, cid="conv-1", created=T0, top=AG_CASCADE):
-  return b"".join([pbb(1, "owner-1"), *steps, top, pbb(6, cid), pbm(7, agstamp(2, created), pbb(3, "x"))])
+def agconv(steps, cid="conv-1", created=T0, top=AG_CASCADE, meta=b""):
+  return b"".join([pbb(1, "owner-1"), *steps, top, pbb(6, cid), pbm(7, agstamp(2, created), pbb(3, "x"), meta)])
 
 
 # The quals never touch the application's real key: fixtures are sealed with
@@ -11843,10 +11843,11 @@ def agsysmsg(kind, created, text="[Message] done", turn="turn-1"):
 
 
 @contextlib.contextmanager
-def open_ag_db(root, cid, wrapped_steps, workspace=None, live_wal=False, extra_sql=(), step_overrides=None):
-  """Write an Antigravity .db conversation matching the real SQLite schema.
-  When live_wal is True, keeps an uncheckpointed WAL connection open for
-  the duration of the context so .db-wal and .db-shm exist on disk."""
+def open_ag_db(root, cid, wrapped_steps, workspace=None, live_wal=False, extra_sql=(), step_overrides=None, meta=b""):
+  """Write an Antigravity .db conversation matching the real SQLite schema,
+  its metadata ending with the bytes meta. When live_wal is True, keeps an
+  uncheckpointed WAL connection open for the duration of the context so
+  .db-wal and .db-shm exist on disk."""
   path = root / "conversations" / f"{cid}.db"
   path.parent.mkdir(parents=True, exist_ok=True)
   for suffix in ("", "-wal", "-shm"):
@@ -11871,7 +11872,7 @@ def open_ag_db(root, cid, wrapped_steps, workspace=None, live_wal=False, extra_s
     meta_parts = [agstamp(2, T0), pbb(6, cid)]
     if workspace is not None:
       meta_parts = [pbm(1, pbb(1, workspace), pbb(2, workspace)), *meta_parts, pbb(7, workspace)]
-    con.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (b"".join(meta_parts),))
+    con.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (b"".join([*meta_parts, meta]),))
     overrides = step_overrides or {}
     for idx, wrapped in enumerate(wrapped_steps):
       step_bytes = ace.pb_get(ace.wire(wrapped), 2)
@@ -12484,6 +12485,147 @@ class AntigravityQuals(Fixture):
       with self.subTest(name):
         with self.assertRaises(ace.UserError) as caught:
           self.parse(agconv(steps, top=top))
+        self.assertIn("conv-1.pb", str(caught.exception))
+
+  def test_conversation_metadata_the_stores_show_passes(self):
+    # Replicata: a sealed and a .db conversation whose metadata holds every
+    # field the stores show, each of the type they show: workspaces (1),
+    # created_at (2), initialization_state_id (3), root_conversation_id (6)
+    # naming the conversation itself, workspace_uris (7),
+    # mendel_experiment_ids (15, packed), project_id (18) and
+    # interaction_mode (25) interactive (1). Expectata: each reaches the
+    # page, and the allowlist is exactly those, pinned whole as the
+    # foreseen sets are. Resultata: as expected (2026.12.06-a), when no
+    # metadata field was checked.
+    self.assertEqual(ace.ANTIGRAVITY_META_FIELDS, frozenset({
+      (1, "bytes"), (2, "bytes"), (3, "bytes"), (6, "bytes"), (7, "bytes"), (15, "bytes"), (18, "bytes"), (25, 1),
+    }))
+    ws = self.repo.as_uri()
+    steps = [aguser("p", T0, workspace=ws), agplanner(T0, None, None, text="r")]
+    shown = pbb(15, varint(101) + varint(102)) + pbb(18, "project-1") + pbv(25, 1)
+    sealed = pbm(1, pbb(1, ws), pbb(2, ws)) + pbb(6, "conv-1") + pbb(7, ws) + shown
+    exchanges, _ = self.parse(agconv(steps, meta=sealed))
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    with open_ag_db(self.tmp / "ag", "shown", steps, workspace=ws, meta=pbb(3, "init-1") + shown) as path:
+      exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+
+  def test_conversations_another_started_stay_refused(self):
+    # Replicata: sealed and .db conversations of the kind the stores show
+    # whose metadata marks them as started by another conversation: its
+    # parent's id (5), a subagent's spec (8, which Antigravity 2.0.6 sets
+    # on a subagent while giving it its parent's source), a root other
+    # than itself (6), even one followed by its own, which protobuf would
+    # read as the root, a battle-mode fork (16) or a nesting depth (17);
+    # or as run by an agent script (4), which can drive its turns; or
+    # whose metadata holds a field no store shows (environment_id, 19),
+    # one the schema lacks (99), a workspace URI as a number (7), a root
+    # as a number beside another root, or an interaction mode no store
+    # shows (25, non-interactive); and sealed ones holding their metadata
+    # twice, which protobuf merges into one, with the parent's id in the
+    # first or the second. Expectata: each refused, naming the file.
+    # Resultata (2026.12.06-a): each read as the human's own conversation,
+    # its opening user step, which the model wrote, on the page as a
+    # prompt; and once the metadata was checked (2026.12.07-a), a root as
+    # a number beside another stopped the run with a TypeError naming no
+    # file.
+    ws = self.repo.as_uri()
+    steps = [aguser("a task the model wrote", T0, workspace=ws), agplanner(T0, None, None, text="r")]
+    cases = {
+      "parent's id": pbb(5, "parent-1"),
+      "subagent's spec": pbm(8, pbb(1, "general"), pbb(3, "a task the model wrote")),
+      "root other than itself": pbb(6, "parent-1"),
+      "root other than itself, then its own": pbb(6, "parent-1") + pbb(6, "conv-1"),
+      "root as a number beside another root": pbv(6, 1) + pbb(6, "parent-1"),
+      "battle-mode fork": pbv(16, 1),
+      "nesting depth": pbv(17, 1),
+      "agent script": pbm(4, pbb(1, "script")),
+      "environment id": pbb(19, "env-1"),
+      "undefined field": pbb(99, "abc"),
+      "workspace URI as a number": pbv(7, 1),
+      "non-interactive": pbv(25, 2),
+    }
+    for name, meta in cases.items():
+      with self.subTest(name, store=".pb"):
+        with self.assertRaises(ace.UserError) as caught:
+          self.parse(agconv(steps, meta=meta))
+        self.assertIn("conv-1.pb", str(caught.exception))
+      with self.subTest(name, store=".db"), open_ag_db(self.tmp / "ag", "conv-1", steps, workspace=ws, meta=meta) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+    twice = {
+      "parent's id in the first metadata": (pbm(7, pbb(5, "parent-1")), b""),
+      "parent's id in the second metadata": (pbm(7, pbb(18, "project-1")), pbb(5, "parent-1")),
+    }
+    for name, (first, meta) in twice.items():
+      with self.subTest(name, store=".pb"):
+        with self.assertRaises(ace.UserError) as caught:
+          self.parse(agconv(steps, top=AG_CASCADE + first, meta=meta))
+        self.assertIn("conv-1.pb", str(caught.exception))
+
+  def test_conversations_without_one_metadata_copy_stay_refused(self):
+    # Replicata: sealed and .db conversations of the kind the stores show,
+    # opening with a user step that names the repo's workspace, whose
+    # metadata is missing, or empty, or (sealed) held twice; and sealed
+    # ones without metadata whose user step names another repo's workspace
+    # or none, or that hold no steps at all. Expectata: each refused,
+    # naming the file, since every conversation the stores show holds
+    # exactly one copy of its metadata, never empty, and with none, or an
+    # empty one, nothing shows whether another conversation started it;
+    # the copies are counted before sourcery learns which repo the
+    # conversation belongs to, as its metadata is checked. Resultata
+    # (2026.12.07-a): those naming the repo's workspace each read as the
+    # human's own conversation, the opening user step on the page as a
+    # prompt; the others went unread in silence.
+    reply = agplanner(T0, None, None, text="r")
+    here = [aguser("a task the model wrote", T0, workspace=self.repo.as_uri()), reply]
+    elsewhere = [aguser("a task the model wrote", T0, workspace=(self.tmp / "elsewhere").as_uri()), reply]
+    nowhere = [aguser("a task the model wrote", T0), reply]
+
+    def bare(steps):
+      return b"".join([pbb(1, "owner-1"), *steps, AG_CASCADE, pbb(6, "conv-1")])
+
+    sealed = {
+      "no metadata": bare(here),
+      "empty metadata": bare(here) + pbb(7, b""),
+      "metadata twice": agconv(here, top=AG_CASCADE + pbm(7, agstamp(2, T0), pbb(3, "x"))),
+      "no metadata, naming another repo's workspace": bare(elsewhere),
+      "no metadata, naming no workspace": bare(nowhere),
+      "no metadata and no steps": bare([]),
+    }
+    for name, plain in sealed.items():
+      with self.subTest(name, store=".pb"):
+        with self.assertRaises(ace.UserError) as caught:
+          self.parse(plain)
+        self.assertIn("conv-1.pb", str(caught.exception))
+    rows = {
+      "no metadata": "DELETE FROM trajectory_metadata_blob",
+      "empty metadata": "UPDATE trajectory_metadata_blob SET data = x''",
+    }
+    for name, sql in rows.items():
+      with self.subTest(name, store=".db"), open_ag_db(self.tmp / "ag", "conv-1", here, workspace=self.repo.as_uri(), extra_sql=(sql,)) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_metadata_checked_before_the_conversation_is_placed(self):
+    # Replicata: sealed conversations whose metadata holds a parent's id
+    # (5), one opening with a user step that names another repo's
+    # workspace and one naming none. Expectata: each refused, naming the
+    # file, since the metadata is checked before sourcery learns from it
+    # which repo the conversation belongs to, as the conversation's kind
+    # and top-level fields are. Resultata (2026.12.07-a): as expected,
+    # though a check moved after that lookup, so that such conversations
+    # went unread in silence, passed every qual.
+    openings = {
+      "another repo's workspace": aguser("a task the model wrote", T0, workspace=(self.tmp / "elsewhere").as_uri()),
+      "no workspace": aguser("a task the model wrote", T0),
+    }
+    for name, opening in openings.items():
+      with self.subTest(name):
+        with self.assertRaises(ace.UserError) as caught:
+          self.parse(agconv([opening, agplanner(T0, None, None, text="r")], meta=pbb(5, "parent-1")))
         self.assertIn("conv-1.pb", str(caught.exception))
 
   def test_nested_trajectory_only_on_a_browser_subtask(self):

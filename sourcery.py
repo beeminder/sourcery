@@ -2916,7 +2916,9 @@ ANTIGRAVITY_DB_TABLES = frozenset({
 # 4 and 8 of the Trajectory it holds, a Cascade conversation begun in the
 # app's Cascade client (1, CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT). Any
 # other, such as a subagent's (source 16) or a browser subtask's (type 20),
-# may open with a user step whose words the model wrote.
+# may open with a user step whose words the model wrote. A subagent started
+# from a conversation keeps that conversation's kind, so its metadata tells
+# it apart (ANTIGRAVITY_META_FIELDS).
 ANTIGRAVITY_TRAJECTORIES = {".db": frozenset({(4, 22)}), ".pb": frozenset({(4, 1)})}
 # Tables the .db stores show only empty: a conversation's references to a
 # parent conversation, and battle mode's record of the child conversations
@@ -2933,6 +2935,24 @@ ANTIGRAVITY_EMPTY_TABLES = ("parent_references", "battle_mode_infos")
 # and nothing compares those with the steps, just as the .db reader never
 # opens its gen_metadata table.
 ANTIGRAVITY_PB_FIELDS = frozenset({1, 2, 3, 4, 6, 7, 8, 9})
+# The fields of a conversation's metadata (CortexTrajectoryMetadata: field 7
+# of the Trajectory a .pb holds, a .db's trajectory_metadata_blob) that the
+# stores show, each as wire() gives it: "bytes" for workspaces (1),
+# created_at (2), initialization_state_id (3), root_conversation_id (6),
+# workspace_uris (7), mendel_experiment_ids (15, packed) and project_id
+# (18); the value itself for interaction_mode (25), interactive (1). Among
+# the schema's other fields are the marks of a conversation another one
+# started: its parent's id (5), a subagent's spec (8), a battle-mode fork
+# (16) and a nesting depth (17). Read from its binary, Antigravity 2.0.6
+# gives a subagent its parent's source and sets its spec, so these marks,
+# not the kind, tell such a conversation from the human's. They are
+# refused with every other field, and so is a root id other than the
+# conversation's own. One set serves both file types, as the step
+# allowlists do: a field means the same in either, and none that only the
+# .db files show marks a conversation another one started.
+ANTIGRAVITY_META_FIELDS = frozenset({
+  (1, "bytes"), (2, "bytes"), (3, "bytes"), (6, "bytes"), (7, "bytes"), (15, "bytes"), (18, "bytes"), (25, 1),
+})
 # A step's status: 2 running (live in-flight capture); 3 complete; 5 emptied
 # of content by the application while compacting a long conversation — its
 # words are gone; 6 cancelled and 7 failed, both seen only on the agent's
@@ -3267,19 +3287,29 @@ def antigravity_parse(
   steps: list[list[tuple[int, int | bytes]]],
   session_seen: Callable[[str, bool], None] = lambda session, held: None,
 ) -> tuple[list[Exchange], set[Holding]]:
+  # Every conversation the stores show holds exactly one copy of its
+  # metadata, never an empty one: with none, or an empty one, nothing
+  # would show whether another conversation started it, and a second copy
+  # is a shape no store shows.
+  if len(meta_blobs) != 1 or not meta_blobs[0]:
+    raise ValueError(f"metadata copies holding {[len(blob) for blob in meta_blobs]} fields")
+  meta_blob = meta_blobs[0]
+  unknown = {(n, "bytes" if isinstance(value, bytes) else value) for n, value in meta_blob} - ANTIGRAVITY_META_FIELDS
+  roots = {value for n, value in meta_blob if n == 6} - {session.encode("utf-8")}
+  if unknown or roots:
+    raise ValueError(f"metadata fields unknown={sorted(unknown, key=repr)} roots={sorted(roots, key=repr)}")
   # Attribution is by conversation: the one workspace named in its
   # trajectory metadata (field 7 in .pb, trajectory_metadata_blob in .db)
   # or its prompts (field 19.4.13 in older .pb). A second workspace is a
   # shape this tool has not seen.
   workspaces: set[str] = set()
-  for meta_blob in meta_blobs:
-    for number, value in meta_blob:
-      if number == 1 and isinstance(value, bytes):
-        uri = pb_text(wire(value), 1)
-        if uri is not None:
-          workspaces.add(uri)
-      elif number == 7 and isinstance(value, bytes):
-        workspaces.add(value.decode("utf-8"))
+  for number, value in meta_blob:
+    if number == 1:
+      uri = pb_text(wire(value), 1)
+      if uri is not None:
+        workspaces.add(uri)
+    elif number == 7:
+      workspaces.add(value.decode("utf-8"))
   for step in steps:
     if pb_get(step, 1) == ANTIGRAVITY_USER:
       for number, item in pb_message(pb_message(step, 19), 4):
