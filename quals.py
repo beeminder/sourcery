@@ -11942,37 +11942,62 @@ class AntigravityQuals(Fixture):
 
   def test_system_restart_notices_the_stores_show_pass(self):
     # Replicata: after a server restart the CLI inserts a kindless system
-    # message in Etherpad, with the notice in the model, display and inbox
-    # copies. Expectata: retain the surrounding exchange. A change to any
-    # copy or its provenance is refused. Resultata: "system message None".
-    notice = ("[Notice] All your background tasks have been stopped due to server restart. "
-              "Interrupted subagents are being resumed automatically and may report back on their own. "
-              "Please resume your work and restart tasks as needed.")
-    wrapped = "[Message] timestamp=2026-03-01T10:00:00Z sender=system priority=MESSAGE_PRIORITY_NORMAL content=" + notice
-    def notification(model=wrapped, display=notice, inbox=notice, sender="system", extra=b"", block_extra=b""):
+    # message (in Etherpad with MESSAGE_PRIORITY_NORMAL; in powersums and
+    # crashla from 2026-12-10 with MESSAGE_PRIORITY_LOW and updated subagent
+    # wording), with the notice in the model, display and inbox copies.
+    # Expectata: both surveyed forms retain the surrounding exchange; a
+    # change to any copy, priority, pairing, or provenance is refused.
+    # Resultata: "system message None fields [1, 2, 4]".
+    notices = (
+      (
+        2, "MESSAGE_PRIORITY_NORMAL",
+        "[Notice] All your background tasks have been stopped due to server restart. "
+        "Interrupted subagents are being resumed automatically and may report back on their own. "
+        "Please resume your work and restart tasks as needed.",
+      ),
+      (
+        1, "MESSAGE_PRIORITY_LOW",
+        "[Notice] All your subagents and background tasks have been stopped due to server restart. "
+        "If you want a subagent to continue working, it needs to be revived by sending it a new message. "
+        "If resuming work, please check on status and restart as needed.",
+      ),
+    )
+    def notification(model, display, inbox, priority, sender="system", session="conv-1", extra=b"", block_extra=b""):
       render = pbm(2, pbb(1, "System Message"), pbv(4, 1), pbm(10, pbb(1, display), block_extra))
-      message = pbm(4, pbb(1, "12345678-abcd-4321-9abc-123456789abc"), pbb(2, "conv-1"),
-                    pbb(3, sender), pbb(4, inbox), pbv(5, 2), agstamp(6, T0), pbv(11, 1))
+      message = pbm(4, pbb(1, "12345678-abcd-4321-9abc-123456789abc"), pbb(2, session),
+                    pbb(3, sender), pbb(4, inbox), pbv(5, priority), agstamp(6, T0), pbv(11, 1))
       return agstep(101, T1, None, None, payload=pbm(114, pbb(1, model), render, message, extra))
     def read(step):
       with open_ag_db(self.tmp, "conv-1", [aguser("prompt", T0), step, agplanner(T1, T1, T2, text="reply")],
                       workspace=self.repo.as_uri()) as path:
         return ace.antigravity_exchanges(path, self.repo)
-    exchanges, held = read(notification())
-    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("prompt", "reply")])
-    self.assertEqual(held, {("Antigravity", utc(T0))})
-    for label, change in {
-      "model text": {"model": wrapped + " more words"},
-      "display text": {"display": notice + " more words"},
-      "inbox text": {"inbox": notice + " more words"},
-      "sender": {"sender": "user"},
-      "unknown kind": {"extra": pbb(3, "user_queued_message")},
-      "unknown field": {"extra": pbb(9, "more words")},
-      "another content block": {"block_extra": pbb(2, "more words")},
-    }.items():
-      with self.subTest(label), self.assertRaises(ace.UserError) as caught:
-        read(notification(**change))
-      self.assertIn("conv-1.db", str(caught.exception))
+    for priority, priority_name, notice in notices:
+      wrapped = f"[Message] timestamp=2026-03-01T10:00:00Z sender=system priority={priority_name} content={notice}"
+      other_priority, other_name = (1, "MESSAGE_PRIORITY_LOW") if priority == 2 else (2, "MESSAGE_PRIORITY_NORMAL")
+      base = dict(model=wrapped, display=notice, inbox=notice, priority=priority)
+      with self.subTest(priority_name):
+        exchanges, held = read(notification(**base))
+        self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("prompt", "reply")])
+        self.assertEqual(held, {("Antigravity", utc(T0))})
+      for label, change in {
+        "model text": {"model": wrapped + " more words"},
+        "display text": {"display": notice + " more words"},
+        "inbox text": {"inbox": notice + " more words"},
+        "priority value": {"priority": other_priority},
+        "priority name": {"model": f"[Message] timestamp=2026-03-01T10:00:00Z sender=system priority={other_name} content={notice}"},
+        "swapped priority pair": {
+          "priority": other_priority,
+          "model": f"[Message] timestamp=2026-03-01T10:00:00Z sender=system priority={other_name} content={notice}",
+        },
+        "sender": {"sender": "user"},
+        "session": {"session": "conv-2"},
+        "unknown kind": {"extra": pbb(3, "user_queued_message")},
+        "unknown field": {"extra": pbb(9, "more words")},
+        "another content block": {"block_extra": pbb(2, "more words")},
+      }.items():
+        with self.subTest(f"{priority_name}: {label}"), self.assertRaises(ace.UserError) as caught:
+          read(notification(**(base | change)))
+        self.assertIn("conv-1.db", str(caught.exception))
 
   def test_key_is_read_from_the_installed_binary_by_digest(self):
     # Replicata: a binary holding many letter runs, one of them the key.

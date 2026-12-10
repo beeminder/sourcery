@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.07-a"
+VERSION = "2026.12.10-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -2874,12 +2874,23 @@ ANTIGRAVITY_FORESEEN_STEPS = {
 # surveyed as machine notifications; any other kind (e.g. a user-queued
 # message) is refused.
 ANTIGRAVITY_SYSTEM_KINDS = frozenset({"task_notification"})
-# The CLI also sends this notice without a message kind. Its default inbox
-# format can carry arbitrary text, so all three copies must be this notice.
-ANTIGRAVITY_RESTART = (
-  "[Notice] All your background tasks have been stopped due to server restart. "
-  "Interrupted subagents are being resumed automatically and may report back on their own. "
-  "Please resume your work and restart tasks as needed."
+# The CLI also sends these server-restart notices without a message kind,
+# paired with the priority (inbox field 5 and its name) each version used.
+# Their default inbox format can carry arbitrary text, so all three copies
+# must match one of these notices and its priority.
+ANTIGRAVITY_RESTARTS = (
+  (
+    2, "MESSAGE_PRIORITY_NORMAL",
+    "[Notice] All your background tasks have been stopped due to server restart. "
+    "Interrupted subagents are being resumed automatically and may report back on their own. "
+    "Please resume your work and restart tasks as needed.",
+  ),
+  (
+    1, "MESSAGE_PRIORITY_LOW",
+    "[Notice] All your subagents and background tasks have been stopped due to server restart. "
+    "If you want a subagent to continue working, it needs to be revived by sending it a new message. "
+    "If resuming work, please check on status and restart as needed.",
+  ),
 )
 # Generic tool names (step 132, metadata field 4.2) surveyed as carrying no
 # words from the human; any other tool (e.g. ask_question) is refused.
@@ -3139,21 +3150,23 @@ def antigravity_time(stamp: int | bytes | None) -> dt.datetime:
 
 
 def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) -> bool:
-  """Recognize the CLI's server-restart notice in its model, display and inbox forms."""
+  """Recognize the CLI's server-restart notices in their model, display and inbox forms."""
   if sorted(n for n, _ in payload) != [1, 2, 4]:
     return False
   display, inbox = pb_message(payload, 2), pb_message(payload, 4)
   stamp = antigravity_time(pb_get(inbox, 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
   return (
-    pb_text(payload, 1) ==
-    f"[Message] timestamp={stamp} sender=system priority=MESSAGE_PRIORITY_NORMAL content={ANTIGRAVITY_RESTART}"
-    and sorted(n for n, _ in display) == [1, 4, 10]
+    sorted(n for n, _ in display) == [1, 4, 10]
     and pb_text(display, 1) == "System Message" and pb_get(display, 4) == 1
-    and pb_message(display, 10) == [(1, ANTIGRAVITY_RESTART.encode())]
     and sorted(n for n, _ in inbox) == [1, 2, 3, 4, 5, 6, 11]
     and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", pb_text(inbox, 1) or "") is not None
-    and pb_text(inbox, 2) == session and pb_text(inbox, 3) == "system"
-    and pb_text(inbox, 4) == ANTIGRAVITY_RESTART and pb_get(inbox, 5) == 2 and pb_get(inbox, 11) == 1
+    and pb_text(inbox, 2) == session and pb_text(inbox, 3) == "system" and pb_get(inbox, 11) == 1
+    and any(
+      pb_text(payload, 1) == f"[Message] timestamp={stamp} sender=system priority={priority_name} content={notice}"
+      and pb_message(display, 10) == [(1, notice.encode())]
+      and pb_text(inbox, 4) == notice and pb_get(inbox, 5) == priority
+      for priority, priority_name, notice in ANTIGRAVITY_RESTARTS
+    )
   )
 
 
