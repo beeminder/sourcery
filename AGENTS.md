@@ -93,3 +93,12 @@ claude.ai keeps no transcript store on the machine, so `claudeai_seed.py` seeds 
 - The store-reader rule above holds here: every key, block type, tool, stop reason and file is in an allowlist surveyed from real chats or refused (`test_claudeai_seed_refuses_what_the_chats_have_not_shown`). Surveyed so far: the tricksy chats (2026-11-27) and the bangle chats (2026-12-01), which added the files Write and Edit calls leave on a message.
 - From the Claude desktop app, the built-in browser, once signed in to claude.ai, can save a chat's JSON to ~/Downloads; the human approves each download in the app.
 - The quals were checked by breaking the script 18 ways, one at a time, until each break turned a qual red. Do the same for any new check.
+
+## An Antigravity prompt typed in the wrong window is moved by hand (2026-12-10)
+
+Antigravity's panel can show, in one repo's window, a conversation begun in another's. Sourcery places an Antigravity conversation whole on the page of the repo its metadata names, so three sourcery prompts typed that way landed on crashla's page. The store records for each prompt only the files the typing window had open (19.4.2.12, 19.4.6.12), never the window's repo, so placing prompts by window would be a guess; no reader changed.
+
+- The move: append the misplaced rows' ledger lines, byte for byte, to the right repo's ledger and run sourcery there (they stay, as rows whose record the store lost do); commit; delete the conversation from Antigravity; delete those lines from the wrong repo's ledger and that repo's page, which `check_ledgers` refuses while it credits rows its ledger lacks; rerun there.
+- While the conversation is in Antigravity's store, every run in the wrong repo reads the rows back. The panel's menu has no delete, and Archive keeps the file. dreeves deleted it with `~/.gemini/bin/agy --app_data_dir=antigravity conversations clean ID`, which asks before deleting and skips a conversation a window still shows. Never move or delete a store file under a running Antigravity.
+- Before the delete, check that every exchange a fresh read of the conversation gives is in a commit.
+- Rehearse the wrong repo's rerun on scratch copies, with `AI_CHAT_ANTIGRAVITY_ROOTS` naming a folder whose `conversations/` links every store file but that one.

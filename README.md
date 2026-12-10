@@ -23,6 +23,7 @@ Run sourcery.py and it saves all your transcripts into a JSON file for you, name
 
 ## Up Next
 
+* [LTX] Let's display math properly with katex or mathjax or whatever.
 * [CON] One of the mockups Claude showed had a summary of contributions from each human. Let's get that implemented.
 * [FAV] Better favicon. A wizard hat or magic wand or something. Or that overlaid on some ones and zeros, as in source code.
 * [WHO] Check what happens if you don't have gh installed, which it might need for getting your GitHub username. Maybe fall back to `whoami`?
