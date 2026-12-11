@@ -3745,6 +3745,39 @@ class CodexQuals(Fixture):
         elsewhere = self.path([cxmeta("/elsewhere"), record], f"{name}-elsewhere.jsonl")
         self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
 
+  def test_codex_records_with_structured_type_tags_refused_at_their_line(self):
+    # Replicata: a type tag becomes a JSON object or array at one of the
+    # four levels the first-form reader checks. Expectata: refuse the
+    # record and identify its source line. Resultata (2026.12.10-b): a
+    # Python TypeError gave neither the rollout path nor the line.
+    records = [
+      {"type": ["event_msg"], "payload": {"type": "user_message", "message": "words"}},
+      {"type": "event_msg", "payload": {"type": ["user_message"], "message": "words"}},
+      {"type": "response_item", "payload": {"type": {"name": "message"}, "content": []}},
+      {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "go"}, {"type": {"name": "input_text"}, "text": "more words"}]}},
+    ]
+    for record in records:
+      with self.subTest(record=record):
+        path = self.path([cxmeta(str(self.repo)), cxuser("go"), {**record, "timestamp": T1}])
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:3\n", str(ctx.exception))
+
+  def test_malformed_event_in_another_repo_preserves_the_later_local_turn(self):
+    # Replicata: a rollout contains a malformed event, then changes into
+    # the repo for a new turn. Expectata: read that turn and account for
+    # its prompt. Resultata (2026.12.10-b): the earlier event stopped the
+    # export before the reader reached the prompt.
+    path = self.path([
+      cxmeta(str(self.tmp / "other")),
+      {"type": "event_msg", "timestamp": T0, "payload": {"type": ["user_message"], "message": "elsewhere"}},
+      cxturn("gpt-6", str(self.repo)), cxuser("keep this", ts=T1), cxagent("done", ts=T2),
+    ])
+    exchanges, holdings = ace.codex_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("keep this", "done")])
+    self.assertEqual(holdings, {("Codex", utc(T1))})
+
   def test_response_items_of_unseen_forms_refused_in_sessions_read_for_the_repo(self):
     # Replicata: a rollout holds a response_item of a type, a message of a
     # role, or a content piece of a type no store has shown. Expectata:
@@ -3780,6 +3813,49 @@ class CodexQuals(Fixture):
     got = ace.codex_exchanges(self.path([cxmeta(str(self.repo)), cxuser("go"), *quiet, cxagent("done", ts=T2)]),
                               self.repo)[0]
     self.assertEqual([(e.prompt, e.reply) for e in got], [("go", "done")])
+
+  def guardian_usage(self):
+    return {
+      "type": "raw_response_completed", "response_id": "resp_review",
+      "guardian": {"parent_turn_id": "turn1", "model": "codex-auto-review", "incomplete_error": False},
+      "token_usage": {"input_tokens": 20, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                      "output_tokens": 5, "reasoning_output_tokens": 2, "total_tokens": 25},
+      "usage_metadata": None,
+    }
+
+  def test_guardian_completions_the_stores_show_pass(self):
+    # Replicata: while a tool call awaits automatic approval, Codex records
+    # the reviewer's token usage in the parent rollout. Expectata: only the
+    # parent's prompt and reply are read, with the wait excluded from its
+    # working time. Resultata (2026.12.10-a): refused at the usage event.
+    review = {"type": "event_msg", "timestamp": T1, "payload": self.guardian_usage()}
+    records = [cxmeta(str(self.repo)), cxuser("go", ts=T0), review, cxagent("done", ts=T2)]
+    got = ace.codex_exchanges(self.path(records), self.repo)[0]
+    self.assertEqual([(e.prompt, e.reply, e.elapsed) for e in got], [("go", "done", 300.0)])
+
+  def test_raw_completions_outside_the_observed_usage_form_stay_refused(self):
+    # The upstream usage_metadata can carry arbitrary JSON. A newly
+    # populated field, or words alongside or in place of usage data,
+    # must still stop the reader at the record that holds them.
+    usage = self.guardian_usage()
+    changes = [
+      {"usage_metadata": {"metadata": {"note": "words"}}},
+      {"note": "words"}, {"response_id": {"note": "words"}}, {"guardian": None},
+      {"guardian": {"model": "codex-auto-review", "incomplete_error": False}},
+      {"guardian": {**usage["guardian"], "note": "words"}},
+      {"guardian": {**usage["guardian"], "incomplete_error": "words"}},
+      {"token_usage": {"total_tokens": 25}},
+      {"token_usage": {**usage["token_usage"], "note": 1}},
+      {"token_usage": {**usage["token_usage"], "output_tokens": "words"}},
+      {"token_usage": {**usage["token_usage"], "output_tokens": True}},
+    ]
+    for change in changes:
+      with self.subTest(change=change):
+        record = {"type": "event_msg", "timestamp": T1, "payload": {**usage, **change}}
+        path = self.path([cxmeta(str(self.repo)), record])
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:2\n", str(ctx.exception))
 
   # A session as Codex 0.171 records it in which the model, by scripts for
   # its exec tool, has its image tool make two images, the second from the

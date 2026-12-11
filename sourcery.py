@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.10-a"
+VERSION = "2026.12.10-b"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -2057,6 +2057,11 @@ CODEX_FORESEEN_RESPONSE_ITEMS = frozenset({
 CODEX_FORESEEN_ITEMS = frozenset({"ImageGeneration", "ExitedReviewMode"})
 
 
+def codex_kind_in(kind: Any, kinds: frozenset[str]) -> bool:
+  """A JSON type tag must be a string to name a member of a Codex allowlist."""
+  return isinstance(kind, str) and kind in kinds
+
+
 def codex_known(record_type: Any, payload: Mapping[str, Any]) -> bool:
   """Whether a record is of a type, kind, and form the stores show (see
   CODEX_RECORDS, CODEX_EVENTS, CODEX_RESPONSE_ITEMS, CODEX_NOTES), or of a
@@ -2064,11 +2069,24 @@ def codex_known(record_type: Any, payload: Mapping[str, Any]) -> bool:
   (CODEX_FORESEEN_RECORDS, CODEX_FORESEEN_EVENTS,
   CODEX_FORESEEN_RESPONSE_ITEMS)."""
   match record_type, payload:
+    # Codex 0.176 writes its automatic approval reviewer's usage in the
+    # parent rollout (guardian_usage_item in core/src/guardian_review.rs).
+    # Its usage_metadata is always null here, but can hold arbitrary JSON
+    # in the protocol. Only the observed accounting fields pass.
+    case "event_msg", {
+      "type": "raw_response_completed", "response_id": str(), "usage_metadata": None,
+      "guardian": {"parent_turn_id": str(), "model": str(), "incomplete_error": bool()} as guardian,
+      "token_usage": dict() as usage,
+    }:
+      return (len(payload) == 5 and len(guardian) == 3 and usage.keys() == {
+        "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+        "output_tokens", "reasoning_output_tokens", "total_tokens",
+      } and all(type(count) is int for count in usage.values()))
     case "event_msg", _:
-      return payload.get("type") in CODEX_EVENTS | CODEX_FORESEEN_EVENTS
+      return codex_kind_in(payload.get("type"), CODEX_EVENTS | CODEX_FORESEEN_EVENTS)
     case "response_item", {"type": "message", "role": str() as role, "content": list() as pieces}:
       return role in CODEX_MESSAGE_PIECES and all(
-        isinstance(piece, dict) and piece.get("type") in CODEX_MESSAGE_PIECES[role] for piece in pieces
+        isinstance(piece, dict) and codex_kind_in(piece.get("type"), CODEX_MESSAGE_PIECES[role]) for piece in pieces
       )
     case "response_item", {"type": "message"}:
       return False
@@ -2076,11 +2094,11 @@ def codex_known(record_type: Any, payload: Mapping[str, Any]) -> bool:
       return (payload.get("namespace"), name, payload.get("output")) in CODEX_NOTES
     case "response_item", _:
       return (
-        payload.get("type") in CODEX_RESPONSE_ITEMS | CODEX_FORESEEN_RESPONSE_ITEMS
+        codex_kind_in(payload.get("type"), CODEX_RESPONSE_ITEMS | CODEX_FORESEEN_RESPONSE_ITEMS)
         and payload.get("name") != CODEX_WAITING_ASK_TOOL
       )
     case _:
-      return record_type in CODEX_RECORDS | CODEX_FORESEEN_RECORDS
+      return codex_kind_in(record_type, CODEX_RECORDS | CODEX_FORESEEN_RECORDS)
 
 
 def codex_heard(said: str, prompted: Sequence[str], goal_scripts: Sequence[str]) -> bool:
@@ -2166,8 +2184,8 @@ def codex_exchanges(
     payload = codex_payload(record)
     record_type = record.get("type")
     working = (
-      record_type in {"event_msg", "response_item"}
-      and payload.get("type") in CODEX_WORKING
+      record_type in ("event_msg", "response_item")
+      and codex_kind_in(payload.get("type"), CODEX_WORKING)
       and payload.get("role") in (None, "assistant")
     )
     if "timestamp" in record:
@@ -2230,7 +2248,7 @@ def codex_exchanges(
             if under_dir(changed, repo, path, queried):
               grew = codex_tally(change, path, line_number)
               tally = (tally[0] + grew[0], tally[1] + grew[1])
-        if kind not in {"user_message", "agent_message"}:
+        if kind not in ("user_message", "agent_message"):
           continue
         if kind == "user_message" and isinstance(payload.get("message"), str):
           prompted.append(payload["message"])
@@ -6090,12 +6108,8 @@ def check_readings(
 def write_output(path: Path, page: str) -> None:
   target = path.resolve()
   if not target.parent.is_dir():
-    # Says the output directory doesn't exist and to deliberately
-    # create it, then rerun.
     raise UserError(
-      f"{LATIN_PREFIX}\n"
-      f"Directorium output non exsistit: {target.parent}\n"
-      "Crea directorium consulto, deinde iterum curre."
+      f"Error. No such directory: {target.parent}"
     )
   fd, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent, text=True)
   temporary = Path(temporary_name)

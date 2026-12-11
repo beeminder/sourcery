@@ -23,6 +23,8 @@ Run sourcery.py and it saves all your transcripts into a JSON file for you, name
 
 ## Up Next
 
+* [DIR] Fail right away with the "no such directory" error rather than do all the work first.
+* [DEF] Would it be too much of an anti-Postel violation for the second command line argument to default to "sourcery.html" and for the first command line argument to default to the current working directory? The common use case is "sourcery.py . sourcery.html" to generate the transcript for the project in the current directory. But maybe that's a bad idea since people might try running it with no arguments to get the usage message.
 * [LTX] Let's display math properly with katex or mathjax or whatever.
 * [CON] One of the mockups Claude showed had a summary of contributions from each human. Let's get that implemented.
 * [FAV] Better favicon. A wizard hat or magic wand or something. Or that overlaid on some ones and zeros, as in source code.
