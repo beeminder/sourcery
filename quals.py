@@ -8443,6 +8443,23 @@ class CliQuals(Fixture):
     finally:
       ace.antigravity_key = original_key
 
+  def test_antigravity_original_reaches_ledger_and_page_and_may_not_go_missing(self):
+    # Replicata: the .db holds a thumbnail and the path of the upload.
+    # Export once, then lose the upload. Expectata: the original in both
+    # outputs, then a refusal leaving both intact. Resultata: the first
+    # run stopped at "prompt fields [9]".
+    upload = agupload(self.antigravity_root)
+    steps = [aguser("look", T0, extra=agmedia(upload)), agplanner(T1, None, None, text="reply")]
+    page = self.tmp / "sourcery.html"
+    with open_ag_db(self.antigravity_root, "conv-1", steps, workspace=self.repo.as_uri()):
+      _, html = self.generate(page)
+      _, row = ledger_rows(self.tmp / f"sourcery.{LOGIN}.jsonl")
+      self.assertEqual(row["images"], [AG_BLACK])
+      self.assertEqual(html.count(f'src="{AG_BLACK}"'), 1)
+      self.assertNotIn(str(upload), html)
+      upload.unlink()
+      self.assertIn(str(upload), self.refused([str(self.repo), str(page)]))
+
   def test_version_and_help_exit_zero(self):
     code, out, err = self.run_cli(["--version"])
     self.assertEqual((code, out, err), (0, f"{ace.VERSION}\n", ""))
@@ -11837,6 +11854,23 @@ def aguser(text, created, workspace=None, status=3, click=None, extra=b""):
   return pbm(2, pbv(1, 14), pbv(4, status), agmeta(created, model=None), pbm(19, *payload, extra))
 
 
+# Two one-pixel PNGs, each as the page should carry it.
+AG_BLACK = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+AG_WHITE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+
+
+def agupload(root, cid="conv-1", name="media_1797018926890_f215ef40.png", image=AG_BLACK):
+  path = root / "brain" / cid / ".user_uploaded" / name
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_bytes(binascii.a2b_base64(image.split(",")[1]))
+  return path
+
+
+def agmedia(path, mime="image/png", description="image.png", inline=b"", extra=b""):
+  """A prompt's Media, its JPEG thumbnail shortened."""
+  return pbm(9, pbb(1, mime), pbb(4, description), pbb(5, str(path)), pbb(6, b"\xff\xd8\xff\xd9"), pbb(2, inline), extra)
+
+
 def agplanner(created, start, end, text=None, thinking=None, tool=False, model=1008, turn="turn-1", extra=b"", status=3):
   payload = []
   if text is not None:
@@ -12253,6 +12287,101 @@ class AntigravityQuals(Fixture):
     exchanges, holdings = self.parse(agconv(steps))
     self.assertEqual([e.prompt for e in exchanges], ["typed", "please also handle mobile"])
     self.assertEqual(holdings, {("Antigravity", utc(T0)), ("Antigravity", utc(T1)), ("Antigravity", utc(T2))})
+
+  def test_prompt_images_the_stores_show_pass(self):
+    # Replicata: .db user input with repeated media (19.9), as in
+    # powersums, with a second image to check order and a second prompt
+    # with only an image. Expectata: preserve each original and every
+    # character, keeping replies with their prompts. Resultata: "prompt
+    # fields [9]" on the first upload.
+    self.assertEqual(ace.ANTIGRAVITY_USER_FIELDS, {2, 3, 4, 6, 7, 8, 9, 12, 13, 18, 19})
+    black = agmedia(agupload(self.tmp))
+    white = agmedia(agupload(self.tmp, name="media_1797018926891_12345678.png", image=AG_WHITE))
+    words = "  look\nclosely!  "
+    steps = [aguser(words, T0, extra=white + black), agplanner(T0, None, None, text="first"),
+             aguser("", T1, extra=black), agplanner(T1, None, None, text="second"), aguser("last", T2)]
+    with open_ag_db(self.tmp, "conv-1", steps, workspace=self.repo.as_uri()) as path:
+      exchanges, held = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.images, e.reply) for e in exchanges], [
+      (words, (AG_WHITE, AG_BLACK), "first"), ("", (AG_BLACK,), "second"), ("last", (), ""),
+    ])
+    self.assertEqual(held, {("Antigravity", utc(t)) for t in (T0, T1, T2)})
+
+  def test_other_prompt_media_stay_refused(self):
+    # A Media can also hold documents and other inputs, and a path
+    # supplied by a transcript must not be able to publish another file.
+    upload = agupload(self.tmp)
+    other = agupload(self.tmp, cid="conv-2")
+    link = upload.with_name("media_1797018926892_abcdef01.png")
+    link.symlink_to(other)
+    header = pbb(1, "image/png") + pbb(2, b"") + pbb(4, "image.png")
+    for name, extra in {
+      "not a message": pbv(9, 1),
+      "missing fields": pbm(9, pbb(1, "image/png"), pbb(5, str(upload))),
+      "missing path": pbm(9, header, pbb(6, b"thumbnail")),
+      "numeric thumbnail": pbm(9, header, pbb(5, str(upload)), pbv(6, 1)),
+      "document": agmedia(upload, mime="application/pdf"),
+      "description": agmedia(upload, description="typed words"),
+      "inline data": agmedia(upload, inline=b"another image"),
+      "another URI": agmedia(upload, extra=pbb(5, str(other))),
+      "unread field": agmedia(upload, extra=pbb(9, "display name")),
+      "another conversation": agmedia(other),
+      "symlink": agmedia(link),
+      "another filename": agmedia(agupload(self.tmp, name="other.png")),
+      "path traversal": agmedia(upload.parent / ".." / ".user_uploaded" / upload.name),
+      "unknown after known": agmedia(upload) + pbm(9, pbb(3, "blobref")),
+      "field 9 inside artifact comment": pbm(7, agmedia(upload)),
+      # The other CortexStepUserInput fields agy knows and the stores
+      # have not shown. These could carry words or attachments too.
+      "query": pbb(1, "words"),
+      "legacy images": pbm(5, pbb(1, "image")),
+      "file diff comments": pbm(10, pbb(1, "words")),
+      "file comments": pbm(11, pbb(1, "words")),
+      "side channels": pbm(15, pbb(2, "words")),
+      "tags": pbb(16, "words"),
+      "user identity": pbm(17, pbb(1, "words")),
+    }.items():
+      with self.subTest(name), open_ag_db(self.tmp, "conv-1", [aguser("p", T0, extra=extra)],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError):
+          ace.antigravity_exchanges(path, self.repo)
+    with open_ag_db(self.tmp, "conv-2", [aguser("p", T0, extra=agmedia(upload))], workspace=self.repo.as_uri()) as path:
+      renamed = path.rename(path.with_name("conv-1.db"))
+      with self.assertRaises(ace.UserError):
+        ace.antigravity_exchanges(renamed, self.repo)
+
+  def test_broken_upload_never_replaced_with_the_thumbnail(self):
+    upload = agupload(self.tmp)
+    steps = [aguser("look", T0, extra=agmedia(upload))]
+    original = upload.read_bytes()
+    with open_ag_db(self.tmp, "conv-1", steps, workspace=self.repo.as_uri()) as path:
+      for data in (b"", original[1:], original[:-1]):
+        upload.write_bytes(data)
+        with self.subTest(size=len(data)), self.assertRaises(ace.UserError):
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertEqual(ace.antigravity_exchanges(path, self.tmp / "elsewhere"), ([], set()))
+
+  def test_an_upload_does_not_excuse_a_missing_prompt_field(self):
+    # Unlike an explicitly empty user_response, an absent one could
+    # mean the words moved. Even an emptied step must not lose an upload.
+    media = agmedia(agupload(self.tmp))
+    for status in (3, 5):
+      with self.subTest(status), open_ag_db(self.tmp, "conv-1", [aguser(None, T0, status=status, extra=media)],
+                                            workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError):
+          ace.antigravity_exchanges(path, self.repo)
+
+  def test_artifact_comment_beside_a_prompt_stays_refused(self):
+    # Replicata: an artifact comment (19.7.5) alongside a regular prompt
+    # (19.2), with or without a paste. Expectata: refuse until the store
+    # shows how these fit together. Resultata: 19.2 alone won, even when
+    # empty, losing the comment.
+    media = agmedia(agupload(self.tmp))
+    for text, extra in (("words", b""), ("", media), ("words", media), (None, media)):
+      step = aguser(text, T0, click="other words", extra=extra)
+      with self.subTest(text=text), open_ag_db(self.tmp, "conv-1", [step], workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError):
+          ace.antigravity_exchanges(path, self.repo)
 
   def test_unknown_shapes_fail_loudly(self):
     ws = self.repo.as_uri()

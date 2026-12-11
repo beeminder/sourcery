@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.10-b"
+VERSION = "2026.12.11-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -3001,7 +3001,8 @@ ANTIGRAVITY_LIVE_STEPS = frozenset({
 # not seen (an attachment, say) and must not pass quietly. On USER, 18 is a
 # small integer config message and 19 is the turn UUID; on PLANNER, 14 is an
 # opaque binary thought signature and 15 is the response ID.
-ANTIGRAVITY_USER_FIELDS = frozenset({2, 3, 4, 6, 7, 8, 12, 13, 18, 19})
+# USER field 9 is repeated Media, each checked by antigravity_image_uri.
+ANTIGRAVITY_USER_FIELDS = frozenset({2, 3, 4, 6, 7, 8, 9, 12, 13, 18, 19})
 ANTIGRAVITY_CLICK_FIELDS = frozenset({1, 5, 7})
 ANTIGRAVITY_PLANNER_FIELDS = frozenset({1, 3, 4, 6, 7, 8, 11, 12, 14, 15})
 ANTIGRAVITY_NOTIFY_FIELDS = frozenset({1, 2, 3, 4, 5, 7, 8})
@@ -3214,6 +3215,43 @@ def antigravity_permissions(step: list[tuple[int, int | bytes]]) -> None:
     raise ValueError("completed interaction")
 
 
+def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
+  """CortexStepUserInput.media (19.9 in agy's protobuf schema). The
+  powersums .db stores the MIME type (1), empty inline_data (2), the
+  paste's description (4), an absolute path (5) and a JPEG thumbnail
+  (6). Only the file in this conversation's uploads holds the PNG."""
+  if not isinstance(value, bytes):
+    # Says prompt media must be a message.
+    raise ValueError("19.9: nuntius requiritur")
+  fields = wire(value)
+  numbers = sorted(n for n, _ in fields)
+  uri = pb_text(fields, 5)
+  if (
+    numbers != [1, 2, 4, 5, 6] or pb_text(fields, 1) != "image/png"
+    or pb_get(fields, 2) != b"" or pb_text(fields, 4) != "image.png"
+    or uri is None or not isinstance(pb_get(fields, 6), bytes)
+  ):
+    # Says this prompt attachment has an unknown form.
+    raise ValueError(f"19.9: forma adiuncti ignota {numbers}")
+  # Construct the path from the store, never follow the transcript to
+  # another file. agy names uploads with media_%d_%08x%s.
+  upload = path.parent.parent.resolve() / "brain" / path.stem / ".user_uploaded" / Path(uri).name
+  try:
+    if (
+      session != path.stem or str(upload) != uri or not re.fullmatch(r"media_[0-9]+_[0-9a-f]{8}\.png", upload.name)
+      or upload.resolve(strict=True) != upload or not upload.is_file()
+    ):
+      # Says the path does not name an upload of this conversation.
+      raise ValueError(f"19.9: via adiuncti huius sessionis invalida: {uri}")
+    data = upload.read_bytes()
+  except OSError as exc:
+    raise unopened(upload, exc) from exc
+  if not (data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"\0\0\0\0IEND\xaeB\x60\x82")):
+    # Says the file lacks the start or end of a PNG.
+    raise ValueError(f"19.9: initium aut finis imaginis PNG deest: {upload}")
+  return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}"
+
+
 def antigravity_pb_load(
   path: Path, key: bytes
 ) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
@@ -3384,18 +3422,22 @@ def antigravity_parse(
       )
       if unknown:
         raise ValueError(f"prompt fields {sorted(unknown)}")
+      images = tuple(antigravity_image_uri(path, session, value) for n, value in payload if n == 9)
       text = pb_text(payload, 2)
-      if text is None and click:
+      if click:
+        if text is not None or images:
+          # Says the prompt carries both an artifact action and text or images.
+          raise ValueError("19.7: actio cum verbis vel imaginibus")
         # An action on an artifact (approving a plan, say) types
         # nothing unless a comment rides along.
         text = pb_text(click, 5) or ""
       if text is None:
-        if status != ANTIGRAVITY_EMPTIED:
+        if status != ANTIGRAVITY_EMPTIED or images:
           raise ValueError("prompt without words")
         continue  # emptied by the application: no words left, so no holding
       holdings.add(("Antigravity", created))
-      if text != "":
-        messages.append(Message("user", created, text, active=pending))
+      if text != "" or images:
+        messages.append(Message("user", created, text, images=images, active=pending))
         pending = 0.0
       continue
     if kind == ANTIGRAVITY_SYSTEM_MESSAGE:
