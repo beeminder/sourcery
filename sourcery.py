@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.11-a"
+VERSION = "2026.12.13-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -438,6 +438,30 @@ def parse_time(value: Any) -> dt.datetime:
     case _:
       # Says a timestamp is in an unrecognized form.
       raise UserError(f"{LATIN_PREFIX}\n" f"Forma temporis ignota: {type(value).__name__}")
+
+
+def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+  """JSON object hook. A repeated key could hide the first value."""
+  obj = dict(pairs)
+  if len(obj) != len(pairs):
+    # Says a JSON key is repeated.
+    raise ValueError("clavis JSON repetita")
+  return obj
+
+
+def matches_json(value: Any, expected: Any) -> bool:
+  """Exact keys, list lengths, fixed values and types of variable fields."""
+  match expected:
+    case dict():
+      return isinstance(value, dict) and value.keys() == expected.keys() and all(
+        matches_json(value[k], v) for k, v in expected.items()
+      )
+    case list():
+      return isinstance(value, list) and len(value) == len(expected) and all(map(matches_json, value, expected))
+    case type():
+      return type(value) is expected
+    case _:
+      return type(value) is type(expected) and value == expected
 
 
 def read_json(path: Path) -> Any:
@@ -2890,8 +2914,29 @@ ANTIGRAVITY_FORESEEN_STEPS = {
 }
 # Kinds of step 101 (CORTEX_STEP_TYPE_SYSTEM_MESSAGE, payload field 114.3)
 # surveyed as machine notifications; any other kind (e.g. a user-queued
-# message) is refused.
+# message) is refused, but for agent_message (antigravity_system_message).
 ANTIGRAVITY_SYSTEM_KINDS = frozenset({"task_notification"})
+# The tools whose calls the stores show delivering an agent_message
+# (quotidian, 2026-12-11): a parent's invoke_subagent, whose prompt opens
+# the subagent's conversation, and send_message, by which either side
+# replies. In ~/.gemini/bin/agy (utils.DeliverMessages) a message gets the
+# kind agent_message only when its source_metadata names a tool call of a
+# conversation other than the recipient; the CLI sends a person's words to
+# a subagent as a user step (14) instead (HandleSubagentUserInput). The
+# binary's other senders of such messages (a cancelled subagent's notice to
+# its parent, an idle nudge, the swarm's) are refused until a store shows
+# them.
+ANTIGRAVITY_MESSAGE_TOOLS = frozenset({"invoke_subagent", "send_message"})
+# The CLI's kindless notice when a research subagent exhausted its quota
+# (Sourcery, 2026-12-11). The title names the same agent and the source
+# must identify that child and the parent receiving the notice.
+ANTIGRAVITY_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+ANTIGRAVITY_QUOTA = re.compile(
+  rf'The subagent ([A-Za-z]+(?: [A-Za-z]+)* \(research\)) with id "({ANTIGRAVITY_UUID})" '
+  r"encountered an error and has either stopped or failed to start execution: "
+  r"RESOURCE_EXHAUSTED \(code 429\): Individual quota reached\. Please upgrade your subscription "
+  r"to increase your limits\. Resets in [0-9]+h[0-9]+m[0-9]+s\."
+)
 # The CLI also sends these server-restart notices without a message kind,
 # paired with the priority (inbox field 5 and its name) each version used.
 # Their default inbox format can carry arbitrary text, so all three copies
@@ -2914,22 +2959,23 @@ ANTIGRAVITY_RESTARTS = (
 # words from the human; any other tool (e.g. ask_question) is refused.
 # schedule sets a timer whose Prompt the model writes; it fires back into
 # the conversation as a task_notification system message (powersum,
-# 2026-12-06).
+# 2026-12-06). invoke_subagent and send_message pass model-written prompts
+# and replies between parent and subagent conversations as agent_message
+# system messages (quotidian, 2026-12-11).
 ANTIGRAVITY_TOOLS = frozenset({
   "read_file", "write_file", "edit_file", "run_command", "manage_task", "update_focus", "update_steps",
-  "schedule",
+  "schedule", *ANTIGRAVITY_MESSAGE_TOOLS,
 })
 # Generic tools no store shows called, admitted ahead of the stores
 # (2026.12.06-b). Every .db store shows the CLI offering the model the same
 # 18 tools (their definitions, in gen_metadata); these take arguments the
 # model writes and return what the CLI says: defining subagents, listing
 # and killing them, listing plugin accounts, and searching the web or the
-# marketplace. The tools that start or message another agent stay
-# refused, as does step type 127 (invoke subagent): invoke_subagent,
-# swarm, run_workflow and send_message. The agent they start or message
-# reads words the model wrote in a user's place, and no store shows yet
-# how its conversation is marked. ask_question (the human's answers) and
-# ask_custom_permission (a permission the human is asked for) stay refused.
+# marketplace. The remaining tools that start another agent whose
+# conversation format no store has shown stay refused, as does step type
+# 127 (invoke subagent): swarm and run_workflow. ask_question (the human's
+# answers) and ask_custom_permission (a permission the human is asked for)
+# stay refused.
 ANTIGRAVITY_FORESEEN_TOOLS = frozenset({
   "define_subagent", "list_plugin_accounts", "manage_subagents", "search_marketplace", "search_web",
 })
@@ -2982,6 +3028,15 @@ ANTIGRAVITY_PB_FIELDS = frozenset({1, 2, 3, 4, 6, 7, 8, 9})
 ANTIGRAVITY_META_FIELDS = frozenset({
   (1, "bytes"), (2, "bytes"), (3, "bytes"), (6, "bytes"), (7, "bytes"), (15, "bytes"), (18, "bytes"), (25, 1),
 })
+# The exception to the refusal above is a .db subagent. Its extra fields
+# (quotidian, 2026-12-11): agent_script (4), parent_conversation_id (5),
+# subagent_spec (8), static_config (10) and nesting_depth (17, 1). Admitted
+# only on .db files carrying the full surveyed subagent mark (5, 8, 17=1,
+# and a single root 6 matching 5 and differing from the subagent itself),
+# whose steps are still validated and refused if any USER_INPUT appears.
+ANTIGRAVITY_SUBAGENT_META_FIELDS = frozenset({
+  (4, "bytes"), (5, "bytes"), (8, "bytes"), (10, "bytes"), (17, 1),
+})
 # A step's status: 2 running (live in-flight capture); 3 complete; 5 emptied
 # of content by the application while compacting a long conversation — its
 # words are gone; 6 cancelled and 7 failed, both seen only on the agent's
@@ -3021,9 +3076,11 @@ ANTIGRAVITY_NOTIFY_FIELDS = frozenset({1, 2, 3, 4, 5, 7, 8})
 # typed or attached.
 ANTIGRAVITY_STEP_FIELDS = frozenset({
   1, 4, 5, 31, 56, 133, 147, 148, 158,
-  9, 10, 13, 14, 15, 19, 20, 24, 28, 30, 34, 93, 94, 95, 97, 103, 104, 111, 114, 140,
+  9, 10, 13, 14, 15, 20, 24, 28, 30, 34, 93, 94, 95, 97, 103, 104, 111, 140,
 })
-ANTIGRAVITY_NESTED = {85: 6}
+# Only these step types may carry a nested trajectory, user input or
+# system message. On any other step those payloads would go unread.
+ANTIGRAVITY_STEP_PAYLOADS = {85: 6, ANTIGRAVITY_USER: 19, ANTIGRAVITY_SYSTEM_MESSAGE: 114}
 # A system message's fields (payload 114) that the stores show: the text
 # the model reads (1), its display (2), its kind (3) and its inbox copy (4).
 # Any other, such as media (6), is a shape this tool has not seen.
@@ -3178,7 +3235,7 @@ def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) ->
     sorted(n for n, _ in display) == [1, 4, 10]
     and pb_text(display, 1) == "System Message" and pb_get(display, 4) == 1
     and sorted(n for n, _ in inbox) == [1, 2, 3, 4, 5, 6, 11]
-    and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", pb_text(inbox, 1) or "") is not None
+    and re.fullmatch(ANTIGRAVITY_UUID, pb_text(inbox, 1) or "") is not None
     and pb_text(inbox, 2) == session and pb_text(inbox, 3) == "system" and pb_get(inbox, 11) == 1
     and any(
       pb_text(payload, 1) == f"[Message] timestamp={stamp} sender=system priority={priority_name} content={notice}"
@@ -3186,6 +3243,102 @@ def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) ->
       and pb_text(inbox, 4) == notice and pb_get(inbox, 5) == priority
       for priority, priority_name, notice in ANTIGRAVITY_RESTARTS
     )
+  )
+
+
+def antigravity_task_result(detail: list[tuple[int, int | bytes]]) -> bool:
+  """Check the fields and wire values of a task result (114.2.10.3).
+  The task's display and inbox contain different text."""
+  result = pb_message(detail, 3)
+  return len(detail) == 1 and sorted((n, type(v).__name__) for n, v in result) in (
+    [(1, "bytes"), (2, "bytes")],
+    [(1, "bytes"), (2, "bytes"), (4, "bytes")],
+    [(1, "bytes"), (2, "bytes"), (3, "int"), (4, "bytes")],
+    [(1, "bytes"), (2, "bytes"), (3, "int"), (4, "bytes"), (5, "int")],
+  )
+
+
+def antigravity_system_message(
+  payload: list[tuple[int, int | bytes]], session: str, conversation_root: str | None,
+) -> bool:
+  """Check task notifications, messages between agents and quota notices.
+  A task notification can hold just the model text and kind. With an
+  inbox, its kind alone cannot rule out an embedded step (114.4.9)."""
+  fields = sorted(n for n, _ in payload)
+  kind = pb_text(payload, 3)
+  task = kind in ANTIGRAVITY_SYSTEM_KINDS
+  if task and fields == [1, 3]:
+    return pb_text(payload, 1).startswith("[Message] ")
+  display, inbox = pb_message(payload, 2), pb_message(payload, 4)
+  source = pb_message(inbox, 12)
+  title = pb_text(display, 1)
+  sender, content = pb_text(inbox, 3), pb_text(inbox, 4)
+  stamp = antigravity_time(pb_get(inbox, 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+  # Only low-priority command notifications set both hide flags.
+  low = task and pb_get(inbox, 5) == 1
+  priority = "LOW" if low else "HIGH"
+  if not (
+    fields in ([1, 2, 4], sorted(ANTIGRAVITY_SYSTEM_FIELDS))
+    and sorted(n for n, _ in display) == ([1, 4, 10] if low else [1, 10])
+    and sorted(n for n, _ in inbox) == ([1, 2, 3, 4, 5, 6, 10, 11, 12] if low else [1, 2, 3, 4, 5, 6, 10, 12])
+    and (not low or pb_get(display, 4) == pb_get(inbox, 11) == 1)
+    and re.fullmatch(ANTIGRAVITY_UUID, pb_text(inbox, 1) or "") is not None
+    and pb_text(inbox, 2) == session and (low or pb_get(inbox, 5) == 3)
+    and isinstance(pb_get(source, 5), int) and pb_get(source, 9) == 1
+    and pb_text(source, 6) == conversation_root
+    and pb_message(inbox, 10) == [(1, pb_get(display, 1))]
+    and pb_text(payload, 1) == f"[Message] timestamp={stamp} sender={sender} priority=MESSAGE_PRIORITY_{priority} content={content}"
+  ):
+    return False
+  source_fields = sorted(n for n, _ in source)
+  detail = pb_message(display, 10)
+  if task:
+    if not (pb_text(source, 4) == session == pb_text(source, 6) and sender == f"{session}/task-{pb_get(source, 5)}"):
+      return False
+    if source_fields == [4, 5, 6, 9]:
+      return not low and (len(detail) == 1 and pb_text(detail, 1) is not None or antigravity_task_result(detail))
+  elif detail != [(1, pb_get(inbox, 4))]:
+    return False
+  if kind is None:
+    notice = ANTIGRAVITY_QUOTA.fullmatch(content)
+    return (
+      sender == "system" and notice is not None and title == f"Error from {notice[1]}"
+      and source_fields == [4, 5, 6, 9]
+      and pb_text(source, 4) == notice[2] != session and pb_text(source, 6) == session
+    )
+  tool = pb_message(source, 1)
+  call = pb_message(tool, 3)
+  name = pb_text(call, 2)
+  if not (
+    source_fields == [1, 4, 5, 6, 9]
+    and sorted(n for n, _ in tool) == [1, 2, 3]
+    and sorted(n for n, _ in call) in ([1, 2, 3], [1, 2, 3, 7])
+    and all(isinstance(value, bytes) for _, value in call)
+    and pb_text(tool, 1) == pb_text(source, 4)
+    and pb_get(tool, 2) == pb_get(source, 5)
+  ):
+    return False
+  arguments = json.loads(pb_text(call, 3), object_pairs_hook=unique_keys)
+  if task:
+    command = dict(CommandLine=str, WaitMsBeforeAsync=int, toolSummary=str)
+    return name == "run_command" and antigravity_task_result(detail) and any(
+      matches_json(arguments, command | timeout | sandbox)
+      for timeout in ({}, {"NotificationTimeoutSeconds": int})
+      for sandbox in ({}, {"BypassSandbox": True})
+    )
+  # The stores show the parent launching a research subagent and the
+  # child reporting back. The call holds its id (1), name (2), arguments
+  # (3) and optionally a thinking signature (7).
+  if name == "invoke_subagent":
+    root, args = sender, {"Prompt": content, "Role": str, "TypeName": "research"}
+  else:
+    root, args = session, {"Message": content, "Recipient": session}
+  return (
+    kind == "agent_message" and name in ANTIGRAVITY_MESSAGE_TOOLS
+    and sender not in ("", "system", session)
+    and sender == pb_text(source, 4)
+    and pb_text(source, 6) == root
+    and matches_json(arguments, args)
   )
 
 
@@ -3363,9 +3516,18 @@ def antigravity_parse(
   if len(meta_blobs) != 1 or not meta_blobs[0]:
     raise ValueError(f"metadata copies holding {[len(blob) for blob in meta_blobs]} fields")
   meta_blob = meta_blobs[0]
-  unknown = {(n, "bytes" if isinstance(value, bytes) else value) for n, value in meta_blob} - ANTIGRAVITY_META_FIELDS
-  roots = {value for n, value in meta_blob if n == 6} - {session.encode("utf-8")}
-  if unknown or roots:
+  seen = {(n, "bytes" if isinstance(value, bytes) else value) for n, value in meta_blob}
+  own = session.encode("utf-8")
+  unknown = seen - ANTIGRAVITY_META_FIELDS
+  roots = {value for n, value in meta_blob if n == 6} - {own}
+  parent = pb_get(meta_blob, 5)
+  subagent = (
+    path.suffix == ".db" and unknown <= ANTIGRAVITY_SUBAGENT_META_FIELDS
+    and bool(parent) and parent != own and pb_get(meta_blob, 6) == parent
+    and bool(pb_get(meta_blob, 8)) and pb_get(meta_blob, 17) == 1
+    and all(pb_get(meta_blob, n) != b"" for n in (4, 10))
+  )
+  if (unknown or roots) and not subagent:
     raise ValueError(f"metadata fields unknown={sorted(unknown, key=repr)} roots={sorted(roots, key=repr)}")
   # Attribution is by conversation: the one workspace named in its
   # trajectory metadata (field 7 in .pb, trajectory_metadata_blob in .db)
@@ -3388,13 +3550,13 @@ def antigravity_parse(
   if len(workspaces) > 1:
     raise ValueError(f"workspaces {sorted(workspaces)}")
   folder = decode_file_uri(next(iter(workspaces))) if workspaces else None
-  if folder is None:
+  if folder is None and not subagent:
     # A conversation carrying no workspace yields no prompt; reporting it
     # to session_seen lets check_sessions catch a previously read session
     # whose user steps or workspace fields disappeared in a format change.
-    session_seen(session, False)
-    return [], set()
-  if not under_dir(folder, repo, path):
+    # A launch in a system message can still contradict the metadata.
+    steps = [step for step in steps if pb_get(step, 1) == ANTIGRAVITY_SYSTEM_MESSAGE]
+  if folder is not None and not under_dir(folder, repo, path):
     return [], set()
   messages: list[Message] = []
   holdings: set[Holding] = set()
@@ -3402,7 +3564,7 @@ def antigravity_parse(
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
     unknown = {n for n, _ in step} - ANTIGRAVITY_STEP_FIELDS - {
-      ANTIGRAVITY_FORESEEN_STEPS.get(kind), ANTIGRAVITY_NESTED.get(kind)
+      ANTIGRAVITY_FORESEEN_STEPS.get(kind), ANTIGRAVITY_STEP_PAYLOADS.get(kind)
     }
     if unknown:
       raise ValueError(f"step {kind} top-level fields {sorted(unknown)}")
@@ -3415,6 +3577,9 @@ def antigravity_parse(
       raise ValueError(f"step status {status}")
     created = antigravity_time(pb_get(meta, 1))
     if kind == ANTIGRAVITY_USER:
+      if subagent:
+        # Says the subagent's conversation contains a user step.
+        raise ValueError("gradus usoris in colloquio subagentis")
       payload = pb_message(step, 19)
       click = pb_message(payload, 7)
       unknown = ({n for n, _ in payload} - ANTIGRAVITY_USER_FIELDS) | (
@@ -3443,10 +3608,10 @@ def antigravity_parse(
     if kind == ANTIGRAVITY_SYSTEM_MESSAGE:
       payload = pb_message(step, 114)
       msg_kind = pb_text(payload, 3)
-      known = msg_kind in ANTIGRAVITY_SYSTEM_KINDS and {n for n, _ in payload} <= ANTIGRAVITY_SYSTEM_FIELDS
       # A system message the application emptied keeps no payload at all.
       emptied = status == ANTIGRAVITY_EMPTIED and payload == []
-      if not (known or emptied or antigravity_restart(payload, session)):
+      root = pb_text(meta_blob, 6)
+      if not (emptied or antigravity_restart(payload, session) or antigravity_system_message(payload, session, root)):
         raise ValueError(f"system message {msg_kind!r} fields {sorted(n for n, _ in payload)}")
     elif kind == ANTIGRAVITY_TOOL:
       if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS:
@@ -3477,7 +3642,9 @@ def antigravity_parse(
     messages.append(Message("assistant", when, text, model, active=pending))
     pending = 0.0
   session_seen(session, holdings != set())
-  return paired("Antigravity", session, messages, path, (pending, 0, 0)), holdings
+  exchanges = paired("Antigravity", session, messages, path, (pending, 0, 0))
+  assert not (subagent and (exchanges or holdings)), path
+  return exchanges, holdings
 
 
 # ------------------------------------------------------------------- Codebuff
@@ -4076,6 +4243,82 @@ def wakatime_state(path: Path) -> bool:
   return path.name.endswith(".jsonl.wakatime") and WAKATIME_STATE.fullmatch(path.read_bytes()) is not None
 
 
+# The two compaction requests in Claude Code 2.1.345's model call logs,
+# SHA-256 of the full UTF-8 text. Both are assembled from the binary's
+# own strings. One includes a notice that the system requested the
+# summary. The harness can append additional instructions, so neither
+# the user record's flags nor a prefix establishes who wrote its words.
+CLAUDE_COMPACT_PROMPTS = frozenset({
+  "8c10e99181407687c855536627a64c1ebdb470767644992a77a64203e14d6d4b",
+  "b7ecf2682becae542a4b7201fa755ffdee7743478a1dfaff954d507287e9ea04",
+})
+
+
+def claude_compaction_calls(path: Path) -> bool:
+  """Each compaction appends three sidechain records: request metadata,
+  the harness's exact compaction prompt and response accounting."""
+  if path.parts[-3:] != ("subagents", "model-calls", "calls.jsonl.record"):
+    return False
+
+  common = dict(isSidechain=True, agentId="model-calls", sessionId=path.parents[2].name, timestamp=str,
+                uuid=str, userType="external", entrypoint="claude-vscode", cwd=str, version="2.1.345",
+                gitBranch=str, dataFlowOn=True)
+  counts = dict(input_tokens=int, output_tokens=int, cache_read_input_tokens=int, cache_creation_input_tokens=int,
+                cache_creation={"ephemeral_5m_input_tokens": int, "ephemeral_1h_input_tokens": int})
+  usage = dict(**counts, output_tokens_details={"thinking_tokens": int}, service_tier="standard",
+               server_tool_use={"web_search_requests": int, "web_fetch_requests": int}, inference_geo="global",
+               iterations=[dict(**counts, type="message", model=None)], speed="standard", fallback_credit=None)
+  came = dict(requestId=str, isAborted=False, isAnswered=True, stop_reason="end_turn", usage=usage)
+  sent = {
+    "model": str, "max_tokens": int, "thinking": {"type": "adaptive", "display": "updates"},
+    "output_config": {"effort": "max"}, "betas": list, "turns": [{"role": "user", "uuid": str}],
+    "from": {"runs": [{"first": str, "last": str, "count": int},
+                      {"first": str, "last": str, "count": 1, "agentId": "model-calls"}], "edited": []},
+    "digest": str,
+  }
+  shapes = [
+    dict(type="attachment", attachment=dict(type="model_call", source="compact", sent=sent)),
+    dict(type="user", isMeta=True, isUntagged=True, promptId=str, message=dict(role="user", content=str)),
+    dict(type="attachment", attachment=dict(type="model_call", source="compact", came=came)),
+  ]
+  # A call starts its own parent chain. Require at least one complete
+  # call, even on a live transcript, and report absolute line numbers.
+  number = 0
+  try:
+    with path.open("rb") as stream:
+      while number == 0 or stream.peek(1):
+        header = dict(common, parentUuid=None)
+        ids = set()
+        for part, shape in enumerate(shapes, 1):
+          number += 1
+          line = stream.readline()
+          row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_keys)
+          # Powersums' second call has Claude's generated session slug on
+          # all three rows. Any other slug stays outside the exact shape.
+          match part, row:
+            case 1, {"slug": str() as slug} if re.fullmatch(r"(?:[a-z]+-){3}of-" + re.escape(common["sessionId"]), slug):
+              header["slug"] = slug
+          if (not line.endswith(b"\n") or not matches_json(row, header | shape)
+              or not row["uuid"] or row["uuid"] in ids):
+            raise ValueError
+          ids.add(row["uuid"])
+          if part == 1:
+            request = row["attachment"]["sent"]
+            run = request["from"]["runs"][1]
+            if not (all(isinstance(b, str) for b in request["betas"])
+                    and run["first"] and run["first"] == request["turns"][0]["uuid"] == run["last"]):
+              raise ValueError
+          if part == 2 and hashlib.sha256(row["message"]["content"].encode()).hexdigest() not in CLAUDE_COMPACT_PROMPTS:
+            raise ValueError
+          header["parentUuid"] = row["uuid"]
+  except OSError as exc:
+    raise unopened(path, exc) from exc
+  except ValueError as exc:
+    # Says this Claude Code compaction record has an unknown form.
+    raise UserError(f"{LATIN_PREFIX}\n" f"Forma recordi compendii Claude Code ignota: {path}:{number}") from exc
+  return True
+
+
 def unread_file(path: Path, agent: str, forms: str) -> UserError:
   """The refusal of a file in an agent's transcript store that is in none
   of the forms sourcery reads there. Codex began compressing its rollouts,
@@ -4360,11 +4603,11 @@ def collect(
   # Claude Code keeps its transcripts as .jsonl files among other files
   # of every kind (workflow artifacts, memory notes); one named past
   # ".jsonl" (compressed, say) is a transcript sourcery would not read,
-  # unless it is the WakaTime plugin's state.
+  # unless it is the WakaTime plugin's state or Claude's compaction log.
   for root in roots.claude:
     if require_dir(root):
       for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        if ".jsonl." in path.name and not wakatime_state(path):
+        if ".jsonl." in path.name and not (wakatime_state(path) or claude_compaction_calls(path)):
           raise unread_file(path, "Claude Code", ".jsonl")
         if path.suffix == ".jsonl":
           consult(
