@@ -2721,6 +2721,90 @@ class ClaudeQuals(Fixture):
     )[0]
     self.assertEqual([(e.prompt, e.reply) for e in got], [("read the page", "read")])
 
+  # Claude Code's two fixed paragraphs and heading, byte for byte.
+  AUTO_HEADER = (
+    "In auto mode an automated check reviews tool calls, so a denied call can come from that check and "
+    "not from the user. These rules are quoted from the settings of the user, their organization, the "
+    "project or the app. They are only part of what the check enforces. They describe what the check "
+    "looks for, so don't take an entry as a request to do something.\n\n"
+    "While auto mode is on, a rule covers only the action it names, and other work goes on as usual. "
+    "But do not get a blocked action done another way, such as with a different tool, a script, a wrapper "
+    "or a subagent. If the task cannot be finished within the rules, do the rest, then tell the user what "
+    "is blocked so that they can decide.\n\n"
+    "Denied tool calls, as tool or tool(pattern):"
+  )
+  # Stand in for the notice without publishing the user's settings.
+  RULES = AUTO_HEADER + "\n- EnterWorktree\n- Bash(git status:*)"
+
+  def test_auto_mode_rules_can_change_between_sessions(self):
+    # Replicata: reorder the rules or change the set of denied commands.
+    # Expectata: any nonempty list of distinct verified rules with the
+    # same header passes. Resultata: the first digest pinned the order
+    # and the contents of one person's settings.
+    cwd = str(self.repo)
+    for lines in [
+      ["EnterWorktree"], ["Bash(git diff:*)"], ["Bash(git cherry-pick:*)", "EnterWorktree"],
+      ["EnterWorktree", "Bash(git cherry-pick:*)"], ["Bash(git submodule:*)", "Bash(git diff:*)"],
+    ]:
+      with self.subTest(lines):
+        text = "\n- ".join([self.AUTO_HEADER, *lines])
+        notice = {"type": "attachment", "attachment": {"type": "auto_mode_rules", "text": text},
+                  "cwd": cwd, "sessionId": "cs1", "timestamp": T0}
+        # A queued prompt right beside the notice is still typing.
+        rows = [cq("  go  ", T1, cwd), ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd)]
+        self.assertEqual(ace.claude_exchanges(self.path([notice, *rows]), self.repo),
+                         ace.claude_exchanges(self.path(rows), self.repo))
+
+  def test_auto_mode_only_recognizes_whole_verified_rule_lines(self):
+    header = self.AUTO_HEADER
+    rule = "\n- Bash(git status:*)"
+    text = header + rule
+    for bad in [
+      header, header + "\n- ", text + "\n", text + "\nmore", text + "\n- other",
+      " " + text, header[:-1] + rule, header + rule.replace("\n", "\r\n"),
+      text + "\n- EnterWorktree" + rule, text + "\n- Bash(git my-alias:*)",
+      text + "\n- Bash(git status --short:*)", text + "\n- Bash(git status; words:*)",
+      text + "\n- Bash(git status)", text + "\n- Bash(git Status:*)", text + "\n- Read(example)",
+      text + "\n- EnterWorktree ", text + "\u2028- EnterWorktree", text + "\n-  EnterWorktree",
+    ]:
+      with self.subTest(tail=bad[-60:]):
+        record = {"type": "attachment", "attachment": {"type": "auto_mode_rules", "text": bad},
+                  "cwd": str(self.repo), "sessionId": "cs1", "timestamp": T1}
+        self.refused_at([record], 1)
+
+  def test_auto_mode_rules_the_stores_show_pass(self):
+    # Replicata: Claude Code 2.1.346 puts the same auto_mode_rules
+    # attachment in Etherpad's main session and a subagent's. Expectata:
+    # only the main session yields an exchange, unchanged. Resultata
+    # (2026.12.13-b): both files refused at line 6.
+    # Pin the whole vocabulary independently of any user's selection.
+    vocabulary = "\n".join(sorted(ace.CLAUDE_AUTO_MODE_RULES))
+    self.assertEqual(hashlib.sha256(vocabulary.encode()).hexdigest(),
+                     "37caaf061cf1603a2f1d68674b407c19a6e7e26dfd546ed53a6b048b88f56d8e")
+    cwd = str(self.repo)
+    text = self.RULES
+    rules = {"type": "attachment", "attachment": {"type": "auto_mode_rules", "text": text},
+             "cwd": cwd, "sessionId": "cs1", "timestamp": T0}
+    reply = ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd)
+    main = [cu("go", ts=T1, cwd=cwd, origin={"kind": "human"}), rules, reply]
+    self.assertEqual(ace.claude_exchanges(self.path(main), self.repo),
+                     ace.claude_exchanges(self.path([main[0], reply]), self.repo))
+    side = [cu("look", ts=T1, cwd=cwd), rules, reply]
+    path = self.path([dict(row, isSidechain=True, agentId="a1") for row in side])
+    self.assertEqual(ace.claude_exchanges(path, self.repo), ([], set()))
+
+  def test_auto_mode_rules_with_unverified_words_stay_refused(self):
+    # A rule can be free text. Even a known notice with more words in
+    # the same field or another field must still stop the export.
+    cwd = str(self.repo)
+    text = self.RULES
+    for fields in [{}, {"text": None}, {"text": "\ud800"}, {"text": text + "\nmore"},
+                   {"text": text, "prompt": "more"}]:
+      with self.subTest(fields):
+        rules = {"type": "attachment", "attachment": {"type": "auto_mode_rules", **fields},
+                 "cwd": cwd, "sessionId": "cs1", "timestamp": T1}
+        self.refused_at([cu("go", cwd=cwd), rules], 2)
+
   def test_user_content_of_unseen_forms_refused(self):
     # Replicata: a user record read for the repo holds a content piece of
     # a type no such record has shown (a pasted document, seen only in a
@@ -6874,6 +6958,33 @@ class CliQuals(Fixture):
       self.assertIn(label, page)
     self.assertIn(str(out_path), out)
 
+  def test_live_qual_reports_each_stores_refusal_without_writing(self):
+    # Replicata: simultaneous format changes across five stores. Expectata:
+    # a maintainer can see all five refusals without generating a page or
+    # a cache. Resultata: the ordinary export stops at the first refusal.
+    import livequals
+    self.populate()
+    broken = [
+      self.claude_root / "p" / "s.jsonl.zst",
+      self.codex_root / "sessions" / "new.rollout",
+      self.vscode_root / "workspaceStorage" / "h1" / "chatSessions" / "a.zip",
+      self.antigravity_root / "conversations" / "new.chat",
+      self.codebuff_root / "projects" / self.repo.name / "new.chat",
+    ]
+    for path in broken:
+      path.parent.mkdir(parents=True, exist_ok=True)
+      path.touch()
+    with contextlib.chdir(self.repo), unittest.mock.patch.dict(os.environ, self.env):
+      result = livequals.StoreQuals("test_stores").run()
+      self.assertEqual(len(result.errors), len(broken))
+      errors = "".join(detail for _, detail in result.errors)
+      for path in broken:
+        self.assertIn(str(path), errors)
+        path.unlink()
+      self.assertTrue(livequals.StoreQuals("test_stores").run().wasSuccessful())
+    self.assertEqual(list(self.repo.iterdir()), [])
+    self.assertFalse(self.cache_root.exists())
+
   def test_paste_wrapper_is_kept_in_the_ledger_and_left_out_of_the_page(self):
     # Replicata: a prompt Claude Code stored with its wrapper around a
     # paste, exported, then exported again. Expectata: the page marks the
@@ -7062,6 +7173,64 @@ class CliQuals(Fixture):
           write_jsonl(path, rows)
           out, _ = self.generate(self.tmp / "out.html")
           self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+
+  def test_claude_compaction_versions_belong_to_individual_calls(self):
+    # Replicata: Claude Code updates between two compactions of one
+    # session. Expectata: each call with three matching 2.1 patch
+    # versions from 345 on passes the same checks. Resultata: even an
+    # otherwise identical 2.1.346 call stopped every export.
+    self.populate()
+    path, first = self.compaction_call("compact")
+    _, second = self.compaction_call("compact", "456")
+    digest = hashlib.sha256(b"compact").hexdigest()
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {digest}):
+      for version in ["2.1.346", "2.1.357", "2.1.1000"]:
+        with self.subTest(version):
+          later = [dict(row, version=version) for row in second]
+          write_jsonl(path, first + later)
+          out, _ = self.generate(self.tmp / "out.html")
+          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+
+  def test_claude_compaction_versions_are_canonical_and_must_agree(self):
+    # An invalid stamp is refused at its own line. As soon as two
+    # valid stamps disagree, cite both lines, even in a later call.
+    self.populate()
+    path, first = self.compaction_call("compact")
+    _, second = self.compaction_call("compact", "456")
+    args = [str(self.repo), str(self.tmp / "out.html")]
+    digest = hashlib.sha256(b"compact").hexdigest()
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {digest}):
+      for version in ["2.1.344", "2.1.0346", "2.1.٣٤٦", "2.1.346\n", "2.1.346-beta", "2.1.346.1",
+                      "2.2.345", "3.1.345", "2x1y346", "2.1.+346", "2.1.", "", None, 346, True]:
+        with self.subTest(version):
+          write_jsonl(path, first + [dict(row, version=version) for row in second])
+          self.assertIn(f"{path}:4\n", self.refused(args))
+      for i in range(3):
+        with self.subTest(row=i):
+          later = [dict(row, version="2.1.346") for row in second]
+          later[i]["version"] = "2.1.347"
+          write_jsonl(path, first + later)
+          error = self.refused(args)
+          self.assertIn(f"{path}:4\n", error)
+          self.assertIn(f"{path}:{4 + max(1, i)}\n", error)
+
+  def test_newer_claude_compactions_still_need_the_exact_request_and_links(self):
+    self.populate()
+    path, rows = self.compaction_call("compact")
+    sent, user, came = [dict(row, version="2.1.346") for row in rows]
+    args = [str(self.repo), str(self.tmp / "out.html")]
+    digest = hashlib.sha256(b"compact").hexdigest()
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {digest}):
+      for changed, number in [
+        ([dict(sent, extra="words"), user, came], 1),
+        ([sent, dict(user, message=dict(role="user", content="compact\nmy words")), came], 2),
+        ([sent, dict(user, parentUuid="other"), came], 2),
+        ([sent, user, dict(came, origin={"kind": "human"})], 3),
+        ([sent, user, dict(came, uuid=sent["uuid"])], 3),
+      ]:
+        with self.subTest(changed):
+          write_jsonl(path, changed)
+          self.assertIn(f"{path}:{number}\n", self.refused(args))
 
   def test_every_claude_compaction_call_is_checked_at_its_own_line(self):
     # Replicata: after a valid call comes a broken chain, a malformed

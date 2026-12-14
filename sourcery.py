@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.13-b"
+VERSION = "2026.12.14-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -724,6 +724,39 @@ CLAUDE_MUTE_ATTACHMENTS = frozenset({
   "workflow_keyword_request", "hook_system_message", "critical_system_reminder",
 })
 
+# Claude Code 2.1.346's auto_mode_rules notice starts with two paragraphs
+# and a heading from the binary (SHA-256 below), then one line per entry
+# of permissions.deny. The 24 entries in both Etherpad transcripts, and
+# all 32 in an older settings file, name EnterWorktree or a Git command.
+# Auto mode also accepts free text. Freeze Git's vocabulary here (Apple
+# Git 2.54.0, git --list-cmds=main,nohelpers) so a new alias or a change
+# to the installed tools cannot change the reading of an old session.
+CLAUDE_AUTO_MODE_HEADER = "b349da3d50f6e4828058f2de03a307c4fca35b9c516d1f9ce69b5a870cadfd0b"
+CLAUDE_AUTO_MODE_RULES = frozenset({"EnterWorktree"}) | frozenset(
+  f"Bash(git {command}:*)" for command in """
+  add am annotate apply archive backfill bisect blame branch bugreport bundle cat-file
+  check-attr check-ignore check-mailmap check-ref-format checkout checkout-index cherry
+  cherry-pick clean clone column commit commit-graph commit-tree config count-objects
+  credential credential-cache credential-osxkeychain credential-store daemon describe
+  diagnose diff diff-files diff-index diff-pairs diff-tree difftool fast-export fast-import
+  fetch fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch fsck
+  fsck-objects gc get-tar-commit-id grep hash-object help history hook http-backend
+  http-fetch http-push imap-send index-pack init init-db interpret-trailers last-modified
+  legacy-stash log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base
+  merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive
+  merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree
+  mergetool mktag mktree multi-pack-index mv name-rev notes p4 pack-objects pack-redundant
+  pack-refs patch-id pickaxe prune prune-packed pull push quiltimport range-diff read-tree
+  rebase receive-pack reflog refs remote remote-ext remote-fd remote-ftp remote-ftps
+  remote-http remote-https remote-testsvn repack replace replay repo request-pull rerere
+  reset restore rev-list rev-parse revert rm send-email send-pack shell shortlog show
+  show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule
+  subtree switch symbolic-ref tag unpack-file unpack-objects update-index update-ref
+  update-server-info upload-archive upload-pack var verify-commit verify-pack verify-tag
+  version whatchanged worktree write-tree
+  """.split()
+)
+
 # Attachment types no store has shown that the Claude Code 2.1.332 binary
 # can write, admitted ahead of the stores (2026.11.28-b) because its code
 # shows every field to hold the harness's own text, numbers, ids, names
@@ -1351,6 +1384,13 @@ def claude_record_known(record: Mapping[str, Any]) -> bool:
   shown to write without a person's words (CLAUDE_FORESEEN_ATTACHMENTS,
   CLAUDE_FORESEEN_RECORDS)."""
   match record:
+    case {"type": "attachment", "attachment": {"type": "auto_mode_rules", "text": str() as text, **extra}}:
+      # An escaped lone surrogate must also reach the file-and-line refusal.
+      header, *lines = text.split("\n- ")
+      digest = hashlib.sha256(header.encode(errors="surrogatepass")).hexdigest()
+      rules = set(lines)
+      return (not extra and digest == CLAUDE_AUTO_MODE_HEADER
+              and 0 < len(rules) == len(lines) and rules <= CLAUDE_AUTO_MODE_RULES)
     case {"type": "attachment", "attachment": {"type": str() as kind}}:
       return kind == "queued_command" or kind in CLAUDE_MUTE_ATTACHMENTS | CLAUDE_FORESEEN_ATTACHMENTS
     case {"type": "attachment"}:
@@ -4311,7 +4351,7 @@ def claude_compaction_calls(path: Path) -> bool:
     return False
 
   common = dict(isSidechain=True, agentId="model-calls", sessionId=path.parents[2].name, timestamp=str,
-                uuid=str, userType="external", entrypoint="claude-vscode", cwd=str, version="2.1.345",
+                uuid=str, userType="external", entrypoint="claude-vscode", cwd=str, version=str,
                 gitBranch=str, dataFlowOn=True)
   counts = dict(input_tokens=int, output_tokens=int, cache_read_input_tokens=int, cache_creation_input_tokens=int,
                 cache_creation={"ephemeral_5m_input_tokens": int, "ephemeral_1h_input_tokens": int})
@@ -4352,12 +4392,24 @@ def claude_compaction_calls(path: Path) -> bool:
               or not row["uuid"] or row["uuid"] in ids):
             raise ValueError
           ids.add(row["uuid"])
+          # A session can span an upgrade. Each call belongs to one
+          # patch of the 2.1 series, starting with the first one seen.
+          patch = re.fullmatch(r"2\.1\.([1-9][0-9]*)", row["version"])
+          if not patch or int(patch[1]) < 345:
+            raise ValueError
           if part == 1:
+            version = row["version"]
             request = row["attachment"]["sent"]
             run = request["from"]["runs"][1]
             if not (all(isinstance(b, str) for b in request["betas"])
                     and run["first"] and run["first"] == request["turns"][0]["uuid"] == run["last"]):
               raise ValueError
+          if row["version"] != version:
+            # Says the Claude Code versions in one compaction call disagree.
+            raise UserError(
+              f"{LATIN_PREFIX}\n"
+              f"Versiones Claude Code in uno compendio dissentiunt:\n{path}:{number - part + 1}\n{path}:{number}"
+            )
           if part == 2 and hashlib.sha256(row["message"]["content"].encode()).hexdigest() not in CLAUDE_COMPACT_PROMPTS:
             raise ValueError
           header["parentUuid"] = row["uuid"]
