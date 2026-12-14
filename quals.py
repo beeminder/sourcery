@@ -8682,6 +8682,34 @@ class CliQuals(Fixture):
       upload.unlink()
       self.assertIn(str(upload), self.refused([str(self.repo), str(page)]))
 
+  def test_antigravity_jpeg_upload_with_png_paste_label_the_stores_show_passes(self):
+    # Replicata: Quotidian step 389 labels a paste image.png and image/png,
+    # but its original is a .jpg. Expectata: embed the original as JPEG
+    # alongside the PNG, then refuse a broken upload without rewriting
+    # either output. Resultata: the .jpg path was refused.
+    self.assertEqual(ace.ANTIGRAVITY_UPLOADS, {
+      ".png": ("png", b"\x89PNG\r\n\x1a\n", b"\0\0\0\0IEND\xaeB\x60\x82"),
+      ".jpg": ("jpeg", b"\xff\xd8\xff\xdb", b"\xff\xd9"),
+    })
+    png = agupload(self.antigravity_root)
+    jpg = agupload(self.antigravity_root, name="media_1797207579918_7d9abb6d.jpg", image=AG_JPEG)
+    steps = [aguser("look", T0, extra=agmedia(jpg) + agmedia(png)), agplanner(T1, None, None, text="reply")]
+    page = self.tmp / "sourcery.html"
+    args = [str(self.repo), str(page)]
+    with open_ag_db(self.antigravity_root, "conv-1", steps, workspace=self.repo.as_uri()):
+      _, html = self.generate(page)
+      _, row = ledger_rows(self.tmp / f"sourcery.{LOGIN}.jsonl")
+      self.assertEqual(row["images"], [AG_JPEG, AG_BLACK])
+      self.assertEqual(html.count(f'src="{AG_JPEG}"'), 1)
+      self.assertNotIn(str(jpg), html)
+      original = jpg.read_bytes()
+      for data in (original[1:], original[:-1], png.read_bytes()):
+        with self.subTest(size=len(data)):
+          jpg.write_bytes(data)
+          self.assertIn(str(jpg), self.refused(args))
+      jpg.unlink()
+      self.assertIn(str(jpg), self.refused(args))
+
   def test_version_and_help_exit_zero(self):
     code, out, err = self.run_cli(["--version"])
     self.assertEqual((code, out, err), (0, f"{ace.VERSION}\n", ""))
@@ -12079,6 +12107,11 @@ def aguser(text, created, workspace=None, status=3, click=None, extra=b""):
 # Two one-pixel PNGs, each as the page should carry it.
 AG_BLACK = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
 AG_WHITE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+# A one-pixel grayscale JPEG with the same leading quantization marker.
+AG_JPEG = (
+  "data:image/jpeg;base64,/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/"
+  "wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k="
+)
 
 
 def agupload(root, cid="conv-1", name="media_1797018926890_f215ef40.png", image=AG_BLACK):
@@ -12377,7 +12410,8 @@ class AntigravityQuals(Fixture):
 
     def read(sender="system", source=child, root="conv-1", text=notice, heading=title,
              source_extra=b"", extra=b"", model_extra="", display_extra="", inbox_extra="",
-             message_id="98765432-abcd-4321-9abc-123456789abc", recipient="conv-1", index=pbv(5, 4)):
+             message_id="98765432-abcd-4321-9abc-123456789abc", recipient="conv-1", index=pbv(5, 4),
+             before=(), after=(), workspace=True, parent=None):
       stamp = "2026-03-01T10:00:00Z"
       model = f"[Message] timestamp={stamp} sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}{model_extra}"
       render = pbm(2, pbb(1, heading), pbm(10, pbb(1, text + display_extra)))
@@ -12385,17 +12419,97 @@ class AntigravityQuals(Fixture):
       inbox = pbm(4, pbb(1, message_id), pbb(2, recipient), pbb(3, sender),
                   pbb(4, text + inbox_extra), pbv(5, 3), agstamp(6, T0), pbm(10, pbb(1, heading)), meta)
       step = agstep(101, T0, None, None, payload=pbm(114, pbb(1, model), render, inbox, extra))
-      steps = [aguser("p", T0), step, agplanner(T1, None, None, text="r")]
-      with open_ag_db(self.tmp, recipient, steps, workspace=self.repo.as_uri()) as path:
+      steps = [aguser("p", T0), *before, step, *after, agplanner(T1, None, None, text="r")]
+      ws = self.repo.as_uri() if workspace else None
+      meta = pbb(5, parent) + pbm(8, pbb(1, "research")) + pbv(17, 1) if parent else b""
+      with open_ag_db(self.tmp, recipient, steps[1:] if parent else steps, workspace=ws, meta=meta, root_cid=parent) as path:
         return ace.antigravity_exchanges(path, self.repo)
 
-    exchanges, held = read()
+    # Replicata: Quotidian's two quota notices name helpers launched
+    # by the parent in earlier steps. Expectata: match the helper ID and
+    # the exact role against the launch. Resultata: refused both names.
+    critic = "MVP Blind User-Proxy Critic R2"
+    auditor = "MVP Blind Code Auditor R2"
+    other = "98765432-abcd-4321-9abc-123456789abc"
+
+    def launch(role, cid=child, *, tool="invoke_subagent", requested=None, kind="research", status=3,
+               result_extra=b"", args=None, signature=b"", log=pbb(4, "log"), call_id=pbb(1, "call")):
+      arguments = dict(Prompt="model's task", Role=role if requested is None else requested, TypeName=kind)
+      call = pbm(4, call_id, pbb(2, tool), pbb(3, json.dumps(arguments) if args is None else args), signature)
+      result = pbm(5, pbb(1, cid), pbb(2, role), pbb(3, kind), log, pbb(5, "id"), result_extra)
+      payload = pbm(140, pbm(2, pbm(3, pbm(9, result))))
+      return pbm(2, pbv(1, 132), pbv(4, status), pbm(5, agstamp(1, T0), call), payload)
+
+    def named(role):
+      return dict(heading=title.replace("Auditor", role), text=notice.replace("Auditor", role))
+
+    for role, calls in [
+      (critic, [launch(critic, signature=pbb(7, b"sig")), launch(auditor, other)]),
+      (auditor, [launch(critic, other), launch(auditor)]),
+      ("Blind Diff Auditor", [launch("Blind Diff Auditor")]),
+      ("Auditor (R2)+", [launch("Auditor (R2)+")]),
+    ]:
+      with self.subTest(role):
+        exchanges, held = read(**named(role), before=calls)
+        self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+        self.assertEqual(held, {("Antigravity", utc(T0))})
+
+    # A workspace-less conversation still needs the launch to verify
+    # the notice, even though it contributes no rows to a page.
+    with self.subTest("no workspace"):
+      self.assertEqual(read(**named(critic), before=[launch(critic)], workspace=False), ([], set()))
+    request = json.dumps(dict(Prompt="task", Role=critic, TypeName="research"))
+    for name, changes in {
+      "no launch": {},
+      "no matching helper": dict(before=[launch(critic, other)]),
+      "wrong role for this child": dict(before=[launch(auditor), launch(critic, other)]),
+      "different requested role": dict(before=[launch(critic, requested=auditor)]),
+      "different type": dict(before=[launch(critic, kind="other")]),
+      "different result type": dict(before=[launch(critic, kind="other", args=request)]),
+      "different requested type": dict(before=[launch(critic, args=request.replace("research", "other"))]),
+      "duplicate argument": dict(before=[launch(critic, args='{"Role":"other",' + request[1:])]),
+      "numeric log": dict(before=[launch(critic, log=pbv(4, 1))]),
+      "missing call ID": dict(before=[launch(critic, call_id=b"")]),
+      "empty call ID": dict(before=[launch(critic, call_id=pbb(1, ""))]),
+      "duplicate call ID": dict(before=[launch(critic, signature=pbb(1, "other"))]),
+      "unknown call field": dict(before=[launch(critic, signature=pbb(8, "words"))]),
+      "numeric signature": dict(before=[launch(critic, signature=pbv(7, 1))]),
+      "malformed child ID": dict(before=[launch(critic, "bad")], source="bad", text=named(critic)["text"].replace(child, "bad")),
+      "multiline role": dict(before=[launch("Audit\nwords")], **named("Audit\nwords")),
+      "empty role": dict(before=[launch("")], **named("")),
+      "trailing space": dict(before=[launch("Auditor ")], **named("Auditor ")),
+      "role as pattern": dict(before=[launch(".*")]),
+      "wrong tool": dict(before=[launch(critic, tool="run_command")]),
+      "later launch": dict(after=[launch(critic)]),
+      "failed launch": dict(before=[launch(critic, status=7)]),
+      "repeated role": dict(before=[launch(critic, result_extra=pbb(2, critic))]),
+      "extra result field": dict(before=[launch(critic, result_extra=pbb(6, "words"))]),
+      "missing arguments": dict(before=[launch(critic, args="{}")]),
+      "duplicate child": dict(before=[launch(auditor), launch(critic)]),
+      "duplicate after match": dict(before=[launch(critic), launch(auditor)]),
+      "nested helper": dict(before=[launch(critic)], parent="outer", root="outer"),
+      "swapped title": dict(before=[launch(critic)], heading=named(auditor)["heading"]),
+      "different child in notice": dict(before=[launch(critic)], text=named(critic)["text"].replace(child, other)),
+      "different name in notice": dict(before=[launch(critic)], text=named(critic)["text"].replace("R2", "R3")),
+      "extra text": dict(before=[launch(critic)], text=named(critic)["text"] + " words"),
+    }.items():
+      with self.subTest(name):
+        with self.assertRaises(ace.UserError) as caught:
+          read(**(named(critic) | changes))
+        self.assertIn("conv-1.db", str(caught.exception))
+
+    # Even a plain alphabetic role needs a launch. The original fixture
+    # omitted it and a standalone notice passed in silence.
+    started = [launch("Auditor")]
+    exchanges, held = read(before=started)
     self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
     self.assertEqual(held, {("Antigravity", utc(T0))})
     with self.assertRaises(ace.UserError) as caught:
-      read(recipient=child, root=child)
+      read(recipient=child, root=child, before=started)
     self.assertIn(f"{child}.db", str(caught.exception))
     for name, changes in {
+      "standalone notice": dict(before=[]),
+      "wrong name without workspace": dict(before=[launch(critic)], workspace=False),
       "missing message id": dict(message_id=""),
       "nonnumeric step": dict(index=pbb(5, "words")),
       "sender": dict(sender="user"),
@@ -12413,7 +12527,7 @@ class AntigravityQuals(Fixture):
     }.items():
       with self.subTest(name):
         with self.assertRaises(ace.UserError) as caught:
-          read(**changes)
+          read(**({"before": started} | changes))
         self.assertIn("conv-1.db", str(caught.exception))
 
   def test_key_is_read_from_the_installed_binary_by_digest(self):
@@ -12618,6 +12732,7 @@ class AntigravityQuals(Fixture):
     # A Media can also hold documents and other inputs, and a path
     # supplied by a transcript must not be able to publish another file.
     upload = agupload(self.tmp)
+    jpg = agupload(self.tmp, name="media_1797207579918_7d9abb6d.jpg", image=AG_JPEG)
     other = agupload(self.tmp, cid="conv-2")
     link = upload.with_name("media_1797018926892_abcdef01.png")
     link.symlink_to(other)
@@ -12628,6 +12743,11 @@ class AntigravityQuals(Fixture):
       "missing path": pbm(9, header, pbb(6, b"thumbnail")),
       "numeric thumbnail": pbm(9, header, pbb(5, str(upload)), pbv(6, 1)),
       "document": agmedia(upload, mime="application/pdf"),
+      "unseen MIME label": agmedia(jpg, mime="image/jpeg"),
+      "unseen description": agmedia(jpg, description="image.jpg"),
+      "unseen suffix": agmedia(agupload(self.tmp, name="media_1797207579918_7d9abb6d.jpeg", image=AG_JPEG)),
+      "another JPEG filename": agmedia(agupload(self.tmp, name="other.jpg", image=AG_JPEG)),
+      "JPEG named PNG": agmedia(agupload(self.tmp, name="media_1797207579918_7d9abb6d.png", image=AG_JPEG)),
       "description": agmedia(upload, description="typed words"),
       "inline data": agmedia(upload, inline=b"another image"),
       "another URI": agmedia(upload, extra=pbb(5, str(other))),
@@ -12809,6 +12929,10 @@ class AntigravityQuals(Fixture):
       {}, dict(low=True, detail=pbm(3, result, pbb(4, "command"))), dict(tool=""), dict(call_extra=pbb(7, "signature")),
       dict(tool="", detail=pbm(3, result)), dict(detail=pbm(3, result, pbv(3, 1), pbb(4, "command"))),
       dict(detail=pbm(3, result, pbv(3, 0), pbb(4, "command"), pbv(5, 1))),
+      # Both Tagtime notices repeated the cancelled command's result.
+      # Both were refused. Field 5 had only been seen with field 3.
+      dict(tool="", detail=pbm(3, result, pbb(4, "output"), pbv(5, 24))),
+      dict(low=True, detail=pbm(3, result, pbb(4, "output"), pbv(5, 24))),
       *(dict(args=json.dumps(dict(json.loads(command), **options))) for options in [
         dict(BypassSandbox=True), dict(NotificationTimeoutSeconds=5), dict(BypassSandbox=True, NotificationTimeoutSeconds=5),
       ]),
@@ -12845,6 +12969,8 @@ class AntigravityQuals(Fixture):
       "step instead of result": dict(tool="", detail=pbm(9, aguser("typed words", T1))),
       "step beside text": dict(tool="", detail=pbb(1, "done") + pbm(9, aguser("typed words", T1))),
       "wrong result type": dict(detail=pbm(3, result, pbb(3, "words"), pbb(4, "command"))),
+      "field 5 without output": dict(detail=pbm(3, result, pbv(5, 24))),
+      "text in field 5": dict(detail=pbm(3, result, pbb(4, "output"), pbb(5, "words"))),
       "text instead of command result": dict(detail=pbb(1, "words")),
       "low priority without command": dict(low=True, tool=""),
       "source step": dict(index=7, sender="conv-1/task-7"),

@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.13-a"
+VERSION = "2026.12.13-b"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -2932,7 +2932,6 @@ ANTIGRAVITY_MESSAGE_TOOLS = frozenset({"invoke_subagent", "send_message"})
 # must identify that child and the parent receiving the notice.
 ANTIGRAVITY_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 ANTIGRAVITY_QUOTA = re.compile(
-  rf'The subagent ([A-Za-z]+(?: [A-Za-z]+)* \(research\)) with id "({ANTIGRAVITY_UUID})" '
   r"encountered an error and has either stopped or failed to start execution: "
   r"RESOURCE_EXHAUSTED \(code 429\): Individual quota reached\. Please upgrade your subscription "
   r"to increase your limits\. Resets in [0-9]+h[0-9]+m[0-9]+s\."
@@ -3253,13 +3252,43 @@ def antigravity_task_result(detail: list[tuple[int, int | bytes]]) -> bool:
   return len(detail) == 1 and sorted((n, type(v).__name__) for n, v in result) in (
     [(1, "bytes"), (2, "bytes")],
     [(1, "bytes"), (2, "bytes"), (4, "bytes")],
+    [(1, "bytes"), (2, "bytes"), (4, "bytes"), (5, "int")],
     [(1, "bytes"), (2, "bytes"), (3, "int"), (4, "bytes")],
     [(1, "bytes"), (2, "bytes"), (3, "int"), (4, "bytes"), (5, "int")],
   )
 
 
+def antigravity_call(call: list[tuple[int, int | bytes]]) -> bool:
+  """Call ID, tool name, JSON arguments and optionally a thinking signature."""
+  return (
+    sorted(n for n, _ in call) in ([1, 2, 3], [1, 2, 3, 7])
+    and all(isinstance(value, bytes) for _, value in call)
+    and bool(pb_get(call, 1))
+  )
+
+
+def antigravity_launch(step: list[tuple[int, int | bytes]]) -> tuple[str, str]:
+  """The child ID and role in a completed invoke_subagent result
+  (140.2.3.9.5). The model's tool call (5.4) names the same role."""
+  call = pb_message(pb_message(step, 5), 4)
+  result = pb_message(pb_message(step, 140), 2)
+  child = pb_message(pb_message(pb_message(result, 3), 9), 5)
+  cid, role = pb_text(child, 1), pb_text(child, 2)
+  if not (
+    sorted(n for n, _ in child) == [1, 2, 3, 4, 5] and all(isinstance(v, bytes) for _, v in child)
+    and re.fullmatch(ANTIGRAVITY_UUID, cid) and role and role.isprintable() and role.strip() == role
+    and pb_text(child, 3) == "research" and antigravity_call(call)
+    and matches_json(json.loads(pb_text(call, 3), object_pairs_hook=unique_keys),
+                     {"Prompt": str, "Role": role, "TypeName": "research"})
+  ):
+    # Says the record of the subagent's launch has an unknown form.
+    raise ValueError("forma initii subagentis ignota")
+  return cid, role
+
+
 def antigravity_system_message(
   payload: list[tuple[int, int | bytes]], session: str, conversation_root: str | None,
+  launches: list[list[tuple[int, int | bytes]]],
 ) -> bool:
   """Check task notifications, messages between agents and quota notices.
   A task notification can hold just the model text and kind. With an
@@ -3300,11 +3329,18 @@ def antigravity_system_message(
   elif detail != [(1, pb_get(inbox, 4))]:
     return False
   if kind is None:
-    notice = ANTIGRAVITY_QUOTA.fullmatch(content)
+    # Quotidian's roles include punctuation and digits. The launch
+    # supplies the literal name, so no pattern has to guess its limits.
+    child = pb_text(source, 4)
+    roles = [role for cid, role in map(antigravity_launch, launches) if cid == child]
+    if len(roles) != 1:
+      return False
+    agent = f"{roles[0]} (research)"
+    prefix = f'The subagent {agent} with id "{child}" '
     return (
-      sender == "system" and notice is not None and title == f"Error from {notice[1]}"
-      and source_fields == [4, 5, 6, 9]
-      and pb_text(source, 4) == notice[2] != session and pb_text(source, 6) == session
+      sender == "system" and title == f"Error from {agent}"
+      and source_fields == [4, 5, 6, 9] and child != session and pb_text(source, 6) == session
+      and content.startswith(prefix) and ANTIGRAVITY_QUOTA.fullmatch(content, len(prefix)) is not None
     )
   tool = pb_message(source, 1)
   call = pb_message(tool, 3)
@@ -3312,8 +3348,7 @@ def antigravity_system_message(
   if not (
     source_fields == [1, 4, 5, 6, 9]
     and sorted(n for n, _ in tool) == [1, 2, 3]
-    and sorted(n for n, _ in call) in ([1, 2, 3], [1, 2, 3, 7])
-    and all(isinstance(value, bytes) for _, value in call)
+    and antigravity_call(call)
     and pb_text(tool, 1) == pb_text(source, 4)
     and pb_get(tool, 2) == pb_get(source, 5)
   ):
@@ -3368,6 +3403,15 @@ def antigravity_permissions(step: list[tuple[int, int | bytes]]) -> None:
     raise ValueError("completed interaction")
 
 
+# Both pastes carry image/png and image.png in the transcript. The
+# original in Quotidian (2026-12-13) is a JPEG. Require the upload's
+# name and bytes to agree before using its media type on the page.
+ANTIGRAVITY_UPLOADS = {
+  ".png": ("png", b"\x89PNG\r\n\x1a\n", b"\0\0\0\0IEND\xaeB\x60\x82"),
+  ".jpg": ("jpeg", b"\xff\xd8\xff\xdb", b"\xff\xd9"),
+}
+
+
 def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   """CortexStepUserInput.media (19.9 in agy's protobuf schema). The
   powersums .db stores the MIME type (1), empty inline_data (2), the
@@ -3391,7 +3435,8 @@ def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   upload = path.parent.parent.resolve() / "brain" / path.stem / ".user_uploaded" / Path(uri).name
   try:
     if (
-      session != path.stem or str(upload) != uri or not re.fullmatch(r"media_[0-9]+_[0-9a-f]{8}\.png", upload.name)
+      session != path.stem or str(upload) != uri or upload.suffix not in ANTIGRAVITY_UPLOADS
+      or not re.fullmatch(r"media_[0-9]+_[0-9a-f]{8}", upload.stem)
       or upload.resolve(strict=True) != upload or not upload.is_file()
     ):
       # Says the path does not name an upload of this conversation.
@@ -3399,10 +3444,11 @@ def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
     data = upload.read_bytes()
   except OSError as exc:
     raise unopened(upload, exc) from exc
-  if not (data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"\0\0\0\0IEND\xaeB\x60\x82")):
-    # Says the file lacks the start or end of a PNG.
-    raise ValueError(f"19.9: initium aut finis imaginis PNG deest: {upload}")
-  return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}"
+  mime, start, end = ANTIGRAVITY_UPLOADS[upload.suffix]
+  if not (data.startswith(start) and data.endswith(end)):
+    # Says the file lacks the start or end of an image of the named type.
+    raise ValueError(f"19.9: initium aut finis imaginis {mime.upper()} deest: {upload}")
+  return f"data:image/{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def antigravity_pb_load(
@@ -3555,11 +3601,13 @@ def antigravity_parse(
     # to session_seen lets check_sessions catch a previously read session
     # whose user steps or workspace fields disappeared in a format change.
     # A launch in a system message can still contradict the metadata.
-    steps = [step for step in steps if pb_get(step, 1) == ANTIGRAVITY_SYSTEM_MESSAGE]
+    # Quota notices also need the tool steps that launched the helpers.
+    steps = [step for step in steps if pb_get(step, 1) in (ANTIGRAVITY_SYSTEM_MESSAGE, ANTIGRAVITY_TOOL)]
   if folder is not None and not under_dir(folder, repo, path):
     return [], set()
   messages: list[Message] = []
   holdings: set[Holding] = set()
+  launches = []
   pending = 0.0  # seconds the agent spent in steps since the last emitted message
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
@@ -3611,11 +3659,13 @@ def antigravity_parse(
       # A system message the application emptied keeps no payload at all.
       emptied = status == ANTIGRAVITY_EMPTIED and payload == []
       root = pb_text(meta_blob, 6)
-      if not (emptied or antigravity_restart(payload, session) or antigravity_system_message(payload, session, root)):
+      if not (emptied or antigravity_restart(payload, session) or antigravity_system_message(payload, session, root, launches)):
         raise ValueError(f"system message {msg_kind!r} fields {sorted(n for n, _ in payload)}")
     elif kind == ANTIGRAVITY_TOOL:
       if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS:
         raise ValueError(f"tool {tool!r}")
+      if tool == "invoke_subagent" and status == 3:
+        launches.append(step)
     elif kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE and (
       kind not in ANTIGRAVITY_FORESEEN_STEPS
     ):
