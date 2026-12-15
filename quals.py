@@ -7105,14 +7105,17 @@ class CliQuals(Fixture):
     # Replicata: Claude Code 2.1.345 writes three sidechain records in
     # subagents/model-calls/calls.jsonl.record. Between two model_call
     # attachments sits a user record holding the harness's request to
-    # compact the conversation. Expectata: neither variant adds a prompt.
-    # Resultata (2026.12.11-a): the file stops every export.
+    # compact the conversation. Expectata: no variant adds a prompt.
+    # Resultata (2026.12.11-a): the file stops every export. Etherpad's
+    # second compaction, under 2.1.346, holds a third variant, which
+    # stopped every export under 2026.12.14-a.
     self.assertEqual(ace.CLAUDE_COMPACT_PROMPTS, frozenset({
       "8c10e99181407687c855536627a64c1ebdb470767644992a77a64203e14d6d4b",
       "b7ecf2682becae542a4b7201fa755ffdee7743478a1dfaff954d507287e9ea04",
+      "e22ab50b7b979a29bee314179cdd412ab232d2f288ec862c935df2e6f1eea937",
     }))
     self.populate()
-    # Stand in for the two long prompts by changing only their hashes.
+    # Stand in for the long prompts by changing only their hashes.
     prompts = ["compact", "compact with notice"]
     with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(p.encode()).hexdigest() for p in prompts}):
       for prompt in prompts:
@@ -7120,6 +7123,25 @@ class CliQuals(Fixture):
         write_jsonl(path, rows)
         out, _ = self.generate(self.tmp / "out.html")
         self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+
+  def test_claude_compaction_efforts_the_stores_show_pass(self):
+    # Replicata: a session runs at an effort other than max and compacts,
+    # as sourcery's own session did at xhigh under Claude Code 2.1.346.
+    # The log's first record carries the session's effort. Expectata: the
+    # export goes on with its three prompts at each effort Claude Code
+    # sends. Session transcripts show max, xhigh, high and medium, and the
+    # binary refuses any effort but those and low. Resultata
+    # (2026.12.14-c): exit 2 naming the log's first line, which pinned max.
+    self.populate()
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()}):
+      for effort in ["low", "medium", "high", "xhigh", "max"]:
+        with self.subTest(effort):
+          path, rows = self.compaction_call("compact")
+          rows[0]["attachment"]["sent"]["output_config"]["effort"] = effort
+          write_jsonl(path, rows)
+          out, _ = self.generate(self.tmp / "out.html")
+          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+    self.assertEqual(ace.CLAUDE_EFFORTS, frozenset({"low", "medium", "high", "xhigh", "max"}))
 
   def compaction_call(self, prompt, ids="123"):
     request_id, user_id, response_id = ids
@@ -7308,6 +7330,7 @@ class CliQuals(Fixture):
         (1, "attachment.sent.betas", [{"prompt": "words"}]), (1, "attachment.sent.turns.0.uuid", "other"),
         (1, "attachment.sent.betas", ["beta", {"prompt": "words"}]),
         (1, "attachment.sent.from.runs.1.first", "other"), (1, "attachment.sent.from.runs.1.last", "other"),
+        (1, "attachment.sent.output_config.effort", "max words"), (1, "attachment.sent.output_config.effort", ["max"]),
         (2, "message.content", "compact\nadditional instructions"), (2, "message.content", ["compact"]),
         (2, "message.content", "compact\n"),
         (2, "message.role", "assistant"), (2, "message.extra", "words"), (2, "isMeta", False),
@@ -7345,6 +7368,70 @@ class CliQuals(Fixture):
           write_jsonl(other, rows)
           self.assertIn(str(other), self.refused(args))
           other.unlink()
+
+  def test_claude_compaction_log_of_unknown_form_stops_only_its_own_repo(self):
+    # Replicata: a session of another repo compacts, and its log holds a
+    # request no store has shown, a row with a field no store has shown,
+    # or a call still waiting for its response. Every row names that
+    # repo's directory. Expectata: this repo's export goes through with
+    # its three prompts, as it does past a record of unknown type in
+    # another repo's transcript. Resultata (2026.12.14-b): exit 2 naming
+    # the other repo's log. Etherpad's log stopped a run in sourcery.
+    self.populate()
+    path, rows = self.compaction_call("compact")
+    sent, user, came = [dict(row, cwd=str(self.tmp / "elsewhere")) for row in rows]
+    unseen = dict(user, message=dict(role="user", content="a request no store has shown"))
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()}):
+      for name, log in [
+        ("unseen request", [sent, unseen, came]),
+        ("unseen field", [dict(sent, extra="words"), user, came]),
+        ("response still to come", [sent, user]),
+        ("versions disagree", [sent, user, dict(came, version="2.1.346")]),
+      ]:
+        with self.subTest(name):
+          write_jsonl(path, log)
+          out, _ = self.generate(self.tmp / "out.html")
+          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+
+  def test_claude_compaction_log_that_may_be_the_repos_stays_refused(self):
+    # Replicata: the same log of unknown form, its request no store has
+    # shown, but one row names the repo, or a folder inside it, or no
+    # directory at all, or is no JSON object, or the log holds no row.
+    # Expectata: exit 2 citing the first row of unknown form, since the
+    # log may hold words typed in this repo. A row that names no
+    # directory cannot be placed in another repo.
+    self.populate()
+    path, rows = self.compaction_call("compact")
+    sent, user, came = [dict(row, cwd=str(self.tmp / "elsewhere")) for row in rows]
+    unseen = dict(user, message=dict(role="user", content="a request no store has shown"))
+    args = [str(self.repo), str(self.tmp / "out.html")]
+    (self.repo / "inside").mkdir()
+    nowhere = {key: value for key, value in came.items() if key != "cwd"}
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()}):
+      for name, log, number in [
+        ("first row names the repo", [dict(sent, cwd=str(self.repo)), unseen, came], 2),
+        ("last row names the repo", [sent, unseen, dict(came, cwd=str(self.repo))], 2),
+        ("unseen row names the repo", [sent, dict(unseen, cwd=str(self.repo)), came], 2),
+        ("a folder inside the repo", [sent, unseen, dict(came, cwd=str(self.repo / "inside"))], 2),
+        ("a later call names the repo", [sent, unseen, came, dict(sent, cwd=str(self.repo))], 2),
+        ("empty directory", [sent, unseen, dict(came, cwd="")], 2),
+        ("no directory", [sent, unseen, nowhere], 2),
+        ("directory is no text", [sent, unseen, dict(came, cwd=42)], 2),
+        ("row is no object", [sent, unseen, came, [str(self.tmp / "elsewhere")]], 2),
+      ]:
+        with self.subTest(name):
+          write_jsonl(path, log)
+          self.assertIn(f"{path}:{number}\n", self.refused(args))
+      raw = write_jsonl(path, [sent, unseen, came]).read_bytes()
+      for name, content, number in [
+        ("no row", b"", 1),
+        ("row is no JSON", raw + b"{\n", 2),
+        ("blank row", raw + b"\n", 2),
+        ("repeated directory", raw.replace(b'"cwd": "', b'"cwd": "' + str(self.repo).encode() + b'", "cwd": "', 1), 1),
+      ]:
+        with self.subTest(name):
+          path.write_bytes(content)
+          self.assertIn(f"{path}:{number}\n", self.refused(args))
 
   def canary(self, rewrite):
     """Run once, so the ledger reads the populated stores' prompts; then
@@ -12402,6 +12489,25 @@ def agmessage(created, recipient, sender, tool="send_message", *, kind="agent_me
   return pbm(2, pbv(1, 101), pbv(4, 3), agmeta(created, model=None), payload)
 
 
+def agtask(created, conv, root, *, owner=None, sender=None, recipient=None, index=9):
+  """A type-101 task_notification as the .db stores show it: a command the
+  model ran in the background (run_command) has finished, and the CLI
+  delivers its result to the conversation conv, naming root as the root."""
+  owner = conv if owner is None else owner
+  sender = f"{owner}/task-{index}" if sender is None else sender
+  command = '{"CommandLine":"true","WaitMsBeforeAsync":1,"toolSummary":"ok"}'
+  call = pbm(3, pbb(1, "call"), pbb(2, "run_command"), pbb(3, command))
+  source = pbm(12, pbm(1, pbb(1, owner), pbv(2, index), call), pbb(4, owner), pbv(5, index), pbb(6, root), pbv(9, 1))
+  title = pbb(1, "Task")
+  inbox = pbm(4, pbb(1, "12345678-abcd-4321-9abc-123456789abc"), pbb(2, conv if recipient is None else recipient),
+              pbb(3, sender), pbb(4, "done"), pbv(5, 3), agstamp(6, created), pbm(10, title), source)
+  stamp = utc(created).strftime("%Y-%m-%dT%H:%M:%SZ")
+  text = f"[Message] timestamp={stamp} sender={sender} priority=MESSAGE_PRIORITY_HIGH content=done"
+  display = pbm(2, title, pbm(10, pbm(3, pbb(1, "task"), pbb(2, "done"))))
+  payload = pbm(114, pbb(1, text), display, pbb(3, "task_notification"), inbox)
+  return pbm(2, pbv(1, 101), pbv(4, 3), agmeta(created, model=None), payload)
+
+
 @contextlib.contextmanager
 def open_ag_db(
   root, cid, wrapped_steps, workspace=None, live_wal=False, extra_sql=(), step_overrides=None, meta=b"",
@@ -13614,6 +13720,47 @@ class AntigravityQuals(Fixture):
         seen = []
         self.assertEqual(ace.antigravity_exchanges(path, self.repo, None, lambda s, h: seen.append((s, h))), ([], set()))
         self.assertEqual(seen, expected_seen)
+
+  def test_subagent_task_notifications_the_stores_show_pass(self):
+    # Replicata: a .db research subagent in this repo (powersums,
+    # 2026-12-15) runs commands in the background, and the CLI delivers
+    # each command's result to the subagent as a task_notification. Its
+    # source names the subagent as the task's owner (114.4.12.4) and, as
+    # root (114.4.12.6), the conversation the subagent's metadata names as
+    # root: its parent. Expectata: the subagent yields no exchange and no
+    # holding, as it does without the notifications, and a root
+    # conversation's own notification still reaches the page with its
+    # exchange; a notification naming another root, a task of another
+    # conversation, another recipient or another sender stays refused.
+    # Resultata (2026.12.14-d): refused as "system message
+    # 'task_notification' fields [1, 2, 3, 4]", since a notification's root
+    # had to be the conversation itself.
+    ws = self.repo.as_uri()
+    with open_ag_db(self.tmp / "ag", "conv-1", [aguser("p", T0), agtask(T0, "conv-1", "conv-1"),
+                                                agplanner(T1, None, None, text="r")], workspace=ws) as path:
+      exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    meta = pbb(5, "parent-1") + pbm(8, pbb(1, "research")) + pbv(17, 1)
+    opening = agmessage(T0, "sub-1", "parent-1", tool="invoke_subagent")
+
+    def read(note):
+      steps = [opening, note, agplanner(T1, None, None, text="r")]
+      with open_ag_db(self.tmp / "ag", "sub-1", steps, workspace=ws, meta=meta, root_cid="parent-1") as path:
+        return ace.antigravity_exchanges(path, self.repo)
+
+    self.assertEqual(read(agtask(T0, "sub-1", "parent-1")), ([], set()))
+    for name, note in {
+      "the subagent as root": agtask(T0, "sub-1", "sub-1"),
+      "another root": agtask(T0, "sub-1", "other"),
+      "the parent's task": agtask(T0, "sub-1", "parent-1", owner="parent-1"),
+      "the parent's task, the subagent's sender": agtask(T0, "sub-1", "parent-1", owner="parent-1", sender="sub-1/task-9"),
+      "delivered to the parent": agtask(T0, "sub-1", "parent-1", recipient="parent-1"),
+      "another sender": agtask(T0, "sub-1", "parent-1", sender="parent-1/task-9"),
+    }.items():
+      with self.subTest(name):
+        with self.assertRaises(ace.UserError) as caught:
+          read(note)
+        self.assertIn("sub-1.db", str(caught.exception))
 
   def test_subagent_with_human_or_unseen_steps_stays_refused(self):
     # Replicata: a .db subagent conversation in this repo holding a step

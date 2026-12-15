@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.14-a"
+VERSION = "2026.12.15-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -3362,7 +3362,10 @@ def antigravity_system_message(
   source_fields = sorted(n for n, _ in source)
   detail = pb_message(display, 10)
   if task:
-    if not (pb_text(source, 4) == session == pb_text(source, 6) and sender == f"{session}/task-{pb_get(source, 5)}"):
+    # The task is the conversation's own. Its root, checked above against
+    # the metadata, is the conversation itself or, in a subagent, the
+    # parent (powersums, 2026-12-15).
+    if not (pb_text(source, 4) == session and sender == f"{session}/task-{pb_get(source, 5)}"):
       return False
     if source_fields == [4, 5, 6, 9]:
       return not low and (len(detail) == 1 and pb_text(detail, 1) is not None or antigravity_task_result(detail))
@@ -4333,18 +4336,61 @@ def wakatime_state(path: Path) -> bool:
   return path.name.endswith(".jsonl.wakatime") and WAKATIME_STATE.fullmatch(path.read_bytes()) is not None
 
 
-# The two compaction requests in Claude Code 2.1.345's model call logs,
-# SHA-256 of the full UTF-8 text. Both are assembled from the binary's
-# own strings. One includes a notice that the system requested the
-# summary. The harness can append additional instructions, so neither
-# the user record's flags nor a prefix establishes who wrote its words.
+# The three compaction requests in the model call logs of Claude Code
+# 2.1.345 and 2.1.346, SHA-256 of the full UTF-8 text. Each is assembled
+# from the binary's own strings. Two include a notice that the system
+# requested the summary, one of them (e22a...) without the notice's
+# parenthesis saying where in the message the request starts. The harness
+# can append additional instructions, so neither the user record's flags
+# nor a prefix establishes who wrote its words.
 CLAUDE_COMPACT_PROMPTS = frozenset({
   "8c10e99181407687c855536627a64c1ebdb470767644992a77a64203e14d6d4b",
   "b7ecf2682becae542a4b7201fa755ffdee7743478a1dfaff954d507287e9ea04",
+  "e22ab50b7b979a29bee314179cdd412ab232d2f288ec862c935df2e6f1eea937",
 })
 
+# The efforts a compaction call can carry. A call runs at its session's
+# effort, and Claude Code's session transcripts show max, xhigh, high and
+# medium. The 2.1.346 binary refuses any effort but those and low ("effort
+# must be one of low, medium, high, xhigh, max"). None holds words.
+CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
-def claude_compaction_calls(path: Path) -> bool:
+
+def claude_compaction_calls(path: Path, repo: Path) -> bool:
+  """Whether path is a Claude compaction log, which holds no prompt. A
+  log of unknown form is refused where it may belong to repo, as a
+  transcript's record of unknown type is, and passed over where every
+  row places it in another repo."""
+  try:
+    return claude_compaction_form(path)
+  except UserError:
+    if claude_compaction_elsewhere(path, repo):
+      return True
+    raise
+
+
+def claude_compaction_elsewhere(path: Path, repo: Path) -> bool:
+  """Whether the compaction log at path belongs to other repos alone: it
+  holds a row, and every row is a JSON object naming a working directory,
+  none of them under repo. A row naming none cannot be placed, so the log
+  may be the repo's."""
+  places = []
+  try:
+    with path.open("rb") as stream:
+      for line in stream:
+        match json.loads(line.decode("utf-8"), object_pairs_hook=unique_keys):
+          case {"cwd": str() as place} if place:
+            places.append(place)
+          case _:
+            return False
+  except OSError as exc:
+    raise unopened(path, exc) from exc
+  except ValueError:
+    return False
+  return places != [] and not any(under_dir(place, repo, path) for place in places)
+
+
+def claude_compaction_form(path: Path) -> bool:
   """Each compaction appends three sidechain records: request metadata,
   the harness's exact compaction prompt and response accounting."""
   if path.parts[-3:] != ("subagents", "model-calls", "calls.jsonl.record"):
@@ -4361,7 +4407,7 @@ def claude_compaction_calls(path: Path) -> bool:
   came = dict(requestId=str, isAborted=False, isAnswered=True, stop_reason="end_turn", usage=usage)
   sent = {
     "model": str, "max_tokens": int, "thinking": {"type": "adaptive", "display": "updates"},
-    "output_config": {"effort": "max"}, "betas": list, "turns": [{"role": "user", "uuid": str}],
+    "output_config": {"effort": str}, "betas": list, "turns": [{"role": "user", "uuid": str}],
     "from": {"runs": [{"first": str, "last": str, "count": int},
                       {"first": str, "last": str, "count": 1, "agentId": "model-calls"}], "edited": []},
     "digest": str,
@@ -4402,6 +4448,7 @@ def claude_compaction_calls(path: Path) -> bool:
             request = row["attachment"]["sent"]
             run = request["from"]["runs"][1]
             if not (all(isinstance(b, str) for b in request["betas"])
+                    and request["output_config"]["effort"] in CLAUDE_EFFORTS
                     and run["first"] and run["first"] == request["turns"][0]["uuid"] == run["last"]):
               raise ValueError
           if row["version"] != version:
@@ -4709,7 +4756,7 @@ def collect(
   for root in roots.claude:
     if require_dir(root):
       for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        if ".jsonl." in path.name and not (wakatime_state(path) or claude_compaction_calls(path)):
+        if ".jsonl." in path.name and not (wakatime_state(path) or claude_compaction_calls(path, repo)):
           raise unread_file(path, "Claude Code", ".jsonl")
         if path.suffix == ".jsonl":
           consult(
