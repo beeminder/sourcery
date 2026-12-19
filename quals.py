@@ -13868,6 +13868,48 @@ def agtool(name, created, start=None, end=None, model=1535, status=3, turn="turn
   return pbm(2, pbv(1, 132), pbv(4, status), pbm(5, *meta_parts), payload, extra)
 
 
+def agquestion(question, options, picked=(), typed=None, extra=b""):
+  """One question of an ask_question call as a completed interaction holds
+  it (AskQuestionEntry in the CLI's schema): the question (1), its options
+  (2), each an id and a text, the ids of the options picked (4), and the
+  answer typed instead of, or beside, a pick (5)."""
+  parts = [pbb(1, question), *(pbm(2, pbb(1, str(n)), pbb(2, text)) for n, text in enumerate(options, 1))]
+  parts += [pbb(4, str(n)) for n in picked]
+  if typed is not None:
+    parts.append(pbb(5, typed))
+  return pbm(1, *parts, extra)
+
+
+def aganswered(*answers, response=b"", interaction=b"", asked=None):
+  """A completed interaction (147) as quotidian's store shows one
+  (2026-12-18): the questions as asked (1.22), by default the answers
+  stripped of their picks and typed words, as the store shows, and as
+  answered (2.22). `answers` and `asked` are agquestion's."""
+  if asked is None:
+    asked = [pbm(1, *(pbb(n, v) for n, v in ace.wire(entry) if n in (1, 2)))
+             for answer in answers for number, entry in ace.wire(answer) if number == 1]
+  return pbm(147, pbm(1, pbm(22, *asked)), pbm(2, pbb(1, "traj-1"), pbv(2, 3), pbm(22, *answers), response), interaction)
+
+
+def agasked(created, answered, *answers, status=3, done=None, thought=None, top=b"", tool="ask_question", **extra):
+  """An ask_question step (132) as quotidian's store shows one answered
+  (2026-12-18): the model's call, the time the step completed (5.8), and
+  the completed interaction (see aganswered), or the bytes `done` in its
+  place. answered None leaves out the completion time, and answers None
+  the whole interaction; `thought` is when the model finished writing the
+  call (5.7; by default at once), `top` further bytes of the step, and
+  `tool` the tool called."""
+  meta = [agstamp(1, created), pbv(3, 2), pbm(4, pbb(1, "call-1"), pbb(2, tool), pbb(3, "{}")),
+          agstamp(6, created), agstamp(7, thought or created)]
+  if answered is not None:
+    meta.append(agstamp(8, answered))
+  meta += [pbv(11, 1535), pbb(12, "turn-1")]
+  if done is None:
+    done = b"" if answers == (None,) else aganswered(*answers, **extra)
+  payload = pbm(140, pbm(1, pbb(1, "arg"), pbb(2, "val")), pbm(2, pbb(1, "ok")))
+  return pbm(2, pbv(1, 132), pbv(4, status), pbm(5, *meta), payload, done, top)
+
+
 def agsysmsg(kind, created, text="[Message] done", turn="turn-1"):
   """A type-101 system message step (e.g. task_notification)."""
   payload = pbm(114, pbb(1, text), pbb(3, kind))
@@ -14005,16 +14047,52 @@ class AntigravityQuals(Fixture):
                      [("p", "partial reply", (utc(T1) - utc(T0)).total_seconds())])
     self.assertEqual(held, {("Antigravity", utc(T0))})
 
-  def test_live_status_on_an_unrecognized_step_or_tool_stays_refused(self):
+  def test_live_statuses_the_schema_gives_pass(self):
+    # Replicata: a run reads a .db conversation while a step is in flight
+    # in a way no store has shown: a question waiting for the human's
+    # answer (9, the request in 56), a file read waiting for permission, a
+    # tool call still being generated (8), a reply waiting (9), and a
+    # command and a reply queued (11). Expectata: the prompt and whatever
+    # reply text there is are kept, as with the live steps the stores
+    # show: the schema (CortexStepStatus, agy 1.6.1) gives every step one
+    # status enum, which holds no words. Resultata (until 2026.12.18-a):
+    # "step status 9", so a run made while Antigravity waited on a
+    # question or a permission exported nothing.
+    self.assertEqual(ace.ANTIGRAVITY_LIVE, frozenset({1, 8, 9, 11}))
+    asking = pbm(56, pbm(22, agquestion("Which?", ("red", "green"))))
+    cases = {
+      "waiting question": ([agtool("ask_question", T1, status=9, extra=asking)], ""),
+      "waiting file read": ([agtool("read_file", T1, status=9, extra=AG_PERMISSION_REQUEST)], ""),
+      "generating tool": ([agtool("run_command", T1, status=8)], ""),
+      "waiting planner": ([agplanner(T1, None, None, text="words", status=9)], "words"),
+      "queued": ([agtool("run_command", T1, status=11), agplanner(T1, None, None, text="words", status=11)], "words"),
+      "pending notification": ([pbm(2, pbv(1, 101), pbv(4, 1), agmeta(T1, model=None),
+                                    pbm(114, pbb(1, "[Message] done"), pbb(3, "task_notification")))], ""),
+      "queued file view": ([agstep(8, T1, None, None, status=11)], ""),
+    }
+    for name, (steps, reply) in cases.items():
+      with self.subTest(name), open_ag_db(self.tmp, "live", [aguser("p", T0), *steps],
+                                          workspace=self.repo.as_uri()) as path:
+        exchanges, held = ace.antigravity_exchanges(path, self.repo)
+        self.assertEqual([(e.prompt, e.ballots, e.reply) for e in exchanges], [("p", (), reply)])
+        self.assertEqual(held, {("Antigravity", utc(T0))})
+
+  def test_live_steps_that_may_hold_a_persons_words_stay_refused(self):
+    # Replicata: a step in flight that may hold what a person typed: the
+    # human's own prompt pending (1) or queued (11), whose time once
+    # delivered no store shows; a waiting command whose interaction
+    # already holds words typed when declining; and a status whose
+    # meaning for what the step holds is unknown: one the schema lacks,
+    # or its unspecified (0) or invalid (4), which no store shows.
+    # Expectata: each refused, naming the file.
     for name, step in {
       "pending prompt": aguser("words", T1, status=1),
-      "generating tool": agtool("run_command", T1, status=8),
-      "waiting planner": agplanner(T1, None, None, text="words", status=9),
-      "waiting question": agtool("ask_question", T1, status=9, extra=AG_PERMISSION_REQUEST),
-      "waiting file read": agtool("read_file", T1, status=9, extra=AG_PERMISSION_REQUEST),
+      "queued prompt": aguser("words", T1, status=11),
       "permission response on a waiting command": agtool("run_command", T1, status=9,
           extra=AG_PERMISSION_REQUEST + pbm(147, pbm(2, pbm(21, pbb(5, "words typed when declining"))))),
       "unknown status": agtool("run_command", T1, status=99),
+      "unspecified status": agtool("run_command", T1, status=0),
+      "invalid status": agtool("run_command", T1, status=4),
     }.items():
       with self.subTest(name), open_ag_db(self.tmp, "unknown", [aguser("p", T0), step],
                                           workspace=self.repo.as_uri()) as path:
@@ -14535,6 +14613,23 @@ class AntigravityQuals(Fixture):
     ])
     self.assertEqual(held, {("Antigravity", utc(t)) for t in (T0, T1, T2)})
 
+  def test_jpeg_paste_labelled_jpeg_the_stores_show_passes(self):
+    # Replicata: a prompt with a pasted image whose upload is a JPEG named
+    # .jpg, described as image.png, and labelled image/jpeg, as agy 1.6.1
+    # labels it (quotidian, 2026-12-18); earlier versions labelled every
+    # paste image/png, a JPEG too. Expectata: the prompt reaches the page
+    # with the original JPEG, its type taken from the upload's suffix and
+    # marks as before; the labels each suffix may carry are exactly the
+    # three pairs the stores show, pinned whole. Resultata: "19.9: forma
+    # adiuncti ignota [1, 2, 4, 5, 6]", exporting nothing.
+    self.assertEqual(ace.ANTIGRAVITY_LABELS, {".png": ("image/png",), ".jpg": ("image/png", "image/jpeg")})
+    jpg = agupload(self.tmp, name="media_1797207579918_7d9abb6d.jpg", image=AG_JPEG)
+    for label in ("image/jpeg", "image/png"):
+      steps = [aguser("look", T0, extra=agmedia(jpg, mime=label)), agplanner(T1, None, None, text="reply")]
+      with self.subTest(label), open_ag_db(self.tmp, "conv-1", steps, workspace=self.repo.as_uri()) as path:
+        exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+        self.assertEqual([(e.prompt, e.images, e.reply) for e in exchanges], [("look", (AG_JPEG,), "reply")])
+
   def test_other_prompt_media_stay_refused(self):
     # A Media can also hold documents and other inputs, and a path
     # supplied by a transcript must not be able to publish another file.
@@ -14550,7 +14645,9 @@ class AntigravityQuals(Fixture):
       "missing path": pbm(9, header, pbb(6, b"thumbnail")),
       "numeric thumbnail": pbm(9, header, pbb(5, str(upload)), pbv(6, 1)),
       "document": agmedia(upload, mime="application/pdf"),
-      "unseen MIME label": agmedia(jpg, mime="image/jpeg"),
+      "unseen MIME label": agmedia(jpg, mime="image/webp"),
+      "PNG upload labelled JPEG": agmedia(upload, mime="image/jpeg"),
+      "no MIME label": pbm(9, pbb(2, b""), pbb(4, "image.png"), pbb(5, str(jpg)), pbb(6, b"\xff\xd8\xff\xd9")),
       "unseen description": agmedia(jpg, description="image.jpg"),
       "unseen suffix": agmedia(agupload(self.tmp, name="media_1797207579918_7d9abb6d.jpeg", image=AG_JPEG)),
       "another JPEG filename": agmedia(agupload(self.tmp, name="other.jpg", image=AG_JPEG)),
@@ -14814,6 +14911,280 @@ class AntigravityQuals(Fixture):
           exchanges, _ = ace.antigravity_exchanges(path, self.repo)
           self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
 
+  def test_answers_to_the_agents_questions_reach_the_page(self):
+    # Replicata: in a .db conversation the agent asks three questions at
+    # once (the ask_question tool), and the human types an answer to the
+    # first, picks an option of the second, and types an answer to the
+    # third, as in quotidian on 2026-12-18. Expectata: the answers begin
+    # an exchange of their own at the time the step completed: its prompt
+    # the words typed, a blank line between the two answers, as the other
+    # readers join them; a ballot for each question answered, a typed
+    # answer's naming no pick; the agent's words after it its reply; and
+    # the store holds a prompt record at that time. The agent's working
+    # time before the question, the two seconds it took to write the
+    # question included, counts toward the exchange the answers close,
+    # and the wait for the human toward neither. Resultata: the run
+    # stopped at "completed interaction", exporting nothing.
+    answered = "2026-03-01T10:08:28.000Z"
+    colors, sizes, names = ("red", "green", "blue"), ("small", "large", "huge"), ("first", "second")
+    steps = [
+      aguser("p", T0),
+      agplanner(T0, T0, T1, text="asking"),
+      agtool("read_file", T1, T1, "2026-03-01T10:05:04.000Z"),
+      agasked(T1, answered, agquestion("Which color?", colors, typed="mauve, thanks"),
+              agquestion("Which size?", sizes, picked=(1,)), agquestion("Which name?", names, typed="neither:\nboth"),
+              thought="2026-03-01T10:05:02.000Z"),
+      agplanner(answered, answered, "2026-03-01T10:08:30.000Z", text="noted"),
+    ]
+    with open_ag_db(self.tmp / "ag", "asked", steps, workspace=self.repo.as_uri()) as path:
+      exchanges, held = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual(
+      [(e.timestamp, e.prompt, e.ballots, e.reply, e.elapsed) for e in exchanges],
+      [
+        (utc(T0), "p", (), "asking", 306.0),
+        (utc(answered), "mauve, thanks\n\nneither:\nboth", (
+          ace.Ballot("Which color?", colors, ()), ace.Ballot("Which size?", sizes, ("small",)),
+          ace.Ballot("Which name?", names, ()),
+        ), "noted", 2.0),
+      ],
+    )
+    self.assertEqual(held, {("Antigravity", utc(T0)), ("Antigravity", utc(answered))})
+
+  def test_answers_in_every_form_the_schema_gives_are_read(self):
+    # Replicata: an answered ask_question whose answers take the other
+    # forms the CLI's schema (AskQuestionEntry, agy 1.6.1) gives one: an
+    # option picked and nothing typed; two options picked of a
+    # multi-select question (3), in the order picked; a question with no
+    # options, answered by typing; a question skipped (6) among answered
+    # ones; an answer beside a flag that contradicts it: the question
+    # skipped (6), the list cancelled (147.2.22.2), the interaction timed
+    # out (147.2.24); the interaction's completion time (147.3); and an
+    # answered call that ended cancelled (6), failed (7) or interrupted
+    # (12), or was since cleared (5) with its interaction kept. Expectata:
+    # each answer begins an exchange: picks alone leave its prompt empty,
+    # a skipped question gets no ballot, and no flag or ending makes an
+    # answer the store records go unread. Resultata: none before
+    # 2026.12.18-a; no store shows these, and each would have stopped the
+    # run as the typed answers did.
+    answered = "2026-03-01T10:08:28.000Z"
+    options = ("red", "green", "blue")
+    red = ace.Ballot("Which?", options, ("red",))
+    cases = {
+      "a pick alone": ([agquestion("Which?", options, picked=(1,))], {}, ("", (red,))),
+      "two picks": ([agquestion("Which?", options, picked=(3, 1), extra=pbv(3, 1))], {},
+                    ("", (ace.Ballot("Which?", options, ("blue", "red")),))),
+      "no options": ([agquestion("Why?", (), typed="because")], {}, ("because", (ace.Ballot("Why?", (), ()),))),
+      "one skipped": ([agquestion("Why?", options, extra=pbv(6, 1)), agquestion("Which?", options, picked=(1,))], {},
+                      ("", (red,))),
+      "skipped flag beside an answer": ([agquestion("Which?", options, picked=(1,), extra=pbv(6, 1))], {}, ("", (red,))),
+      "cancelled flag beside an answer": ([agquestion("Which?", options, picked=(1,)), pbv(2, 1)], {}, ("", (red,))),
+      "timed-out flag beside an answer": ([agquestion("Which?", options, picked=(1,))], dict(response=pbv(24, 1)), ("", (red,))),
+      "completion time": ([agquestion("Which?", options, picked=(1,))], dict(interaction=agstamp(3, answered)), ("", (red,))),
+      **{f"ended with status {status}": ([agquestion("Which?", options, picked=(1,))], dict(status=status), ("", (red,)))
+         for status in (5, 6, 7, 12)},
+    }
+    for name, (answers, extra, expected) in cases.items():
+      steps = [aguser("p", T0), agasked(T1, answered, *answers, **extra), agplanner(answered, None, None, text="r")]
+      with self.subTest(name), open_ag_db(self.tmp / "ag", "forms", steps, workspace=self.repo.as_uri()) as path:
+        exchanges, held = ace.antigravity_exchanges(path, self.repo)
+        self.assertEqual([(e.timestamp, e.prompt, e.ballots, e.reply) for e in exchanges],
+                         [(utc(T0), "p", (), ""), (utc(answered), *expected, "r")])
+        self.assertEqual(held, {("Antigravity", utc(T0)), ("Antigravity", utc(answered))})
+
+  def test_questions_left_unanswered_begin_no_exchange(self):
+    # Replicata: the agent's ask_question call ends with no answer: the
+    # human cancelled it (147.2.22.2), skipped every question, let it time
+    # out (147.2.24, with an empty list of answers or none), the
+    # application cleared the step (5), which strips the interaction (of
+    # 1,008 cleared tool steps in the stores none keeps 133, 147 or 148,
+    # 2026-12-18), or the call
+    # was cancelled (6),
+    # failed (7) or was interrupted (12) before any response. Expectata: no
+    # exchange begins and no prompt record is held; the agent's words on
+    # both sides of the call stay one reply. Resultata: none before
+    # 2026.12.18-a (no store shows these).
+    options = ("red", "green")
+    cases = {
+      "cancelled": agasked(T0, T1, pbv(2, 1)),
+      "every question skipped": agasked(T0, T1, agquestion("Which?", options, extra=pbv(6, 1))),
+      "timed out": agasked(T0, T1, response=pbv(24, 1)),
+      "timed out, no list of answers": agasked(T0, T1, done=pbm(147, pbm(2, pbb(1, "traj-1"), pbv(2, 3), pbv(24, 1)))),
+      **{f"no response, status {status}": agasked(T0, None, None, status=status) for status in (5, 6, 7, 12)},
+    }
+    for name, step in cases.items():
+      steps = [aguser("p", T0), agplanner(T0, None, None, text="asking"), step, agplanner(T1, None, None, text="moving on")]
+      with self.subTest(name), open_ag_db(self.tmp / "ag", "unanswered", steps, workspace=self.repo.as_uri()) as path:
+        exchanges, held = ace.antigravity_exchanges(path, self.repo)
+        self.assertEqual([(e.prompt, e.ballots, e.reply) for e in exchanges], [("p", (), "asking\n\nmoving on")])
+        self.assertEqual(held, {("Antigravity", utc(T0))})
+
+  def test_answers_in_a_form_that_cannot_be_read_stay_refused(self):
+    # Replicata: an answered ask_question the reader cannot be sure it
+    # reads whole: a pick naming no option of its question, or two options
+    # sharing an id; an answer or a list of answers holding a field the
+    # schema lacks; a question without its words; typed words that are a
+    # number, or given twice; an answered question whose step records no
+    # completion time, so the answer has no time; a finished call (3) with
+    # no response at all, or one holding neither a list of answers nor a
+    # time-out, whose result may then hold the only copy of the answers;
+    # one question answered by both a pick and typed words, or two options
+    # of one text, which a ballot cannot show truly; a flag that is text;
+    # a pick or typed words among the questions as asked (147.1.22, or
+    # 56.22 while the call waits), which nothing reads; answers on a call
+    # still waiting or running, whose completion time may yet move, on
+    # another tool's call, or on a prompt or a reply, where nothing would
+    # show them; and an ask_question call in a subagent's conversation,
+    # answered or not, where every other step is a machine's.
+    # Expectata: each refused, naming the
+    # file. Resultata: as expected (2026.12.18-a); these guard the reader
+    # of typed answers against showing some and dropping others.
+    options = ("red", "green")
+    picked = agquestion("Which?", options, picked=(1,))
+    cases = {
+      "pick naming no option": [agasked(T0, T1, agquestion("Which?", options, picked=(3,)))],
+      "two options of one id": [agasked(T0, T1, agquestion("Which?", (), picked=(1,),
+                                                           extra=pbm(2, pbb(1, "1"), pbb(2, "a")) + pbm(2, pbb(1, "1"), pbb(2, "b"))))],
+      "unseen field of an answer": [agasked(T0, T1, agquestion("Which?", options, picked=(1,), extra=pbb(7, "words")))],
+      "unseen field of an option": [agasked(T0, T1, agquestion("Which?", options, picked=(1,),
+                                                               extra=pbm(2, pbb(1, "9"), pbb(2, "x"), pbb(3, "words"))))],
+      "unseen field of the answers": [agasked(T0, T1, picked, pbb(3, "words"))],
+      "question without words": [agasked(T0, T1, pbm(1, pbm(2, pbb(1, "1"), pbb(2, "red")), pbb(4, "1")))],
+      "typed words that are a number": [agasked(T0, T1, agquestion("Which?", options, extra=pbv(5, 7)))],
+      "typed words twice": [agasked(T0, T1, agquestion("Which?", options, typed="one", extra=pbb(5, "two")))],
+      "answer with no completion time": [agasked(T0, None, picked)],
+      "finished call with no response": [agasked(T0, T1, None)],
+      "finished call whose response holds neither answers nor a time-out": [
+        agasked(T0, T1, done=pbm(147, pbm(2, pbb(1, "traj-1"), pbv(2, 3))))],
+      "finished call whose response holds a time-out flag not set": [
+        agasked(T0, T1, done=pbm(147, pbm(2, pbb(1, "traj-1"), pbv(2, 3), pbv(24, 0))))],
+      "pick and typed words for one question": [agasked(T0, T1, agquestion("Which?", options, picked=(1,), typed="but darker"))],
+      "two options of one text": [agasked(T0, T1, agquestion("Which?", ("same", "same"), picked=(2,)))],
+      "pick that is a number": [agasked(T0, T1, agquestion("Which?", options, extra=pbv(4, 1)))],
+      "multi-select flag that is text": [agasked(T0, T1, agquestion("Which?", options, picked=(1,), extra=pbb(3, "words")))],
+      "skipped flag that is text": [agasked(T0, T1, agquestion("Which?", options, picked=(1,), extra=pbb(6, "words")))],
+      "cancelled flag that is text": [agasked(T0, T1, picked, pbb(2, "words"))],
+      "time-out flag that is text": [agasked(T0, T1, picked, response=pbb(24, "words"))],
+      "typed words among the questions as asked": [agasked(T0, T1, picked, asked=[agquestion("Which?", options, typed="words")])],
+      "pick among the questions as asked": [agasked(T0, T1, picked, asked=[picked])],
+      "typed words in a waiting question's request": [agasked(T0, None, None, status=9, top=pbm(56, pbm(22, agquestion(
+        "Which?", options, typed="words"))))],
+      "answers on a call still waiting": [agasked(T0, T1, picked, status=9)],
+      "answers on a call still running": [agasked(T0, T1, picked, status=2)],
+      "answers on another tool's call": [agasked(T0, T1, picked, tool="run_command")],
+      "answers on a prompt": [pbm(2, pbv(1, 14), pbv(4, 3), agmeta(T1, model=None, source=4),
+                                  pbm(19, pbb(2, "words"), pbm(3, pbb(1, "words")), pbv(8, 1)), aganswered(picked))],
+      "answers on a reply": [agstep(15, T1, T1, T2, payload=pbm(20, pbb(1, "r")) + aganswered(picked))],
+    }
+    for name, steps in cases.items():
+      with self.subTest(name), open_ag_db(self.tmp / "ag", "unreadable", [aguser("p", T0), *steps],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+    sub_meta = pbm(4, pbb(1, "research")) + pbb(5, "parent-1") + pbm(8, pbb(1, "research")) + pbm(10, pbb(5, "sandbox")) + pbv(17, 1)
+    opening = agmessage(T0, "sub-asked", "parent-1", tool="invoke_subagent")
+    for name, step in {"answered": agasked(T0, T1, picked), "cancelled": agasked(T0, None, None, status=6),
+                       "waiting": agasked(T0, None, None, status=9)}.items():
+      with self.subTest(subagent=name), open_ag_db(self.tmp / "ag", "sub-asked", [opening, step], workspace=self.repo.as_uri(),
+                                                   meta=sub_meta, root_cid="parent-1") as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_answers_in_a_conversation_of_no_workspace_reach_no_page(self):
+    # Replicata: an answered ask_question in a conversation whose metadata
+    # and prompts name no workspace. Expectata: like the prompts typed in
+    # such a conversation, the answers belong to no repo: no exchange, no
+    # prompt record held. Answers in a form that cannot be read are still
+    # refused there. Resultata: as expected (2026.12.18-a).
+    options = ("red", "green")
+    with open_ag_db(self.tmp / "ag", "nowhere", [aguser("p", T0), agasked(T0, T1, agquestion("Which?", options, typed="mauve"))]) as path:
+      self.assertEqual(ace.antigravity_exchanges(path, self.repo), ([], set()))
+    with open_ag_db(self.tmp / "ag", "nowhere", [aguser("p", T0), agasked(T0, T1, agquestion("Which?", options, picked=(3,)))]) as path:
+      with self.assertRaises(ace.UserError) as caught:
+        ace.antigravity_exchanges(path, self.repo)
+      self.assertIn(str(path), str(caught.exception))
+
+  def test_interaction_answers_that_hold_one_flag_pass(self):
+    # Replicata: the human answers a request of the agent's in one of the
+    # twelve forms the CLI's schema (CascadeUserInteraction, agy 1.6.1)
+    # gives a single yes-or-no flag and nothing else: opening a browser
+    # URL (6), running extension code (7), running JavaScript in the
+    # browser (8), capturing a screenshot (9), clicking a pixel (10), a
+    # browser action (13), opening or confirming the browser setup (14,
+    # 15), sending input to a command (16), reading a URL (17), an MCP
+    # call (18) and an approval (23). Expectata: with the flag set, clear
+    # or absent, the exchange reads as without the interaction; the
+    # allowlist is exactly those twelve, pinned whole. Resultata (until
+    # 2026.12.18-a): "completed interaction". No store shows one yet, so
+    # the first such confirmation would have stopped the run.
+    arms = (6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 23)
+    self.assertEqual(ace.ANTIGRAVITY_CONFIRMATIONS, frozenset(arms))
+    for arm in arms:
+      for name, flag in {"yes": pbv(1, 1), "no": pbv(1, 0), "absent": b""}.items():
+        done = pbm(147, pbm(1, pbm(arm)), pbm(2, pbb(1, "traj-1"), pbv(2, 3), pbm(arm, flag)))
+        steps = [aguser("p", T0), agtool("run_command", T0, extra=done), agplanner(T0, None, None, text="r")]
+        with self.subTest(arm=arm, flag=name), open_ag_db(self.tmp / "ag", "confirmed", steps,
+                                                          workspace=self.repo.as_uri()) as path:
+          exchanges, held = ace.antigravity_exchanges(path, self.repo)
+          self.assertEqual([(e.prompt, e.ballots, e.reply) for e in exchanges], [("p", (), "r")])
+          self.assertEqual(held, {("Antigravity", utc(T0))})
+
+  def test_interaction_answers_that_may_hold_words_stay_refused(self):
+    # Replicata: the human's response to a request of the agent's holds
+    # what the schema gives room for words in: a one-flag answer holding
+    # text, a second field, or a number in the message's place; a deploy's
+    # subdomain (4.3); a command line submitted in place of the one
+    # proposed (5.3); a file permission's path (19.3); remote control
+    # details (25); or an answer the schema lacks. Expectata: each
+    # refused, naming the file. Resultata: as expected (2026.12.18-a);
+    # these guard the one-flag answers against being widened to make a
+    # refusal go away.
+    cases = {
+      "flag answer holding words": pbm(6, pbb(1, "words")),
+      "flag answer holding a second field": pbm(6, pbv(1, 1), pbb(2, "words")),
+      "flag answer that is a number": pbv(6, 1),
+      "flag answer given twice": pbm(6, pbv(1, 1)) + pbm(6, pbv(1, 1)),
+      "deploy with a subdomain": pbm(4, pbb(3, "typed-subdomain")),
+      "submitted command line": pbm(5, pbv(1, 1), pbb(2, "npm test"), pbb(3, "npm test --typed")),
+      "file permission": pbm(19, pbv(1, 1), pbv(2, 1), pbb(3, "file:///typed/path")),
+      "remote control details": pbm(25, pbb(1, "words")),
+      "answer the schema lacks": pbm(26, pbv(1, 1)),
+    }
+    for name, arm in cases.items():
+      done = pbm(147, pbm(2, pbb(1, "traj-1"), pbv(2, 3), arm))
+      steps = [aguser("p", T0), agtool("run_command", T0, extra=done)]
+      with self.subTest(name), open_ag_db(self.tmp / "ag", "worded-answer", steps, workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as caught:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_metadata_field_foreseen_in_the_schema_passes(self):
+    # Replicata: a conversation's metadata holds a snapshot of the agent's
+    # memory for the session (26, MemorySessionSnapshot, new in the schema
+    # of agy 1.6.1): how the memory may be accessed, the project's key and
+    # name, the memory's text as frozen when the session began, and a
+    # flag. Expectata: sealed or .db, the conversation reads as without
+    # it: the memory is text kept outside the chat, as CLAUDE.md is, and
+    # the field marks no conversation another one started. The foreseen
+    # set is exactly that field, pinned whole; the field as a number is
+    # refused. Resultata (until 2026.12.18-a): "metadata fields unknown",
+    # which stops every repo's run, since a conversation's metadata is
+    # checked before it is placed.
+    self.assertEqual(ace.ANTIGRAVITY_FORESEEN_META, frozenset({(26, "bytes")}))
+    ws = self.repo.as_uri()
+    steps = [aguser("p", T0, workspace=ws), agplanner(T0, None, None, text="r")]
+    snapshot = pbm(26, pbv(1, 2), pbb(2, "project-key"), pbb(3, "Project"), pbb(4, "what the agent remembers"), pbv(5, 1))
+    exchanges, _ = self.parse(agconv(steps, meta=pbb(6, "conv-1") + snapshot))
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    with open_ag_db(self.tmp / "ag", "remembering", steps, workspace=ws, meta=snapshot) as path:
+      exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+    self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+    with open_ag_db(self.tmp / "ag", "remembering", steps, workspace=ws, meta=pbv(26, 1)) as path:
+      with self.assertRaises(ace.UserError) as caught:
+        ace.antigravity_exchanges(path, self.repo)
+      self.assertIn(str(path), str(caught.exception))
+
   def test_fields_foreseen_in_the_schema_pass(self):
     # Replicata: steps carry fields the stores have not shown that the
     # Antigravity CLI's schema (agy 1.5.32, 2026-12-16) gives no room for
@@ -14862,9 +15233,10 @@ class AntigravityQuals(Fixture):
     # a field of the CLI's Step message that can hold what a person typed
     # or attached: user annotations (69), attachments (155), a generic
     # sub-step (159); a completed interaction (147) whose response holds
-    # words typed when denying, an edited command, an answer to a
-    # question, an elicitation, or a persisted pattern the agent did not
-    # suggest; permission state (133) holding words typed when denying;
+    # words typed when denying, an edited command, an elicitation, or a
+    # persisted pattern the agent did not suggest (an answer to a question
+    # is read: test_answers_to_the_agents_questions_reach_the_page);
+    # permission state (133) holding words typed when denying;
     # or a task notification carrying media. Expectata: each is refused,
     # naming the file. Resultata (2026-12-06): each passed in silence,
     # since a step's top-level fields were checked only on live statuses.
@@ -14876,8 +15248,6 @@ class AntigravityQuals(Fixture):
       **{f"denied with words, status {status}": agtool("run_command", T0, status=status, extra=denied)
          for status in (3, 6, 7)},
       "edited command": agtool("run_command", T0, extra=agdecision(pbv(1, 1), pbb(6, "npm test --typed"))),
-      "answer to a question": agtool("run_command", T0, extra=agdecision(
-        response=pbm(22, pbm(1, pbb(1, "my answer"))))),
       "elicitation": agtool("run_command", T0, extra=agdecision(
         response=pbm(20, pbb(1, "accept"), pbb(2, '{"name": "words"}')))),
       "persisted pattern the agent did not suggest": agtool("run_command", T0, extra=agdecision(
@@ -14987,12 +15357,13 @@ class AntigravityQuals(Fixture):
   def test_tools_that_may_hold_a_persons_words_stay_refused(self):
     # Replicata: a .db conversation holds a generic tool step calling a
     # tool the CLI offers or names that is deliberately not foreseen:
-    # ask_question, whose result holds the human's answers, and
     # ask_custom_permission, which asks the human for a permission.
-    # Expectata: each refused, naming the file. Resultata: as expected
+    # (ask_question, whose step holds the human's answers, is read since
+    # 2026.12.18-a: test_answers_to_the_agents_questions_reach_the_page.)
+    # Expectata: refused, naming the file. Resultata: as expected
     # (2026.12.06-b); this guards the foreseen tools against being widened
     # to make a refusal go away.
-    for name in ["ask_question", "ask_custom_permission"]:
+    for name in ["ask_custom_permission"]:
       with self.subTest(name), open_ag_db(self.tmp / "ag", f"tool-{name}", [aguser("p", T0), agtool(name, T0)],
                                           workspace=self.repo.as_uri()) as path:
         with self.assertRaises(ace.UserError) as caught:
@@ -15645,8 +16016,9 @@ class AntigravityQuals(Fixture):
 
   def test_db_unseen_shapes_fail_loudly(self):
     # Replicata: an Antigravity .db conversation holding a shape not
-    # surveyed: an unseen tool name on step 132 (ask_question, which may
-    # hold a person's answer), an unseen system message kind on step 101,
+    # surveyed: an unseen tool name on step 132 (ask_custom_permission,
+    # which asks a person for a permission), an unseen system message kind
+    # on step 101,
     # non-zero step_format, non-zero has_subtrajectory, an extra SQLite
     # table, a step_type column disagreeing with the protobuf payload,
     # two workspaces across metadata and user step, or corrupt bytes.
@@ -15656,7 +16028,7 @@ class AntigravityQuals(Fixture):
     elsewhere = (self.tmp / "elsewhere").as_uri()
     base = [aguser("p", T0)]
     cases = {
-      "unseen tool": (base + [agtool("ask_question", T0)], {}, ()),
+      "unseen tool": (base + [agtool("ask_custom_permission", T0)], {}, ()),
       "unseen system message": (base + [agsysmsg("user_queued_message", T0)], {}, ()),
       "complete system message without payload": (
         base + [pbm(2, pbv(1, 101), pbv(4, 3), agmeta(T0, model=None))], {}, ()),
@@ -15676,7 +16048,7 @@ class AntigravityQuals(Fixture):
           with self.assertRaises(ace.UserError) as caught:
             ace.antigravity_exchanges(path, self.repo)
           self.assertIn(path.name, str(caught.exception))
-    with open_ag_db(self.tmp / "ag", "other-repo", base + [agtool("ask_question", T0)], workspace=elsewhere) as path:
+    with open_ag_db(self.tmp / "ag", "other-repo", base + [agtool("ask_custom_permission", T0)], workspace=elsewhere) as path:
       self.assertEqual(ace.antigravity_exchanges(path, self.repo), ([], set()))
     corrupt = self.tmp / "ag" / "conversations" / "corrupt.db"
     corrupt.write_bytes(b"not a sqlite database")

@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.16-a"
+VERSION = "2026.12.18-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -3409,7 +3409,8 @@ ANTIGRAVITY_RESTARTS = (
   ),
 )
 # Generic tool names (step 132, metadata field 4.2) surveyed as carrying no
-# words from the human; any other tool (e.g. ask_question) is refused.
+# words from the human; any other tool but ANTIGRAVITY_ASK (e.g.
+# ask_custom_permission) is refused.
 # schedule sets a timer whose Prompt the model writes; it fires back into
 # the conversation as a task_notification system message (powersum,
 # 2026-12-06). invoke_subagent and send_message pass model-written prompts
@@ -3419,6 +3420,10 @@ ANTIGRAVITY_TOOLS = frozenset({
   "read_file", "write_file", "edit_file", "run_command", "manage_task", "update_focus", "update_steps",
   "schedule", *ANTIGRAVITY_MESSAGE_TOOLS,
 })
+# The one generic tool whose step holds words from the human: it puts the
+# model's questions to them, and the step's completed interaction holds
+# their answers (quotidian, 2026-12-18), which antigravity_answers reads.
+ANTIGRAVITY_ASK = "ask_question"
 # Generic tools no store shows called, admitted ahead of the stores
 # (2026.12.06-b). Every .db store shows the CLI offering the model the same
 # 18 tools (their definitions, in gen_metadata); these take arguments the
@@ -3426,9 +3431,8 @@ ANTIGRAVITY_TOOLS = frozenset({
 # and killing them, listing plugin accounts, and searching the web or the
 # marketplace. The remaining tools that start another agent whose
 # conversation format no store has shown stay refused, as does step type
-# 127 (invoke subagent): swarm and run_workflow. ask_question (the human's
-# answers) and ask_custom_permission (a permission the human is asked for)
-# stay refused.
+# 127 (invoke subagent): swarm and run_workflow. ask_custom_permission (a
+# permission the human is asked for) stays refused.
 ANTIGRAVITY_FORESEEN_TOOLS = frozenset({
   "define_subagent", "list_plugin_accounts", "manage_subagents", "search_marketplace", "search_web",
 })
@@ -3487,6 +3491,16 @@ ANTIGRAVITY_PB_FIELDS = frozenset({1, 2, 3, 4, 6, 7, 8, 9})
 ANTIGRAVITY_META_FIELDS = frozenset({
   (1, "bytes"), (2, "bytes"), (3, "bytes"), (6, "bytes"), (7, "bytes"), (15, "bytes"), (18, "bytes"), (25, 1),
 })
+# A metadata field no store shows, admitted ahead of the stores
+# (2026.12.18-a) by the schema of agy 1.6.1, which adds it: a snapshot of
+# the agent's memory for the session (26, MemorySessionSnapshot), holding
+# how the memory may be accessed, the project's key and name, the
+# memory's text as frozen when the session began, and a flag. The memory
+# is text kept outside the chat, as CLAUDE.md is, and the field marks no
+# conversation another one started. Left unadmitted, the first
+# conversation holding it would stop every repo's run, since metadata is
+# checked before a conversation is placed.
+ANTIGRAVITY_FORESEEN_META = frozenset({(26, "bytes")})
 # The exception to the refusal above is a .db subagent. Its extra fields
 # (quotidian, 2026-12-11): agent_script (4), parent_conversation_id (5),
 # subagent_spec (8), static_config (10) and nesting_depth (17, 1). Admitted
@@ -3504,15 +3518,17 @@ ANTIGRAVITY_SUBAGENT_META_FIELDS = frozenset({
 # store shows and which the schema (CortexStepStatus, agy 1.5.32) sets
 # beside them. Any other status is a shape this tool has not seen.
 ANTIGRAVITY_EMPTIED = 5
-ANTIGRAVITY_STATUSES = frozenset({2, 3, ANTIGRAVITY_EMPTIED, 6, 7, 12})
-# Live SQLite steps carry the usual headers (1, 4, 5) and the tool (140)
-# or planner (20) payload. A waiting command also carries the permission
-# request (56). A completed interaction (147) can hold a typed response.
-ANTIGRAVITY_LIVE_STEPS = frozenset({
-  (ANTIGRAVITY_TOOL, "run_command", 1, (1, 4, 5, 140)),      # pending
-  (ANTIGRAVITY_TOOL, "run_command", 9, (1, 4, 5, 56, 140)),  # waiting for approval
-  (ANTIGRAVITY_PLANNER, None, 8, (1, 4, 5, 20)),              # generating
-})
+ANTIGRAVITY_ENDED = frozenset({3, ANTIGRAVITY_EMPTIED, 6, 7, 12})
+ANTIGRAVITY_STATUSES = ANTIGRAVITY_ENDED | {2}
+# The statuses of a step still in flight, by the schema (CortexStepStatus,
+# agy 1.6.1): pending (1), generating (8), waiting on the human (9) and
+# queued (11). The stores show a command pending and waiting for approval
+# and a reply being generated (2026-12-04). A status is a number that
+# holds no words, and what a step in flight holds is checked as a finished
+# step's is, so any of these passes on any step but the human's own (14):
+# no store shows a prompt waiting, so whether it keeps its time once
+# delivered is unknown, and a prompt whose time moved would show twice.
+ANTIGRAVITY_LIVE = frozenset({1, 8, 9, 11})
 # The fields each payload may carry; anything else is a shape this tool has
 # not seen (an attachment, say) and must not pass quietly. On USER, 18 is a
 # small integer config message and 19 is the turn UUID; on PLANNER, 14 is an
@@ -3563,6 +3579,19 @@ ANTIGRAVITY_STEP_PAYLOADS = {85: 6, ANTIGRAVITY_USER: 19, ANTIGRAVITY_SYSTEM_MES
 # the model reads (1), its display (2), its kind (3) and its inbox copy (4).
 # Any other, such as media (6), is a shape this tool has not seen.
 ANTIGRAVITY_SYSTEM_FIELDS = frozenset({1, 2, 3, 4})
+# The forms of the human's response to a request of the agent's
+# (CascadeUserInteraction, 147.2) that the schema of agy 1.6.1 gives a
+# single yes-or-no flag (1) and nothing else: opening a browser URL (6),
+# running extension code (7), running JavaScript in the browser (8),
+# capturing a screenshot (9), clicking a pixel (10), a browser action
+# (13), opening and confirming the browser setup (14, 15), sending input
+# to a command (16), reading a URL (17), an MCP call (18) and an approval
+# (23). No store shows one; a flag holds no words, so each passes ahead of
+# the stores (2026.12.18-a). The forms with room for words stay refused: a
+# deploy's subdomain (4), a submitted command line (5), a file
+# permission's path (19), an elicitation's content (20) and remote control
+# details (25).
+ANTIGRAVITY_CONFIRMATIONS = frozenset({6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 23})
 # The fields the stores show in each kind of entry of a step's permissions
 # (133): file access (1: path, allow, scope, whether granted on this step,
 # and, by the schema, whether the path is a folder, 2) and command grants
@@ -3872,12 +3901,15 @@ def antigravity_system_message(
 def antigravity_permissions(step: list[tuple[int, int | bytes]]) -> None:
   """Refuse a step's permissions (133) or the human's answer to a
   permission request (147) in any shape the stores have not shown. An
-  answer can hold words typed when denying, an edited command, an answer
-  to a question, or a pattern to persist; the stores show only allowing
-  or denying (1), a scope (2), and persisting the agent's own suggestion
-  (4), wrapped as "action(pattern)". Admitted ahead of the stores, by the
-  schema: when the interaction completed (147.3), that it timed out
-  (147.2.24), and an answer's sandbox and review-bypass flags (3, 7)."""
+  answer can hold words typed when denying, an edited command, or a
+  pattern to persist; the stores show only allowing or denying (1), a
+  scope (2), and persisting the agent's own suggestion (4), wrapped as
+  "action(pattern)". Admitted ahead of the stores, by the schema: when
+  the interaction completed (147.3), that it timed out (147.2.24), and
+  an answer's sandbox and review-bypass flags (3, 7). The response may
+  instead hold answers to the agent's questions (147.2.22), which
+  antigravity_answers reads, or one of the answers that are a single
+  flag (ANTIGRAVITY_CONFIRMATIONS)."""
   for number, entry in pb_message(step, 133):
     if number not in ANTIGRAVITY_PERMISSION_FIELDS or not isinstance(entry, bytes) or (
       {n for n, _ in wire(entry)} - ANTIGRAVITY_PERMISSION_FIELDS[number]
@@ -3890,11 +3922,73 @@ def antigravity_permissions(step: list[tuple[int, int | bytes]]) -> None:
   persisted = pb_message(answer, 4)
   suggested = f"{pb_text(pb_message(request, 1), 1)}({pb_text(request, 2)})"
   if (
-    {n for n, _ in interaction} - {1, 2, 3} or {n for n, _ in response} - {1, 2, 21, 24}
+    {n for n, _ in interaction} - {1, 2, 3} or {n for n, _ in response} - {1, 2, 21, 22, 24} - ANTIGRAVITY_CONFIRMATIONS
+    or any(n == 24 and not isinstance(value, int) for n, value in response)
+    or any({(n, type(value)) for n, value in pb_message(response, arm)} - {(1, int)} for arm in ANTIGRAVITY_CONFIRMATIONS)
     or {n for n, _ in answer} - {1, 2, 3, 4, 7} or {n for n, _ in persisted} - {1}
     or pb_text(persisted, 1) not in (None, suggested)
   ):
     raise ValueError("completed interaction")
+
+
+def antigravity_asked(asked: list[tuple[int, int | bytes]]) -> tuple[str, tuple[Ballot, ...]]:
+  """The answers a list of the agent's questions holds, as (typed,
+  ballots): the words typed, a blank line between answers, and a ballot
+  for each question answered, as claude_ballots gives them. The list
+  (AskQuestionInteraction in the CLI's schema, agy 1.6.1, and
+  AskQuestionInteractionSpec, which holds the questions as asked in the
+  same entries) holds its questions (1) and may be flagged cancelled (2).
+  Each (AskQuestionEntry) holds the question (1), the options offered (2),
+  each an id (1) and a text (2), whether several may be picked (3), the
+  ids of those picked (4), the words typed in place of a pick (5), and
+  whether the question was skipped (6). A question answered neither by a
+  pick nor by typing gets no ballot, and no flag makes an answer go
+  unread. A list in any other form is refused, and so is what a ballot
+  could not show truly: two options of one text, and a question answered
+  by a pick and typed words both, which no store shows."""
+  if any(not isinstance(value, {1: bytes, 2: int}.get(number, ())) for number, value in asked):
+    # Says the list of the agent's questions has an unknown form.
+    raise ValueError("forma indicis interrogationum ignota")
+  kinds = {1: bytes, 2: bytes, 3: int, 4: bytes, 5: bytes, 6: int}
+  typed: list[str] = []
+  ballots: list[Ballot] = []
+  for answer in (wire(value) for number, value in asked if number == 1):
+    if any(not isinstance(value, kinds.get(number, ())) for number, value in answer):
+      # Says one of the agent's questions, or its answer, has an unknown form.
+      raise ValueError("forma interrogationis aut responsi ignota")
+    options = [wire(value) for number, value in answer if number == 2]
+    labels = {pb_text(option, 1): pb_text(option, 2) for option in options}
+    picks = [value.decode("utf-8") for number, value in answer if number == 4]
+    question, words = pb_text(answer, 1), pb_text(answer, 5) or ""
+    if (
+      question is None or any(sorted(n for n, _ in option) != [1, 2] for option in options)
+      or len(set(labels.values())) != len(options)
+      or not set(picks) <= labels.keys() or (picks and words)
+    ):
+      # Says a question lacks its words; an option lacks its id or text,
+      # or shares either with another (options sharing an id are one
+      # entry of labels, so either way its texts are fewer than the
+      # options); a pick names no option; or one question is answered by
+      # a pick and typed words both.
+      raise ValueError("interrogatio, optio aut electio in forma ignota")
+    if picks or words:
+      ballots.append(Ballot(question, tuple(labels.values()), tuple(labels[pick] for pick in picks)))
+      typed.append(words)
+  return "\n\n".join(filter(None, typed)), tuple(ballots)
+
+
+def antigravity_answers(step: list[tuple[int, int | bytes]]) -> tuple[str, tuple[Ballot, ...]]:
+  """The human's answers to the agent's questions, from a step's completed
+  interaction (147.2.22), as antigravity_asked gives them. The questions
+  as asked (147.1.22, and 56.22 while the call waits) sit in entries of
+  the same form, with the same room for picks and typed words; nothing
+  reads those, so an answer there is refused."""
+  interaction = pb_message(step, 147)
+  for request in (pb_message(interaction, 1), pb_message(step, 56)):
+    if antigravity_asked(pb_message(request, 22))[1]:
+      # Says the questions as asked hold an answer.
+      raise ValueError("responsum inter interrogationes propositas")
+  return antigravity_asked(pb_message(pb_message(interaction, 2), 22))
 
 
 # Both pastes carry image/png and image.png in the transcript. The
@@ -3916,13 +4010,21 @@ ANTIGRAVITY_UPLOADS = {
   ".png": ("png", b"\x89PNG\r\n\x1a\n", b"\0\0\0\0IEND\xaeB\x60\x82"),
   ".jpg": ("jpeg", b"\xff\xd8\xff", b"\xff\xd9"),
 }
+# The MIME label (19.9.1) the stores show on an upload of each suffix. agy
+# before 1.6.1 labelled every paste image/png, a JPEG too (Quotidian,
+# 2026-12-13); 1.6.1 labels a JPEG image/jpeg (Quotidian, 2026-12-18). The
+# page takes an image's type from its upload's suffix and marks, never
+# from the label.
+ANTIGRAVITY_LABELS = {".png": ("image/png",), ".jpg": ("image/png", "image/jpeg")}
 
 
 def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   """CortexStepUserInput.media (19.9 in agy's protobuf schema). The
   powersums .db stores the MIME type (1), empty inline_data (2), the
   paste's description (4), an absolute path (5) and a JPEG thumbnail
-  (6). Only the file in this conversation's uploads holds the PNG."""
+  (6). Only the file in this conversation's uploads holds the original.
+  The MIME type is one the stores show for the upload's suffix
+  (ANTIGRAVITY_LABELS)."""
   if not isinstance(value, bytes):
     # Says prompt media must be a message.
     raise ValueError("19.9: nuntius requiritur")
@@ -3931,9 +4033,10 @@ def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   uri = pb_text(fields, 5)
   if (
     len(numbers) != len(set(numbers)) or set(numbers) - ANTIGRAVITY_MEDIA_FIELDS - ANTIGRAVITY_MEDIA_EXTRAS
-    or ANTIGRAVITY_MEDIA_FIELDS - set(numbers) or pb_text(fields, 1) != "image/png"
+    or ANTIGRAVITY_MEDIA_FIELDS - set(numbers) or uri is None
+    or pb_text(fields, 1) not in ANTIGRAVITY_LABELS.get(Path(uri).suffix, ())
     or pb_get(fields, 2) != b"" or pb_text(fields, 4) != "image.png"
-    or uri is None or not isinstance(pb_get(fields, 6), bytes)
+    or not isinstance(pb_get(fields, 6), bytes)
   ):
     # Says this prompt attachment has an unknown form.
     raise ValueError(f"19.9: forma adiuncti ignota {numbers}")
@@ -4071,7 +4174,7 @@ def antigravity_parse(
   meta_blob = meta_blobs[0]
   seen = {(n, "bytes" if isinstance(value, bytes) else value) for n, value in meta_blob}
   own = session.encode("utf-8")
-  unknown = seen - ANTIGRAVITY_META_FIELDS
+  unknown = seen - ANTIGRAVITY_META_FIELDS - ANTIGRAVITY_FORESEEN_META
   roots = {value for n, value in meta_blob if n == 6} - {own}
   parent = pb_get(meta_blob, 5)
   subagent = (
@@ -4115,6 +4218,10 @@ def antigravity_parse(
   messages: list[Message] = []
   holdings: set[Holding] = set()
   launches = []
+  # ask_question is a tool of the human's own conversations: no store
+  # shows a subagent putting questions to the human, so in a subagent's
+  # conversation the call is refused like any tool not surveyed.
+  asking = frozenset() if subagent else frozenset({ANTIGRAVITY_ASK})
   pending = 0.0  # seconds the agent spent in steps since the last emitted message
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
@@ -4124,11 +4231,15 @@ def antigravity_parse(
     if unknown:
       raise ValueError(f"step {kind} top-level fields {sorted(unknown)}")
     antigravity_permissions(step)
+    answer, ballots = antigravity_answers(step)
     meta = pb_message(step, 5)
     tool = pb_text(pb_message(meta, 4), 2) if kind == ANTIGRAVITY_TOOL else None
-    if status not in ANTIGRAVITY_STATUSES and (
-      kind, tool, status, tuple(sorted(n for n, _ in step))
-    ) not in ANTIGRAVITY_LIVE_STEPS:
+    if ballots and (tool != ANTIGRAVITY_ASK or status not in ANTIGRAVITY_ENDED):
+      # Says answers to the agent's questions sit on a step that is no
+      # ask_question call, or on one that has not ended, whose completion
+      # time may yet move.
+      raise ValueError("responsa ad interrogationes extra ask_question perfectum")
+    if status not in ANTIGRAVITY_STATUSES and (kind == ANTIGRAVITY_USER or status not in ANTIGRAVITY_LIVE):
       raise ValueError(f"step status {status}")
     created = antigravity_time(pb_get(meta, 1))
     if kind == ANTIGRAVITY_USER:
@@ -4184,10 +4295,17 @@ def antigravity_parse(
       if not (emptied or antigravity_restart(payload, session) or antigravity_system_message(payload, session, root, launches)):
         raise ValueError(f"system message {msg_kind!r} fields {sorted(n for n, _ in payload)}")
     elif kind == ANTIGRAVITY_TOOL:
-      if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS:
+      if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS | asking:
         raise ValueError(f"tool {tool!r}")
       if tool == "invoke_subagent" and status == 3:
         launches.append(step)
+      response = pb_message(pb_message(step, 147), 2)
+      if tool == ANTIGRAVITY_ASK and status == 3 and pb_get(response, 22) is None and not pb_get(response, 24):
+        # Says a finished ask_question call records neither a list of
+        # answers (147.2.22) nor that it timed out (147.2.24): its
+        # result, which sourcery does not read, may then hold the only
+        # copy of the human's answers.
+        raise ValueError("ask_question perfectum sine responsis")
     elif kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY) and kind not in ANTIGRAVITY_MACHINE and (
       kind not in ANTIGRAVITY_FORESEEN_STEPS
     ):
@@ -4198,6 +4316,15 @@ def antigravity_parse(
     start, end = pb_get(meta, 6), pb_get(meta, 7)
     if isinstance(start, bytes) and isinstance(end, bytes):
       pending += (antigravity_time(end) - antigravity_time(start)).total_seconds()
+    # The human's answers to the agent's questions begin an exchange of
+    # their own, as a prompt does, at the time the step completed (5.8).
+    # In a conversation of no workspace they belong to no repo, as its
+    # prompts do.
+    if ballots and folder is not None:
+      answered = antigravity_time(pb_get(meta, 8))
+      holdings.add(("Antigravity", answered))
+      messages.append(Message("user", answered, answer, ballots=ballots, active=pending))
+      pending = 0.0
     if kind not in (ANTIGRAVITY_PLANNER, ANTIGRAVITY_NOTIFY):
       continue
     enum = pb_get(meta, 11)
