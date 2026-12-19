@@ -207,6 +207,15 @@ def on_platform(name):
 
 # ---------------------------------------------------------------- Claude Code
 
+# Every Claude Code record naming a cwd also names the app that wrote it, as
+# its entrypoint: on this machine, Claude Code's VS Code panel for every
+# session but the desktop app's (survey of 2026-12-19). The fixtures below
+# name the panel unless a qual says otherwise.
+PANEL = "claude-vscode"
+# What written_by gives as the app of records that name none.
+MISSING = object()
+
+
 def cu(text_or_content, ts=T0, cwd=None, session="cs1", **extra):
   record = {
     "type": "user",
@@ -214,6 +223,7 @@ def cu(text_or_content, ts=T0, cwd=None, session="cs1", **extra):
     "cwd": cwd,
     "sessionId": session,
     "uuid": "u1",
+    "entrypoint": PANEL,
   }
   if ts is not None:
     record["timestamp"] = ts
@@ -221,7 +231,7 @@ def cu(text_or_content, ts=T0, cwd=None, session="cs1", **extra):
   return record
 
 
-def ca(blocks, ts=T1, cwd=None, session="cs1", mid="m1", model="claude-opus-4-8", effort=None):
+def ca(blocks, ts=T1, cwd=None, session="cs1", mid="m1", model="claude-opus-4-8", effort=None, entrypoint=PANEL):
   record = {
     "type": "assistant",
     "message": {"role": "assistant", "id": mid, "model": model, "content": blocks},
@@ -229,6 +239,7 @@ def ca(blocks, ts=T1, cwd=None, session="cs1", mid="m1", model="claude-opus-4-8"
     "cwd": cwd,
     "sessionId": session,
     "uuid": "a1",
+    "entrypoint": entrypoint,
   }
   if effort is not None:
     record["effort"] = effort
@@ -276,6 +287,7 @@ def cq(text, ts, cwd, session="cs1", images=(), **attachment):
     "cwd": cwd,
     "sessionId": session,
     "uuid": "q1",
+    "entrypoint": PANEL,
   }
 
 
@@ -8828,10 +8840,280 @@ class CliQuals(Fixture):
     err = self.canary(lambda: session.write_text(json.dumps(vssession([])), encoding="utf-8"))
     self.assertIn(f"Sessio Copilot Chat v1 in reposito transcriptorum adhuc est ({session})", err)
 
+  def written_by(self, entrypoint, name="d.jsonl", session="ds1", prompt="desktop prompt", cwd=None):
+    """A Claude Code transcript of one session, a prompt and its reply,
+    each record naming entrypoint as the app that wrote it (none at all
+    when entrypoint is MISSING), in the repo unless cwd says otherwise."""
+    records = [
+      cu(prompt, ts=T0, cwd=str(self.repo) if cwd is None else cwd, session=session),
+      ca([{"type": "text", "text": "desktop reply"}], ts=T1, cwd=str(self.repo) if cwd is None else cwd, session=session),
+    ]
+    for record in records:
+      record.pop("entrypoint")
+      record.update({} if entrypoint is MISSING else {"entrypoint": entrypoint})
+    return write_jsonl(self.claude_root / "p" / name, records)
+
+  def test_desktop_app_session_in_the_repo_refused_until_placed(self):
+    # Replicata: the Claude desktop app opens a Code session in the repo's
+    # folder, left over from the last session the human opened there,
+    # and the human types a prompt about something else. Expectata: exit
+    # 2, the error naming the session and its transcript but none of its
+    # words, nothing written. Resultata (2026.12.18-a): exit 0, the prompt
+    # on the repo's page, as four desktop sessions, none about richter,
+    # landed on richter's public page (2026-12-19).
+    self.populate()
+    transcript = self.written_by("claude-desktop")
+    err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+    self.assertIn("ds1", err)
+    self.assertIn(str(transcript), err)
+    self.assertNotIn("desktop prompt", err)
+    self.assertNotIn("desktop reply", err)
+
+  def test_session_of_any_other_app_or_of_none_refused_until_placed(self):
+    # Replicata: a session in the repo whose records name as their app
+    # Claude Code's print mode (which a program starts), a name no list
+    # holds, an empty name, a name that is no text, or no app at all.
+    # Expectata: each refused as a desktop app's session is, nothing
+    # written: nothing shows that the human opened the session in the
+    # repo's folder. Resultata (2026.12.18-a): each on the page.
+    self.populate()
+    for entrypoint in ("sdk-cli", "claude-tablet", "", 7, ["claude-vscode"], None, MISSING):
+      with self.subTest(entrypoint=entrypoint):
+        transcript = self.written_by(entrypoint)
+        err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+        self.assertIn(str(transcript), err)
+
+  def test_desktop_app_session_outside_the_repo_changes_nothing(self):
+    # Replicata: a desktop app session in another folder beside the
+    # populated stores. Expectata: the page as without it: a session
+    # outside the repo is no session of the repo's, whoever wrote it.
+    self.populate()
+    _, alone = self.generate(self.tmp / "alone.html")
+    self.written_by("claude-desktop", cwd=str(self.tmp))
+    _, page = self.generate(self.tmp / "out.html")
+    self.assertEqual(page, alone)
+
+  def test_desktop_app_session_yielding_no_prompt_refuses_nothing(self):
+    # Replicata: a desktop app session in the repo holding only replies,
+    # its prompt gone or never typed, beside the populated stores.
+    # Expectata: the page as without it: nothing of the session could
+    # reach a page, so there is nothing to place.
+    self.populate()
+    _, alone = self.generate(self.tmp / "alone.html")
+    write_jsonl(self.claude_root / "p" / "d.jsonl", [
+      ca([{"type": "text", "text": "desktop reply"}], ts=T1, cwd=str(self.repo), session="ds1", entrypoint="claude-desktop"),
+    ])
+    _, page = self.generate(self.tmp / "out.html")
+    self.assertEqual(page, alone)
+
+  def test_one_record_of_another_app_leaves_its_whole_session_unplaced(self):
+    # Replicata: a session in the repo begun in Claude Code's VS Code
+    # panel, then resumed in the desktop app, which lists the sessions
+    # of its folder, and a second prompt typed there; and the reverse.
+    # Expectata: both refused, naming the session, nothing written: once
+    # the desktop app has written to a session, its folder no longer shows
+    # where the session belongs. Resultata (2026.12.18-a): both prompts
+    # on the page.
+    self.populate()
+    for first, second in ((PANEL, "claude-desktop"), ("claude-desktop", PANEL)):
+      with self.subTest(first=first, second=second):
+        transcript = write_jsonl(self.claude_root / "p" / "d.jsonl", [
+          cu("first prompt", ts=T0, cwd=str(self.repo), session="ds1", entrypoint=first),
+          ca([{"type": "text", "text": "first reply"}], ts=T1, cwd=str(self.repo), session="ds1", entrypoint=first),
+          cu("second prompt", ts=T2, cwd=str(self.repo), session="ds1", entrypoint=second),
+          ca([{"type": "text", "text": "second reply"}], ts=T3, cwd=str(self.repo), session="ds1", entrypoint=second),
+        ])
+        err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+        self.assertIn("ds1", err)
+        self.assertIn(str(transcript), err)
+
+  def test_sessions_of_apps_that_open_the_humans_folder_placed_by_it(self):
+    # Replicata: sessions in the repo written by Claude Code's VS Code
+    # panel, which works in its window's folder, and by its terminal app,
+    # which works in the shell's directory. Expectata: both on the page,
+    # placed by their folder with no name given, as the offer dreeves took
+    # on 2026-12-19 said ("VS Code and terminal sessions would still be
+    # placed automatically").
+    self.written_by(PANEL, "v.jsonl", "vs1", "panel prompt")
+    self.written_by("cli", "t.jsonl", "ts1", "terminal prompt")
+    _, page = self.generate(self.tmp / "out.html")
+    self.assertIn("panel prompt", page)
+    self.assertIn("terminal prompt", page)
+
+  def test_named_stray_reaches_the_page_and_later_runs_keep_it(self):
+    # Replicata: a run refused for a desktop app session in the repo; the
+    # human says it belongs on this page, so the run is made again with
+    # its id after the page's path; then runs without the name, the second
+    # after the human types another prompt in that session. Expectata:
+    # the named run puts the session's prompt on the page and in the
+    # ledger; the later runs keep it and add the new prompt, its ledger
+    # rows standing for the human's word. Resultata (2026.12.18-a): a
+    # third positional refused as wrong arity.
+    self.populate()
+    transcript = self.written_by("claude-desktop")
+    out_path = self.tmp / "out.html"
+    code, _, err = self.run_cli([str(self.repo), str(out_path), "ds1"])
+    self.assertEqual(code, 0, err)
+    page = out_path.read_text(encoding="utf-8")
+    self.assertIn("desktop prompt", page)
+    self.assertIn("ds1", [row.get("session") for row in ledger_rows(self.ledger())])
+    _, again = self.generate(out_path)
+    self.assertEqual(again, page)
+    with transcript.open("a", encoding="utf-8") as fh:
+      fh.write(json.dumps(cu("later prompt", ts=T2, cwd=str(self.repo), session="ds1", entrypoint="claude-desktop")) + "\n")
+    _, later = self.generate(out_path)
+    self.assertIn("later prompt", later)
+
+  def test_names_that_place_no_waiting_stray_refused(self):
+    # Replicata: runs naming, after the page's path, the id of a VS Code
+    # session, an id no session has, a stray already on the page, or a
+    # waiting stray twice. Expectata: each refused, naming the name,
+    # nothing written: a name that places nothing is a mistake, never
+    # ignored (rule 15).
+    self.populate()
+    self.written_by("claude-desktop")
+    out_path = self.tmp / "out.html"
+    for argv in (["cs1"], ["nosuch"], ["ds1", "ds1"]):
+      with self.subTest(argv=argv):
+        err = self.refused([str(self.repo), str(out_path), *argv])
+        self.assertIn(argv[0], err)
+    code, _, err = self.run_cli([str(self.repo), str(out_path), "ds1"])
+    self.assertEqual(code, 0, err)
+    self.assertIn("ds1", self.refused([str(self.repo), str(out_path), "ds1"]))
+
+  def test_one_refusal_lists_every_waiting_stray(self):
+    # Replicata: two desktop app sessions in the repo, run with neither
+    # named, then with only one. Expectata: each run refused, the first
+    # listing both sessions with their transcripts, the second the one
+    # not named, so a single rerun can name every one.
+    self.populate()
+    first = self.written_by("claude-desktop", "d1.jsonl", "ds1", "first desktop prompt")
+    second = self.written_by("claude-desktop", "d2.jsonl", "ds2", "second desktop prompt")
+    out_path = self.tmp / "out.html"
+    err = self.refused([str(self.repo), str(out_path)])
+    for session, transcript in (("ds1", first), ("ds2", second)):
+      self.assertIn(f"{session} ({transcript})", err)
+    err = self.refused([str(self.repo), str(out_path), "ds1"])
+    self.assertIn(f"ds2 ({second})", err)
+    self.assertNotIn(f"ds1 ({first})", err)
+    code, _, err = self.run_cli([str(self.repo), str(out_path), "ds2", "ds1"])
+    self.assertEqual(code, 0, err)
+
+  def test_codex_sessions_of_apps_that_may_open_a_leftover_folder_wait_to_be_placed(self):
+    # Replicata: a Codex session in the repo begun by Codex's desktop app
+    # (originator codex_work_desktop, as all 71 on this machine are,
+    # 2026-12-19, though each in a folder of its own), by the name Codex
+    # falls back to when its client names none (codex_cli_rs, which a
+    # session a background daemon starts gets), by codex exec (a program),
+    # by an app no list holds, or naming none. Expectata: each refused
+    # until named, then on the page; sessions of Codex's VS Code panel
+    # and of its terminal app (codex-tui, the client name its terminal
+    # app gives in codex-rs/tui/src/lib.rs, 0.177.4) placed by their
+    # folder. Resultata (2026.12.18-a): every one placed by its folder.
+    rollout = self.codex_root / "sessions" / "2026" / "rollout-1.jsonl"
+    out_path = self.tmp / "out.html"
+    for originator in ("codex_vscode", "codex-tui"):
+      with self.subTest(originator=originator):
+        write_jsonl(rollout, [cxmeta(str(self.repo), originator=originator), cxuser("codex prompt", ts=T1)])
+        _, page = self.generate(out_path)
+        self.assertIn("codex prompt", page)
+        for path in (out_path, self.ledger()):
+          path.unlink()
+    for originator in ("codex_work_desktop", "codex_cli_rs", "codex_exec", "Codex Desktop", None, MISSING):
+      with self.subTest(originator=originator):
+        meta = cxmeta(str(self.repo), originator=originator)
+        if originator is MISSING:
+          del meta["payload"]["originator"]
+        write_jsonl(rollout, [meta, cxuser("codex prompt", ts=T1)])
+        err = self.refused([str(self.repo), str(out_path)])
+        self.assertIn(f"cx1 ({rollout})", err)
+        code, _, err = self.run_cli([str(self.repo), str(out_path), "cx1"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("codex prompt", out_path.read_text(encoding="utf-8"))
+        for path in (out_path, self.ledger()):
+          path.unlink()
+
+  def test_codex_rollout_naming_two_apps_waits_to_be_placed(self):
+    # Replicata: a Codex rollout in the repo holding two session_meta
+    # records of its session, the first naming Codex's desktop app and the
+    # second its VS Code panel, a prompt after each; and the reverse. A
+    # rollout can hold several: Codex 0.179.0-alpha.5.1 wrote six of one
+    # session into one rollout (2026-12-19), all copies naming one app,
+    # and Codex's recorder says later ones can be copied from a fork's
+    # history (codex-rs/rollout/src/recorder.rs, 0.177.4), so a fork made
+    # in one app of a session another app began holds both apps' names.
+    # Expectata: both refused, naming the session, then on the page with
+    # both prompts once named: once an app that may open a leftover folder
+    # has written to a session, its folder no longer shows where the
+    # session belongs. Resultata (a reader keeping only the last
+    # session_meta's app): the first placed by its folder.
+    rollout = self.codex_root / "sessions" / "2026" / "rollout-1.jsonl"
+    out_path = self.tmp / "out.html"
+    for first, second in (("codex_work_desktop", "codex_vscode"), ("codex_vscode", "codex_work_desktop")):
+      with self.subTest(first=first, second=second):
+        write_jsonl(rollout, [
+          cxmeta(str(self.repo), originator=first), cxuser("first prompt", ts=T1),
+          cxmeta(str(self.repo), originator=second), cxuser("second prompt", ts=T2),
+        ])
+        err = self.refused([str(self.repo), str(out_path)])
+        self.assertIn(f"cx1 ({rollout})", err)
+        code, _, err = self.run_cli([str(self.repo), str(out_path), "cx1"])
+        self.assertEqual(code, 0, err)
+        page = out_path.read_text(encoding="utf-8")
+        self.assertIn("first prompt", page)
+        self.assertIn("second prompt", page)
+        for path in (out_path, self.ledger()):
+          path.unlink()
+
+  def test_session_in_two_transcripts_waits_when_either_marks_it_a_stray(self):
+    # Replicata: one Codex session in two rollouts, read in turn: the
+    # first written by Codex's desktop app, the second by its VS Code
+    # panel, a prompt in each. No store shows one session in two files
+    # (2026-12-19); a stale copy of a rollout under a second root of
+    # AI_CHAT_CODEX_ROOTS would make one, and a run keeps the mark of a
+    # holding across a session's files in the same way. Expectata:
+    # refused, naming the session; once named, both prompts on the page.
+    # Resultata (a run keeping only the last file's mark): both placed by
+    # their folder.
+    sessions = self.codex_root / "sessions" / "2026"
+    write_jsonl(sessions / "rollout-1.jsonl", [cxmeta(str(self.repo), originator="codex_work_desktop"), cxuser("desktop prompt", ts=T1)])
+    write_jsonl(sessions / "rollout-2.jsonl", [cxmeta(str(self.repo), originator="codex_vscode"), cxuser("panel prompt", ts=T2)])
+    out_path = self.tmp / "out.html"
+    err = self.refused([str(self.repo), str(out_path)])
+    self.assertIn("cx1 (", err)
+    code, _, err = self.run_cli([str(self.repo), str(out_path), "cx1"])
+    self.assertEqual(code, 0, err)
+    page = out_path.read_text(encoding="utf-8")
+    self.assertIn("desktop prompt", page)
+    self.assertIn("panel prompt", page)
+
+  def test_antigravity_app_chats_wait_to_be_placed(self):
+    # Replicata: an Antigravity conversation in the repo begun in the
+    # app's Cascade client (a sealed .pb, source 1), whose workspace no
+    # survey shows to be chosen for the conversation; and one begun in
+    # the editor (a .db, source 22), in the folder of its window.
+    # Expectata: the app's refused until named, then on the page; the
+    # editor's placed by its folder. Resultata (2026.12.18-a): both
+    # placed by their workspace.
+    ws = self.repo.as_uri()
+    with open_ag_db(self.antigravity_root, "conv-db", [aguser("editor prompt", T0)], workspace=ws):
+      out, page = self.generate(self.tmp / "out.html")
+    self.assertIn("editor prompt", page)
+    conv = write_ag(self.antigravity_root, "conv-pb", agconv([aguser("app prompt", T1, workspace=ws)], cid="conv-pb"))
+    err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+    self.assertIn(f"conv-pb ({conv})", err)
+    code, _, err = self.run_cli([str(self.repo), str(self.tmp / "out.html"), "conv-pb"])
+    self.assertEqual(code, 0, err)
+    self.assertIn("app prompt", (self.tmp / "out.html").read_text(encoding="utf-8"))
+
   def test_wrong_arity_and_unknown_arguments_rejected(self):
     out = str(self.tmp / "out.html")
     self.assertEqual(self.run_cli([])[0], 2)
     self.assertEqual(self.run_cli([str(self.repo)])[0], 2)
+    # A name after OUTPUT places a stray (see check_strays). With prompts
+    # in the stores and no stray among them, only that refusal can stop
+    # the run, so the case fails if names that place nothing pass.
+    self.populate()
     self.assertEqual(self.run_cli([str(self.repo), out, "extra"])[0], 2)
     self.assertEqual(self.run_cli(["--bogus", str(self.repo), out])[0], 2)
 
@@ -8876,8 +9158,10 @@ class CliQuals(Fixture):
     self.assertEqual(code, 2)
     self.assertIn(str(self.claude_root), err)
 
-  def generate(self, out_path):
-    code, out, err = self.run_cli([str(self.repo), str(out_path)])
+  def generate(self, out_path, *placed):
+    """Run for the page out_path, naming the strays `placed` (see
+    check_strays), expecting success. Returns stdout and the page."""
+    code, out, err = self.run_cli([str(self.repo), str(out_path), *placed])
     self.assertEqual(code, 0, err)
     return out, out_path.read_text(encoding="utf-8")
 
@@ -10136,7 +10420,7 @@ class CliQuals(Fixture):
       ]),
     )
     out_path = self.tmp / "out.html"
-    out, page = self.generate(out_path)
+    out, page = self.generate(out_path, "conv-1")
     self.assertIn("Prompts: 4", out)
     for text in ("antigravity prompt", "antigravity reply", 'class="exchange antigravity"', "gemini-3-pro-high"):
       self.assertIn(text, page)
@@ -10154,7 +10438,7 @@ class CliQuals(Fixture):
       agnotify(T0, T1, T2, "early reply"),
     ]))
     out_path = self.tmp / "out.html"
-    self.generate(out_path)
+    self.generate(out_path, "conv-1")
     write_ag(self.antigravity_root, "conv-1", agconv([
       aguser(None, T0, status=5),
       agstep(82, T0, None, None, model=None, status=5),
@@ -10218,7 +10502,7 @@ class CliQuals(Fixture):
     ]))
     write_ag(self.antigravity_root, "conv-unrelated", agconv([aguser("no workspace", T0)], cid="conv-unrelated"))
     out_path = self.tmp / "out.html"
-    self.generate(out_path)
+    self.generate(out_path, "conv-1")
     cases = {
       "workspace kept, prompts emptied": agconv([
         aguser(None, T0, workspace=ws, status=5),
@@ -10249,14 +10533,16 @@ class CliQuals(Fixture):
     # refused file, and leaves the page and ledger untouched, as a refusal
     # inside any other store's reader does. Resultata: as expected
     # (2026.12.07-a); until this qual, a collect() that swallowed the
-    # Antigravity reader's refusals passed every qual.
+    # Antigravity reader's refusals passed every qual. The rerun names the
+    # refused conversation, a stray as every .pb is (see check_strays), so
+    # only the reader's refusal can stop it.
     ws = self.repo.as_uri()
     write_ag(self.antigravity_root, "conv-1", agconv([
       aguser("antigravity prompt", T0, workspace=ws),
       agnotify(T0, T1, T2, "antigravity reply"),
     ]))
     out_path = self.tmp / "out.html"
-    self.generate(out_path)
+    self.generate(out_path, "conv-1")
     cases = {
       "unseen step type": agconv([aguser("p", T1, workspace=ws), agstep(999, T1, T1, T2)], cid="conv-2"),
       "subagent's kind": agconv([aguser("p", T1, workspace=ws)], cid="conv-2", top=pbv(4, 4) + pbv(8, 16)),
@@ -10264,7 +10550,7 @@ class CliQuals(Fixture):
     for name, plain in cases.items():
       with self.subTest(name):
         path = write_ag(self.antigravity_root, "conv-2", plain)
-        self.assertIn(str(path), self.refused([str(self.repo), str(out_path)]))
+        self.assertIn(str(path), self.refused([str(self.repo), str(out_path), "conv-2"]))
 
   def test_antigravity_db_with_wal_sidecars_reaches_the_page_and_orphan_sidecars_refused(self):
     # Replicata: Antigravity stores a conversation in SQLite WAL mode
@@ -12705,6 +12991,31 @@ class CliQuals(Fixture):
     self.assertIn(f"  {first}:1 ({T0})\n", err)
     self.assertIn(f"  {second}:1 (2026-03-01T10:29:00.000Z)\n", err)
 
+  def test_stray_is_refused_from_a_saved_reading(self):
+    # Replicata: a run naming a desktop app session in the repo, which
+    # saves the readings of its transcript and of a VS Code session's;
+    # then the session's row taken out of the ledger and the page
+    # deleted, both transcripts unchanged, and a run naming nothing.
+    # Expectata: the refusal a run with no cache gives, from the saved
+    # readings alone, reading nothing anew: a reading keeps its sessions'
+    # strays. Resultata: new with the stray check.
+    self.caching()
+    self.ours()
+    write_jsonl(self.claude_root / "p" / "d.jsonl", [
+      cu("desktop prompt", ts=T2, cwd=str(self.repo), session="ds1", entrypoint="claude-desktop"),
+      ca([{"type": "text", "text": "desktop reply"}], ts=T3, cwd=str(self.repo), session="ds1", entrypoint="claude-desktop"),
+    ])
+    self.anew.clear()
+    code, _, err = self.run_cli([str(self.repo), str(self.out), "ds1"])
+    self.assertEqual(code, 0, err)
+    ledger = self.pub / f"sourcery.{LOGIN}.jsonl"
+    lines = ledger.read_text(encoding="utf-8").splitlines(keepends=True)
+    ledger.write_text("".join(line for line in lines if '"session": "ds1"' not in line), encoding="utf-8")
+    self.out.unlink()
+    code, out, err, anew = self.both()
+    self.assertEqual((code, out, anew), (2, "", []))
+    self.assertIn(f"ds1 ({self.claude_root / 'p' / 'd.jsonl'})", err)
+
   def test_cache_is_one_file_a_page_outside_the_pages_folder(self):
     # Replicata: runs for two pages of one repo, in two folders, with no
     # cache folder yet. Expectata: each page's folder holds its page and
@@ -13194,7 +13505,7 @@ class CliQuals(Fixture):
       said.add(done.stdout)
     self.assertEqual(len(said), 1)
     reading, slot = json.loads(said.pop())
-    self.assertEqual([session for session, _ in reading["seen"]], [f"session-{n}" for n in range(6)])
+    self.assertEqual([session for session, _, _ in reading["seen"]], [f"session-{n}" for n in range(6)])
     self.assertEqual(len(reading["exchanges"]), 6)
     self.assertEqual(slot, ace.audit_slot(path))
 
@@ -13243,7 +13554,7 @@ class CliQuals(Fixture):
     self.assertEqual((self.collected(), self.anew), ([], ["rollout-1.jsonl", "rollout-2.jsonl"]))
     self.elsewhere.rmdir()
     self.elsewhere.symlink_to(self.repo)
-    self.assertEqual(self.collected(), [("Codex", "cx1", one, False), ("Codex", "cx2", two, False)])
+    self.assertEqual(self.collected(), [("Codex", "cx1", one, False, False), ("Codex", "cx2", two, False, False)])
 
   def moving_rollout(self, *records):
     """A rollout of a session begun in the repo whose turn was in the

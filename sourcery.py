@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.18-a"
+VERSION = "2026.12.19-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -202,6 +202,9 @@ class Options:
   repo: Path
   output: Path
   open_after: bool
+  # The ids named after OUTPUT: the strays the human puts on this page in
+  # this run (see check_strays).
+  placed: tuple[str, ...]
 
 
 # ------------------------------------------------------------------- plumbing
@@ -218,7 +221,21 @@ Arguments:
   --open         Open the generated HTML in the browser.
   -h, --help      This help text.
   --version       Show version.
-
+""" + (
+    # TODO: Says that sourcery may also be given, after the output path,
+    # the ids of sessions to put on this page: each a session whose
+    # folder does not show which page it belongs on, since the app that
+    # wrote it may open a session in a folder left over from another
+    # session (the Claude desktop app's Code tab does). A run that finds
+    # such a session among the repo's refuses until every one it finds is
+    # named so, and later runs keep each.
+    "\n  python3 sourcery.py REPODIR OUTPUT.html SESSION... [--open]\n"
+    "  SESSION         Sessio huic paginae adscribenda, cuius directorium non ostendit ad quam paginam\n"
+    "                  pertineat: applicatio quae eam scripsit sessionem in directorio ab alia sessione\n"
+    "                  relicto aperire potest (ut applicatio Claude desktop facit). Cursus qui tales\n"
+    "                  sessiones huius incepti invenit eas recusat donec omnes ita nominentur; cursus\n"
+    "                  sequentes eas servant.\n"
+  ) + f"""
 Environment variables (separated by {os.pathsep!r}) for nonstandard transcript locations:
   AI_CHAT_CLAUDE_ROOTS
   AI_CHAT_CODEX_ROOTS
@@ -255,13 +272,14 @@ def parse_args(argv: Sequence[str]) -> Options:
         raise UserError(f"{LATIN_PREFIX}\n" f"Argumentum ignotum: {token}\n\n{help_text()}")
       case _:
         positionals.append(token)
-  if len(positionals) != 2:
+  if len(positionals) < 2:
     raise UserError(f"{help_text()}")
-  repo, output = positionals
+  repo, output, *placed = positionals
   return Options(
     repo=Path(repo).expanduser(),
     output=Path(output).expanduser(),
     open_after="--open" in flags,
+    placed=tuple(placed),
   )
 
 
@@ -1454,19 +1472,38 @@ def claude_record_known(record: Mapping[str, Any]) -> bool:
       return False
 
 
+# The apps whose Claude Code sessions are placed by their folder, as each
+# record names the app that wrote it (`entrypoint`): Claude Code's VS Code
+# panel, which works in the folder of the window it is open in, and its
+# terminal app (`cli`: by the cli.js of Claude Code 2.0.0, a session not
+# in print mode whose output is a terminal), which works in the shell's
+# directory. The human opened either in that folder. The desktop app's
+# Code tab opens each session in the last folder picked there, whatever
+# the session is about: from 2026-07 every one opened in ~/lab/richter,
+# and four, none about richter, landed on its public page (2026-12-19).
+# Every record naming a cwd names its app (every transcript on the
+# machine, 2026-12-19): claude-vscode, or claude-desktop in those four.
+# A tuple, so that a value of any type is compared, not hashed.
+CLAUDE_FOLDER_ENTRYPOINTS = ("claude-vscode", "cli")
+
+
 def claude_exchanges(
   path: Path,
   repo: Path,
   session_file: Callable[[str, Path, int, Any], None] = lambda session, path, line_number, timestamp: None,
-  session_seen: Callable[[str, bool], None] = lambda session, held: None,
+  session_seen: Callable[[str, bool, bool], None] = lambda session, held, stray: None,
   queried: Callable[[str, bool], None] = lambda value, answer: None,
 ) -> tuple[list[Exchange], set[Holding]]:
   threads: dict[str, list[Message]] = {}
   holdings: set[Holding] = set()
-  # Sessions holding a record read for the repo, and those of them holding
-  # a holding: what session_seen hears, once per session, at the end.
+  # Sessions holding a record read for the repo, those of them holding a
+  # holding, and the strays among them (see check_strays): a session
+  # holding a record read for the repo that names another app than those
+  # of CLAUDE_FOLDER_ENTRYPOINTS, or none. What session_seen hears, once
+  # per session, at the end.
   sessions_read: set[str] = set()
   sessions_held: set[str] = set()
+  strays: set[str] = set()
 
   def hold(session: str, timestamp: dt.datetime) -> None:
     holdings.add(("Claude Code", timestamp))
@@ -1704,6 +1741,8 @@ def claude_exchanges(
       arrived.update(names)
       continue
     sessions_read.add(session)
+    if record.get("entrypoint") not in CLAUDE_FOLDER_ENTRYPOINTS:
+      strays.add(session)
     if not first_inside:
       # Says a record was delivered again with its cwd inside
       # this project after its first delivery, in the same file and
@@ -1941,7 +1980,7 @@ def claude_exchanges(
       "claude_exchanges renovandum est."
     )
   for session in sessions_read:
-    session_seen(session, session in sessions_held)
+    session_seen(session, session in sessions_held, session in strays)
   return [
     dataclasses.replace(exchange, title=titles.get(session, ""))
     for session, messages, tail in [
@@ -2610,14 +2649,31 @@ def codex_payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
       return {}
 
 
+# The apps whose Codex sessions are placed by their folder, as a session's
+# session_meta names the app that began it (`originator`): Codex's VS Code
+# panel, which works in the folder of its window, and its terminal app,
+# which works in the shell's directory and names itself codex-tui
+# (`client_name` in codex-rs/tui/src/lib.rs, 0.177.4; the app server makes
+# a client's name its originator). Its desktop app (codex_work_desktop)
+# begins each conversation in a folder of its own under ~/Documents/Codex
+# on this machine (all 71, 2026-12-19), but nothing shows how it chooses
+# one; codex_cli_rs is only the name Codex falls back to when no client
+# gives one, as for a session a background daemon starts (DEFAULT_ORIGINATOR
+# and NON_ORIGINATING_CLIENT_NAMES in codex-rs). A session naming another
+# app, or none, is a stray (see check_strays). A tuple, as
+# CLAUDE_FOLDER_ENTRYPOINTS is.
+CODEX_FOLDER_ORIGINATORS = ("codex_vscode", "codex-tui")
+
+
 def codex_exchanges(
-  path: Path, repo: Path, session_seen: Callable[[str, bool], None] = lambda session, held: None,
+  path: Path, repo: Path, session_seen: Callable[[str, bool, bool], None] = lambda session, held, stray: None,
   queried: Callable[[str, bool], None] = lambda value, answer: None,
 ) -> tuple[list[Exchange], set[Holding]]:
   session = path.stem
   holdings: set[Holding] = set()
   cwd: Any = ""
   attributed = False  # whether the session's cwd was ever the repo's: session_seen hears of it then
+  stray = False  # whether a session_meta names an app not in CODEX_FOLDER_ORIGINATORS, or none
   model = ""
   effort = ""
   messages: list[Message] = []
@@ -2679,6 +2735,7 @@ def codex_exchanges(
         session = str(payload.get("id") or session)
         cwd = payload.get("cwd") or cwd
         attributed = attributed or under_dir(cwd, repo, path, queried)
+        stray = stray or payload.get("originator") not in CODEX_FOLDER_ORIGINATORS
       case "turn_context":
         cwd = payload.get("cwd") or cwd
         attributed = attributed or under_dir(cwd, repo, path, queried)
@@ -2760,7 +2817,7 @@ def codex_exchanges(
         f"Nuntius quem exemplar ut ab homine accepit nullam rogationem in sessione habet: {path}:{unheard[0]}\n"
         "Fortasse verba hominis in forma quam sourcery non legit; codex_exchanges renovandum est."
       )
-    session_seen(session, holdings != set())
+    session_seen(session, holdings != set(), stray)
   return paired("Codex", session, messages, path, (pending, *tally)), holdings
 
 
@@ -3452,6 +3509,12 @@ ANTIGRAVITY_DB_TABLES = frozenset({
 # from a conversation keeps that conversation's kind, so its metadata tells
 # it apart (ANTIGRAVITY_META_FIELDS).
 ANTIGRAVITY_TRAJECTORIES = {".db": frozenset({(4, 22)}), ".pb": frozenset({(4, 1)})}
+# The files whose Antigravity conversations are placed by their workspace:
+# a .db, which ANTIGRAVITY_TRAJECTORIES holds to a conversation begun in
+# the editor, in the folder of its window. A .pb holds one begun in the
+# app's Cascade client, and nothing shows how that client chooses its
+# workspace, so a .pb conversation is a stray (see check_strays).
+ANTIGRAVITY_FOLDER_SUFFIXES = (".db",)
 # Tables the .db stores show only empty: a conversation's references to a
 # parent conversation, and battle mode's record of the child conversations
 # that ran its prompt again under other models, which repeat the human's
@@ -5288,11 +5351,11 @@ def audit_slot(path: Path) -> int:
 def read_anew(
   path: Path,
   read: Callable[
-    [Callable[[str, Path, int, Any], None], Callable[[str, bool], None], Callable[[str, bool], None]],
+    [Callable[[str, Path, int, Any], None], Callable[[str, bool, bool], None], Callable[[str, bool], None]],
     tuple[list[Exchange], set[Holding]],
   ],
   session_file: Callable[[str, Path, int, Any], None],
-  session_seen: Callable[[str, bool], None],
+  session_seen: Callable[[str, bool, bool], None],
 ) -> dict[str, Any]:
   """The reading of the transcript at path, its stamp aside, as `read`
   reads it now. `read` is given what a reader reports through: collect's
@@ -5300,7 +5363,7 @@ def read_anew(
   no cache, and the collector of path questions."""
   queried: dict[str, bool] = {}
   registered: dict[str, tuple[int, Any]] = {}
-  seen: list[tuple[str, bool]] = []
+  seen: list[tuple[str, bool, bool]] = []
 
   def file(session: str, where: Path, line_number: int, timestamp: Any) -> None:
     # Only a session's first registration from a file can be refused (see
@@ -5308,9 +5371,9 @@ def read_anew(
     registered.setdefault(session, (line_number, timestamp))
     session_file(session, where, line_number, timestamp)
 
-  def report(session: str, held: bool) -> None:
-    seen.append((session, held))
-    session_seen(session, held)
+  def report(session: str, held: bool, stray: bool) -> None:
+    seen.append((session, held, stray))
+    session_seen(session, held, stray)
 
   exchanges, holdings = read(file, report, queried.__setitem__)
   # Through JSON and back, so that a reading read anew equals itself as a
@@ -5382,13 +5445,15 @@ def read_cache(path: Path, key: str) -> tuple[Mapping[str, Any], int]:
 
 
 def collect(
-  repo: Path, roots: Roots, seen: Callable[[str, str, Path, bool], None] = lambda provider, session, path, held: None,
+  repo: Path, roots: Roots,
+  seen: Callable[[str, str, Path, bool, bool], None] = lambda provider, session, path, held, stray: None,
   cache: Cache = NO_CACHE, keep: Callable[[Path, dict[str, Any]], None] = lambda path, reading: None,
 ) -> tuple[list[Exchange], set[Holding]]:
   """Every exchange the stores hold for the repo, unwoven, with the
   holdings: every prompt record they still hold, kept or dropped. `seen`
   hears of every session the stores hold for the repo, with its agent and
-  file and whether it holds any holding. `cache` holds the readings that
+  file, whether it holds any holding, and whether it is a stray (see
+  check_strays). `cache` holds the readings that
   may be reused, and `keep` hears every reading worth saving (see
   "reading")."""
   exchanges: list[Exchange] = []
@@ -5435,7 +5500,7 @@ def collect(
     path: Path,
     read: Callable[..., tuple[list[Exchange], set[Holding]]],
     session_file: Callable[[str, Path, int, Any], None],
-    session_seen: Callable[[str, bool], None],
+    session_seen: Callable[[str, bool, bool], None],
   ) -> None:
     """Gather what the transcript at path holds, from its reading: the
     saved one while it may be reused and this run does not audit it, else
@@ -5452,8 +5517,8 @@ def collect(
       reading = saved
       for session, line_number, timestamp in reading["registered"]:
         session_file(session, path, line_number, timestamp)
-      for session, was_held in reading["seen"]:
-        session_seen(session, was_held)
+      for session, was_held, stray in reading["seen"]:
+        session_seen(session, was_held, stray)
     else:
       reading = {"stamp": stamp, **read_anew(path, read, session_file, session_seen)}
       if reusable and stamp_of(path) == stamp and reading != saved:
@@ -5488,7 +5553,7 @@ def collect(
             path,
             lambda file, report, queried: claude_exchanges(path, repo, file, report, queried),
             session_file,
-            lambda session, held: seen("Claude Code", session, path, held),
+            lambda session, held, stray: seen("Claude Code", session, path, held, stray),
           )
   for root in roots.codex:
     if require_dir(root):
@@ -5501,8 +5566,10 @@ def collect(
               path,
               lambda file, report, queried: codex_exchanges(path, repo, report, queried),
               lambda session, where, line_number, timestamp: None,
-              lambda session, held: seen("Codex", session, path, held),
+              lambda session, held, stray: seen("Codex", session, path, held, stray),
             )
+  # A Copilot Chat session is no stray (see check_strays): it is the chat
+  # of the VS Code window whose folder places it.
   for root in roots.vscode:
     storage_root = root / "workspaceStorage"
     if not require_dir(root) or not storage_root.is_dir():
@@ -5516,7 +5583,7 @@ def collect(
         if not (path.is_file() and path.suffix in {".json", ".jsonl"}):
           raise unread_file(path, "Copilot Chat", ".json, .jsonl")
         gather(vscode_exchanges(
-          path, workspace, repo, lambda session, held: seen("Copilot Chat", session, path, held)
+          path, workspace, repo, lambda session, held: seen("Copilot Chat", session, path, held, False)
         ))
   for root in roots.antigravity:
     conversations = root / "conversations"
@@ -5530,14 +5597,17 @@ def collect(
         raise unread_file(path, "Antigravity", ".pb, .db")
       key = antigravity_key() if path.suffix == ".pb" else None
       gather(antigravity_exchanges(
-        path, repo, key, lambda session, held: seen("Antigravity", session, path, held)
+        path, repo, key,
+        lambda session, held: seen("Antigravity", session, path, held, path.suffix not in ANTIGRAVITY_FOLDER_SUFFIXES),
       ))
   # Codebuff keeps a project's chats under the name of the directory it ran
-  # in, so only the folder of the repo's name is opened.
+  # in, so only the folder of the repo's name is opened. A chat is no stray
+  # (see check_strays): Codebuff runs in a terminal, in the shell's
+  # directory.
   for root in roots.codebuff:
     if require_dir(root):
       for chat in codebuff_chats(root, repo):
-        gather(codebuff_exchanges(chat, repo, lambda session, held: seen("Codebuff", session, chat, held)))
+        gather(codebuff_exchanges(chat, repo, lambda session, held: seen("Codebuff", session, chat, held, False)))
   return exchanges, holdings
 
 
@@ -7188,21 +7258,21 @@ def check_ledgers(
 # first with no reply, say). Exactly identical rows are no two readings:
 # weave collapses them before this check.
 def check_sessions(
-  rows: Iterable[Exchange], sessions: Mapping[tuple[str, str], tuple[Path, bool]], ledger: Path
+  rows: Iterable[Exchange], sessions: Mapping[tuple[str, str], tuple[Path, bool, bool]], ledger: Path
 ) -> None:
   """Refuse when a session the stores still hold for the repo yields no
   prompt at all, though the runner's ledger holds prompts read from it.
-  `sessions` maps each such session, by agent and session id, to its file
-  and whether it holds any holding. The session kept its place, so its
+  `sessions` maps each such session, by agent and session id, to its file,
+  whether it holds any holding, and whether it is a stray. The session kept its place, so its
   prompts did not leave with a pruned file: most likely the store began to
   record them in a form sourcery does not read, as when Codex rewrote its
   rollouts and their prompts went unread in silence for weeks. A session
   still yielding some of its prompts (a store restored from an older
   backup) passes, its other prompts kept from the ledger."""
-  emptied = [row for row in rows if not sessions.get((row.provider, row.session), (ledger, True))[1]]
+  emptied = [row for row in rows if not sessions.get((row.provider, row.session), (ledger, True, False))[1]]
   if emptied:
     first = min(emptied, key=chronology)
-    path, _ = sessions[(first.provider, first.session)]
+    path = sessions[(first.provider, first.session)][0]
     count = sum((row.provider, row.session) == (first.provider, first.session) for row in emptied)
     # Says this session of the named agent is still in the
     # transcript store, in the file named, but yields no prompt any more,
@@ -7220,6 +7290,80 @@ def check_sessions(
       "Forma transcripti mutata videtur; sourcery renovandum est. Si rogationes in ipsa machina "
       "agentis consulto deletae sunt, lineas earum e tabula dele. Deinde iterum curre.\n"
       "Nihil scriptum est."
+    )
+
+
+# A "stray" is a session read for the repo whose folder does not show which
+# page it belongs on: a record of it (for Claude Code, one read for the
+# repo) names an app that may open a session in a folder left over from
+# another session, as the Claude desktop app does, or names no app (see
+# CLAUDE_FOLDER_ENTRYPOINTS, CODEX_FOLDER_ORIGINATORS,
+# ANTIGRAVITY_FOLDER_SUFFIXES; Copilot Chat and Codebuff sessions are never
+# strays). Only the human can say which page a stray belongs on, so a run
+# takes a stray's prompts only when the human has: the runner's ledger
+# holds a prompt of it, or the run names it (see parse_args). A stray is
+# "waiting" when the stores hold prompts of it for the repo and the
+# runner's ledger holds none.
+def check_strays(
+  rows: Iterable[Exchange], sessions: Mapping[tuple[str, str], tuple[Path, bool, bool]],
+  ledger: Iterable[Exchange], named: Sequence[str],
+) -> None:
+  """Refuse, before anything is written, unless the run names exactly the
+  waiting strays, each once: `rows` are the prompts read from the stores,
+  `ledger` the runner's ledger's, `named` the ids the run names, and
+  `sessions` check_sessions'."""
+  kept = {(row.provider, row.session) for row in ledger}
+  waiting: dict[tuple[str, str], list[Exchange]] = {}
+  for row in sorted(rows, key=chronology):
+    if sessions[(row.provider, row.session)][2] and (row.provider, row.session) not in kept:
+      waiting.setdefault((row.provider, row.session), []).append(row)
+  ids = [session for _, session in waiting]
+  if sorted(named) != sorted(ids):
+    unnamed = {key: held for key, held in waiting.items() if key[1] not in named}
+    idle = [name for index, name in enumerate(named) if name not in ids or name in named[:index]]
+    # Says how many waiting strays this run does not name, listing
+    # each by agent, id and transcript with how many prompts of this
+    # project it holds and when the first was typed; then how many
+    # names the run gives that name no waiting stray, or repeat one,
+    # listing each. A stray is a session of this project whose folder
+    # does not show which page it belongs on: the app that wrote it,
+    # wholly or partly, may open a session in a folder left over from
+    # another session (as the Claude desktop app does), or it names no
+    # app. The human decides which page each belongs on, if any, not
+    # whoever runs sourcery for them. A stray belonging on this page:
+    # rerun naming its id after the page's path; every stray listed must
+    # be named in that one run, each once, and nothing else. A stray
+    # belonging on another page or on none: once its session has ended
+    # and the app that wrote it is closed, move its transcript, and the
+    # folder of the same name beside it if there is one, out of the
+    # transcript store, after which the agent's app will likely no longer
+    # open it; to keep its prompts for another page, first run sourcery
+    # for this project on a copy of this page and its ledgers, naming the
+    # session, and append the session's lines from the copy's ledger to
+    # the other page's ledger. Then rerun. Nothing written.
+    raise UserError(
+      f"{LATIN_PREFIX}\n"
+      f"Sessiones vagae quas hic cursus non nominat: {len(unnamed)}"
+      + "".join(
+        f"\n  {provider} {session} ({sessions[(provider, session)][0]}): {len(held)} rogationes, "
+        f"prima {held[0].timestamp.isoformat()}"
+        for (provider, session), held in unnamed.items()
+      )
+      + f"\nNomina data quae nullam sessionem vagam expectantem nominant, vel iterata: {len(idle)}"
+      + "".join(f"\n  {name}" for name in idle)
+      + "\nSessio vaga est sessio huius incepti cuius directorium non ostendit ad quam paginam pertineat: "
+      "applicatio quae eam (totam vel partim) scripsit sessionem in directorio ab alia sessione relicto "
+      "aperire potest (ut applicatio Claude desktop facit), vel nullam applicationem nominat.\n"
+      "Homo decernit ad quam paginam quaeque pertineat, si ad ullam, non qui sourcery pro eo currit.\n"
+      "Sessio vaga quae ad hanc paginam pertinet: iterum curre, id eius post viam paginae addito. Omnes "
+      "sessiones supra enumeratae in illo uno cursu nominandae sunt, quaeque semel, nec aliud.\n"
+      "Sessio vaga quae ad aliam paginam vel ad nullam pertinet: sessione finita applicationeque quae eam "
+      "scripsit clausa, transcriptum eius (et directorium eiusdem nominis iuxta id, si est) e reposito "
+      "transcriptorum alio move; postea applicatio agentis eam fortasse non iam aperiet. Ut rogationes eius "
+      "alii paginae serves, prius curre sourcery "
+      "pro hoc incepto in exemplari huius paginae tabularumque eius, sessione nominata, et lineas sessionis "
+      "ex tabula exemplaris tabulae illius paginae appone.\n"
+      "Deinde iterum curre.\nNihil scriptum est."
     )
 
 
@@ -7311,11 +7455,13 @@ def run(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None)
     roots = discover_roots(environment)
     login = github_login()
     # Each session the stores hold for the repo, by agent and id: its
-    # file, and whether it holds any holding (see check_sessions).
-    sessions: dict[tuple[str, str], tuple[Path, bool]] = {}
+    # file, whether it holds any holding (see check_sessions), and whether
+    # it is a stray (see check_strays).
+    sessions: dict[tuple[str, str], tuple[Path, bool, bool]] = {}
 
-    def seen(provider: str, session: str, path: Path, held: bool) -> None:
-      sessions[(provider, session)] = (path, sessions.get((provider, session), (path, False))[1] or held)
+    def seen(provider: str, session: str, path: Path, held: bool, stray: bool) -> None:
+      _, was_held, was_stray = sessions.get((provider, session), (path, False, False))
+      sessions[(provider, session)] = (path, was_held or held, was_stray or stray)
 
     # The page's cache of readings: read before the stores are, and saved
     # after the page is written, so a run that writes no page saves no
@@ -7340,6 +7486,7 @@ def run(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None)
     # run: then it holds nothing.
     old = ledgers.get(login, [])
     check_sessions(old, sessions, ledger_path(options.output, login))
+    check_strays(fresh, sessions, old, options.placed)
     kept = [exchange for exchange in old if holding(exchange) not in holdings]
     mine = weave(fresh + kept)
     ledgers = dict(sorted({**ledgers, login: mine}.items()))
