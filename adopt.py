@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3.14
 """Adopt a page sourcery 5 wrote into a sourcery 6 ledger.
 
 Sourcery 5 kept its memory of the dialog in the page itself: its
@@ -11,7 +11,7 @@ page anew from every ledger beside it, as sourcery 6 would, so sourcery 6
 runs on from there.
 
 Usage:
-    python3 adopt.py REPODIR PAGE.html OUTPUT.html LOGIN
+    python3.14 adopt.py REPODIR PAGE.html OUTPUT.html LOGIN
 
 PAGE.html is the page sourcery 5 wrote. OUTPUT.html is the page sourcery 6
 writes, usually PAGE.html itself; the ledger is sourcery.LOGIN.jsonl beside
@@ -54,28 +54,21 @@ SNAPSHOT = re.compile(re.escape(SNAPSHOT_OPEN) + r"\n(.*?)\n</script>", re.DOTAL
 # What a snapshot must look like: each key's JSON type.
 SNAPSHOT_SHAPE = {"sourcery": "str", "repo": "str", "exchanges": "list"}
 
-# TODO: The usage text: adopt.py takes the project directory, the page
+# The usage text: adopt.py takes the project directory, the page
 # sourcery 5 wrote, the output page sourcery 6 is to write (usually that
 # same page), beside which the ledger is kept, and the GitHub login of the
 # human whose prompts the page shows.
 USAGE = (
   "Usus:\n"
-  "  python3 adopt.py REPODIR PAGE.html OUTPUT.html LOGIN\n\n"
+  "  python3.14 adopt.py REPODIR PAGE.html OUTPUT.html LOGIN\n\n"
   "PAGE.html    pagina a sourcery 5 scripta, memoriam (snapshot) ferens\n"
   "OUTPUT.html  pagina a sourcery 6 scribenda, plerumque eadem; tabula iuxta eam servatur\n"
   "LOGIN        nomen GitHub hominis cuius rogationes pagina ostendit"
 )
-
-
-def adopted_login(text: str) -> str:
-  """The login text names, lowercased, as sourcery lowercases the login gh
-  reports; anything that is no GitHub login is refused."""
-  if not sourcery.GITHUB_LOGIN.fullmatch(text):
-    # Says the login given is no GitHub login (letters, digits,
-    # and single hyphens, 1 to 39 characters, no hyphen at either end),
-    # quoting it, then the usage text.
-    raise UserError(f"{LATIN_PREFIX}\n" f"Nomen GitHub invalidum: {text!r}\n\n{USAGE}")
-  return text.lower()
+# The advice on two readings of one prompt. Says to delete the stale
+# reading's line, a ledger's line as cited, or, for a reading cited by the
+# page, its line in the page's snapshot, then rerun.
+TWO_ADOPTED = "Lineam obsoletam dele (tabulae, aut memoriae paginae), deinde iterum curre."
 
 
 def snapshot(page: Path, repo: Path) -> list[Exchange]:
@@ -106,18 +99,20 @@ def snapshot(page: Path, repo: Path) -> list[Exchange]:
     data = sourcery.json_object(found[0])
     shape = {key: type(value).__name__ for key, value in data.items()}
     if shape != SNAPSHOT_SHAPE:
+      # Gives the snapshot's fields and their types beside those sourcery 5
+      # wrote.
       raise ValueError(f"{shape} != {SNAPSHOT_SHAPE}")
     # A snapshot's rows are in ledger format 1's shape: sourcery 5 knew
     # no titles.
     exchanges = [sourcery.thaw(frozen, page, sourcery.ROW_SHAPES[1]) for frozen in data["exchanges"]]
-  except (ValueError, TypeError, UserError) as exc:
+  except (ValueError, TypeError) as exc:
     # Says the page's snapshot is malformed, gives the reason, and
     # that nothing was written.
     raise UserError(
       f"{LATIN_PREFIX}\n"
       f"Memoria paginae corrupta est: {page}\n{exc}\nNihil scriptum est."
     ) from exc
-  if data["repo"] != repo.name:
+  if sourcery.composed(data["repo"]) != sourcery.composed(repo.name):
     # Says the page's snapshot belongs to another project, naming
     # both, and nothing was written. A snapshot names its project by the
     # name of the directory sourcery ran in: if this checkout's
@@ -133,18 +128,18 @@ def snapshot(page: Path, repo: Path) -> list[Exchange]:
   return exchanges
 
 
-def run(argv: Sequence[str] | None = None) -> int:
-  args = list(sys.argv[1:] if argv is None else argv)
+def run(args: Sequence[str]) -> int:
   try:
-    if len(args) != 4:
+    if len(args) != 4 or "" in args[:3]:
       # The usage text (see USAGE), shown when adopt.py is not
-      # given exactly four arguments.
+      # given exactly four arguments, or a path among them is empty.
       raise UserError(f"{LATIN_PREFIX}\n{USAGE}")
     repo = sourcery.canonical_repo(Path(args[0]).expanduser())
     remote = sourcery.repo_remote(repo)
     project = sourcery.project_name(repo, remote)
     page, output = Path(args[1]).expanduser(), Path(args[2]).expanduser()
-    login = adopted_login(args[3])
+    sourcery.output_target(output)
+    login = sourcery.named_login(args[3], USAGE)
     rows = snapshot(page, repo)
     # The output page is replaced below, so every row it shows must
     # survive: PAGE.html's rows are the snapshot adopted here, and any
@@ -181,20 +176,10 @@ def run(argv: Sequence[str] | None = None) -> int:
     # Two readings of one prompt are refused as sourcery refuses them,
     # among the rows adoption would write and render. A row the page
     # gave has no ledger line yet, so it is cited by the page.
-    # Says to delete the stale reading's line, a ledger's line as
-    # cited, or, for a reading cited by the page, its line in the page's
-    # snapshot, then rerun.
     sourcery.check_readings(
-      ledgers,
-      {**citations, **{exchange: str(exchange.source) for exchange in added}},
-      "Lineam obsoletam dele (tabulae, aut memoriae paginae), deinde iterum curre.",
+      ledgers, {**citations, **{exchange: str(exchange.source) for exchange in added}}, TWO_ADOPTED
     )
-    # The page is rendered before anything is written, so a refusal found
-    # while rendering it writes nothing.
-    rendered = sourcery.renderer(output)(repo, ledgers, remote)
-    ledger = sourcery.ledger_path(output, login)
-    sourcery.write_output(ledger, sourcery.ledger_text(project, ledgers[login]))
-    sourcery.write_output(output, rendered)
+    ledger = sourcery.write_ledger_and_page(repo, remote, project, output, login, ledgers)
     # TODO: Reports success: each path written (the ledger, then the
     # page); the human the adopted page's prompts are now credited to,
     # by display name and login, so a wrong login shows at once; how
@@ -214,9 +199,5 @@ def run(argv: Sequence[str] | None = None) -> int:
     return 2
 
 
-def main() -> int:
-  return run()
-
-
 if __name__ == "__main__":
-  raise SystemExit(main())
+  raise SystemExit(run(sys.argv[1:]))

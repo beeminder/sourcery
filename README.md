@@ -19,21 +19,20 @@ See how this tool itself came to life at
 
 ## Multiple Humans
 
-It should work now with any number of humans talking to any number of coding agents.
-Run sourcery.py and it saves all your transcripts into a JSON file for you, named with your username, and merges it into a master sourcery.html which has everyone's transcripts.
+This works with any number of humans talking to any number of coding agents.
+Running sourcery.py saves all your transcripts into a JSON file for you, named with your username, and merges it into a master sourcery.html which has everyone's transcripts.
 
 ## Up Next
 
-* [DIR] Fail right away with the "no such directory" error rather than do all the work first.
-* [DEF] Maybe the second command line argument could default to "sourcery.html" since that's the established convention now.
-* [LTX] Let's display math properly with katex or mathjax or whatever.
-* [CON] One of the mockups Claude showed had a summary of contributions from each human. Let's get that implemented.
-* [FAV] Better favicon. A wizard hat or magic wand or something. Or that overlaid on some ones and zeros, as in source code.
-* [WHO] Check what happens if you don't have gh installed, which it might need for getting your GitHub username. Maybe fall back to `whoami`?
+- [DIR] Fail right away with the "no such directory" error rather than do all the work first.
+- [DEF] Maybe the second command line argument could default to "sourcery.html" since that's the established convention now.
+- [LTX] Let's display math properly with katex or mathjax or whatever.
+- [CON] One of the mockups Claude showed had a summary of contributions from each human. Let's get that implemented.
+- [FAV] Better favicon. A wizard hat or magic wand or something. Or that overlaid on some ones and zeros, as in source code.
+- [WHO] Check what happens if you don't have gh installed, which it might need for getting your GitHub username. Maybe fall back to `whoami`? Any other problems people who aren't dreev might have when trying to run this for the first time?
 
-- [ABC] This is a test bullet
-- [DEF] This is another test bullet
-- [GHI] One more
+- [TOK] We currently have "thought for" and "wall-clock time". Can we get token count as well?
+
 
 ## Other name ideas and scratch notes
 

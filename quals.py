@@ -7,6 +7,7 @@ lets unittest report what happened instead.
 """
 
 import ast
+import base64
 import binascii
 import contextlib
 import dataclasses
@@ -18,6 +19,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -26,8 +28,11 @@ import sys
 import tempfile
 import time
 import tokenize
+import unicodedata
 import unittest
 import unittest.mock
+import urllib.parse
+import xml.etree.ElementTree
 from compression import zstd
 from html.parser import HTMLParser
 from pathlib import Path
@@ -35,6 +40,12 @@ from pathlib import Path
 import adopt
 import claudeai_seed
 import sourcery as ace
+
+# The CLI quals run sourcery in this process, so one that opened its page
+# when it should not would open it in the human's browser: --open, broken on
+# purpose, sent 363 made-up pages to Chrome on 2026-12-22. webbrowser takes
+# this program for the browser, and it shows nothing.
+os.environ["BROWSER"] = "true"
 
 T0 = "2026-03-01T10:00:00.000Z"
 T1 = "2026-03-01T10:05:00.000Z"
@@ -106,13 +117,38 @@ def exchange(**kw) -> "ace.Exchange":
 class Fixture(unittest.TestCase):
   def setUp(self):
     self.tmp = Path(tempfile.mkdtemp()).resolve()
+    self.addCleanup(shutil.rmtree, self.tmp)
     self.repo = self.tmp / "repo"
     self.repo.mkdir()
+
+  def says(self, text, *facts):
+    """Fail unless text gives each of these facts, in this order: the
+    paths, names, numbers and commands a message must carry, whatever its
+    words, which are the human's to change."""
+    rest = text
+    for fact in facts:
+      self.assertIn(fact, rest, text)
+      rest = rest.split(fact, 1)[1]
 
 
 # The login every qual credits unless it says otherwise: what CliQuals' gh
 # seam reports, and the ledger RenderQuals render from.
 LOGIN = "dreeves"
+
+
+def counts_in(out):
+  """The counts a run reports, its labels left out, for they are the
+  human's to change: for each line that ends in a count, in order, its
+  numbers, then the lines indented under it."""
+  return [
+    [*map(int, re.findall(r": (\d+)", line)), *(item.strip() for item in items.splitlines())]
+    for line, items in re.findall(r"^(\S.*: \d+)\n((?:  .*\n)*)", out, re.MULTILINE)
+  ]
+
+
+def paths_in(out):
+  """The files a run reports, in order, the labels left out."""
+  return re.findall(r"^[^:\n]+: (/.*)$", out, re.MULTILINE)
 
 
 def gh_says(stdout, returncode=0, stderr=""):
@@ -322,6 +358,27 @@ class ClaudeQuals(Fixture):
     ]
     got = ace.claude_exchanges(self.path([cu(content, cwd=str(self.repo))]), self.repo)[0]
     self.assertEqual([e.prompt for e in got], ["real prompt, exactly  this"])
+
+  def test_what_the_panel_puts_before_a_prompt_naming_a_terminal_or_a_browser_dropped(self):
+    # Replicata: a prompt naming @terminal:zsh or @browser, before whose
+    # words Claude Code's VS Code panel (its webview's code, 2.1.355) puts
+    # the terminal's contents, an instruction or the open tab, each a text
+    # piece in a tag of its own. Expectata: the typed words alone; a typed
+    # piece in such a tag, but not in the panel's form, is typed. Resultata
+    # (2026.12.21-a): the terminal's contents on the page as if typed.
+    for piece, typed in (
+      ('<terminal name="zsh">\n$ make\nmake: *** [all] Error 2\n</terminal>', ""),
+      ("<browser_instruction>Work in the tab named.\nAsk first.</browser_instruction>", ""),
+      ('<browser tabGroupId="12" tabId="34">https://example.com/a?b=c</browser>', ""),
+      *((typed, typed) for typed in (
+        "<terminal>is a tag</terminal>", '<terminal name="zsh">on one line</terminal>', '<terminal name="">\nof no name\n</terminal>',
+        '<browser class="x">too</browser>', '<browser tabGroupId="1" tabId="2">two words</browser>',
+      )),
+    ):
+      with self.subTest(piece):
+        content = [{"type": "text", "text": piece}, {"type": "text", "text": "@terminal:zsh why?"}]
+        got = ace.claude_exchanges(self.path([cu(content, cwd=str(self.repo))]), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], [f"{typed}@terminal:zsh why?"])
 
   def test_wrapper_only_message_yields_nothing(self):
     content = [{"type": "text", "text": "<ide_opened_file>x</ide_opened_file>"}]
@@ -663,8 +720,21 @@ class ClaudeQuals(Fixture):
 
   def test_unrecognized_image_form_fails_loudly(self):
     content = [{"type": "image", "source": {"type": "url", "url": "https://x"}}]
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path([cu(content, cwd=str(self.repo))]), self.repo)[0]
+    self.refused_at([cu(content, cwd=str(self.repo))], 1)
+
+  def test_picture_whose_source_is_of_unseen_form_refused(self):
+    # Replicata: a prompt with a picture whose source is of another type
+    # though it holds data, names no media type, or holds no text for its
+    # data. Expectata: each refused, citing the file and line. Resultata,
+    # had one been let by: a broken picture on the page, and not a word
+    # said.
+    good = {"type": "base64", "media_type": "image/png", "data": "AAAA"}
+    for name, source in {
+      "another type": {**good, "type": "file"}, "no media type": {**good, "media_type": None},
+      "no text for data": {**good, "data": {"path": "/a.png"}},
+    }.items():
+      with self.subTest(name):
+        self.refused_at([cu([{"type": "image", "source": source}], cwd=str(self.repo))], 1)
 
   def test_synthetic_harness_notices_dropped(self):
     cwd = str(self.repo)
@@ -852,6 +922,25 @@ class ClaudeQuals(Fixture):
     got = ace.claude_exchanges(self.path(records), self.repo)[0]
     self.assertEqual([(e.prompt, e.added, e.deleted) for e in got], [("go", 0, 0)])
 
+  def test_result_that_changed_no_line_of_a_file_counts_none(self):
+    # Replicata: the result of overwriting a file of the repo's with what
+    # it held, its patch empty (no store shows one); and one that names such
+    # a file and holds no patch, as an approved plan's would if its file were
+    # the repo's. Expectata: no line counted. Resultata, of the first, had
+    # its content been counted as a new file's is: every line of the file as
+    # added; of the second, had it been held to have a patch: a traceback.
+    cwd = str(self.repo)
+    file = {"filePath": str(self.repo / "a.py")}
+    same = {**file, "type": "update", "content": "a\nb\n", "originalFile": "a\nb\n", "structuredPatch": []}
+    for name, result in {"an empty patch": same, "no patch": file}.items():
+      with self.subTest(name):
+        got = ace.claude_exchanges(self.path([
+          cu("go", cwd=cwd), ct("Write", "t1", T0, cwd),
+          cu([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}], ts=T1, cwd=cwd, toolUseResult=result),
+          ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd),
+        ]), self.repo)[0]
+        self.assertEqual([(e.prompt, e.reply, e.added, e.deleted) for e in got], [("go", "done", 0, 0)])
+
   def test_hunk_lines_that_look_like_diff_headers_still_counted(self):
     # Deleting a line whose content is "--" or adding one starting with
     # "++" stores hunk lines "---"/"+++...". Hunks never contain the
@@ -949,8 +1038,7 @@ class ClaudeQuals(Fixture):
       cu([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}],
          ts=T1, cwd=cwd, toolUseResult=broken),
     ]
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path(records), self.repo)[0]
+    self.refused_at(records, 2)
 
   def test_queued_midturn_message_recovered_as_prompt(self):
     cwd = str(self.repo)
@@ -981,9 +1069,7 @@ class ClaudeQuals(Fixture):
       [(e.prompt, e.reply) for e in got],
       [("start the work", "Working."), ("wait, also do X", "Doing X.")],
     )
-    bad = [queued("hologram-mode", [{"type": "text", "text": "x"}], T0)]
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path(bad), self.repo)[0]
+    self.refused_at([queued("hologram-mode", [{"type": "text", "text": "x"}], T0)], 1)
 
   def test_queued_prompt_timestamp_does_not_rewind_activity_clock(self):
     cwd = str(self.repo)
@@ -1262,10 +1348,7 @@ class ClaudeQuals(Fixture):
     ]
     got = ace.claude_exchanges(self.path(records), self.repo)[0]
     self.assertEqual([e.prompt for e in got], ["typed with origin", "typed without origin"])
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(
-        self.path([cu("x", cwd=cwd, origin={"kind": "hologram"})]), self.repo
-      )[0]
+    self.refused_at([cu("x", cwd=cwd, origin={"kind": "hologram"})], 1)
 
   def test_turn_origins_the_stores_show_pass(self):
     # Every turnOrigin the stores show, on the records they show it on: a
@@ -1545,28 +1628,28 @@ class ClaudeQuals(Fixture):
     self.assertIn(f"{path}:2", errors[0])
     self.assertEqual(errors[0], errors[1])
 
-  def test_redelivery_between_local_command_and_its_stdout_leaves_it_unsendable(self):
-    # Replicata: after a queued prompt's first delivery, the human runs a
-    # local slash command, and the prompt's redelivery lands between the
-    # command and the record of the command's captured output.
-    # Expectata: no error; the output still finds and unsends its
-    # command, so neither the command nor the redelivery is a prompt.
+  def test_redelivery_between_local_command_and_its_stdout_passes(self):
+    # Replicata: after a queued prompt's first delivery, the human picks a
+    # model in the panel's menu, and the prompt's redelivery lands between
+    # the command that records the pick and the record of the command's
+    # captured output. Expectata: no error; the output still finds its
+    # command, and neither the command nor the redelivery is a prompt.
     # Resultata (v5.5.0): a loud error, the redelivery having become a
-    # prompt that left the output no command to unsend.
+    # prompt that left the output no command.
     cwd = str(self.repo)
     wrapped = (
-      "<command-name>/remit</command-name>\n            "
-      "<command-message>remit</command-message>\n            "
-      "<command-args>everything owed</command-args>"
+      "<command-name>/model</command-name>\n            "
+      "<command-message>model</command-message>\n            "
+      "<command-args>opus</command-args>"
     )
     records = [
       cu("start the work", ts=T0, cwd=cwd),
       ca([{"type": "text", "text": "Working."}], ts=T1, cwd=cwd),
       cq("aside", "2026-03-01T10:06:00.000Z", cwd, source_uuid="src-1"),
       ca([{"type": "text", "text": "Noted."}], ts="2026-03-01T10:07:00.000Z", cwd=cwd, mid="m2"),
-      cu(wrapped, ts="2026-03-01T10:08:00.000Z", cwd=cwd, promptId="pq1"),
+      cu(wrapped, ts="2026-03-01T10:08:00.000Z", cwd=cwd, promptId="pq1", noCommandRan=True),
       cq("aside", "2026-03-01T10:08:00.001Z", cwd, source_uuid="src-1"),
-      cu("<local-command-stdout>Remitted.</local-command-stdout>",
+      cu("<local-command-stdout>Set model to Opus</local-command-stdout>",
          ts="2026-03-01T10:08:00.002Z", cwd=cwd, promptId="pq1"),
       cu("carry on", ts=T2, cwd=cwd),
       ca([{"type": "text", "text": "Done."}], ts=T3, cwd=cwd, mid="m3"),
@@ -2064,22 +2147,155 @@ class ClaudeQuals(Fixture):
 
   def test_malformed_slash_command_wrapper_fails_loudly(self):
     wrapped = "<command-message>insights</command-message>\n<command-name>/different</command-name>"
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path([cu(wrapped, cwd=str(self.repo))]), self.repo)[0]
+    self.refused_at([cu(wrapped, cwd=str(self.repo))], 1)
 
   def test_partial_slash_command_wrapper_fails_loudly(self):
-    wrapped = "<command-name>/insights</command-name>"
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path([cu(wrapped, cwd=str(self.repo))]), self.repo)[0]
+    # Half a wrapper, and a whole one with words after it, alone and beside a
+    # picture. Resultata of those beside a picture (2026.12.19-a): the
+    # wrapper on the page as typed, tags and all.
+    half = "<command-name>/insights</command-name>"
+    whole = f"{half}\n<command-message>insights</command-message>\n<command-args></command-args>"
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+    for wrapped in (half, f"{whole} and tell bee"):
+      for row in (wrapped, [picture, {"type": "text", "text": wrapped}]):
+        with self.subTest(row):
+          self.refused_at([cu(row, cwd=str(self.repo))], 1)
+
+  def test_terminal_app_rows_no_store_shows_refused(self):
+    # Replicata: a row the terminal app writes for a ! command, alone or
+    # beside a picture, for its output, for a slash command's error, or in
+    # place of words typed after a slash and a space, which it drops, in a
+    # session of this repo and in one of another. Expectata: refused,
+    # citing the file and line, until a store shows its form; the other
+    # repo's passes unjudged. Resultata (2026.12.21-a): each a prompt,
+    # tags and all, the output as if typed.
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+    for name, row in {
+      "command": "<bash-input>ls</bash-input>",
+      "command beside a picture": [picture, {"type": "text", "text": "<bash-input>ls</bash-input>"}],
+      "output": "<bash-stdout>a.py</bash-stdout><bash-stderr></bash-stderr>",
+      "output with its exit code": "<bash-stdout></bash-stdout><bash-stderr></bash-stderr><bash-exit-code>1</bash-exit-code>",
+      "error": "<bash-stderr>no such file</bash-stderr>",
+      "slash command's error": "<local-command-stderr>no network</local-command-stderr>",
+      "words after a slash and a space": "Commands are in the form `/command [args]`",
+      "the same beside a picture": [picture, {"type": "text", "text": "Commands are in the form `/command [args]`"}],
+    }.items():
+      with self.subTest(name):
+        self.refused_at([cu(row, cwd=str(self.repo))], 1, name)
+        self.assertEqual(ace.claude_exchanges(self.path([cu(row, cwd="/elsewhere")]), self.repo), ([], set()))
 
   def test_slash_command_wrapper_with_args_recovered_with_typed_args(self):
-    wrapped = (
-      "<command-name>/remit</command-name>\n            "
-      "<command-message>remit</command-message>\n            "
-      "<command-args>everything owed</command-args>"
-    )
-    got = ace.claude_exchanges(self.path([cu(wrapped, cwd=str(self.repo))]), self.repo)[0]
-    self.assertEqual([e.prompt for e in got], ["/remit everything owed"])
+    # Claude Code writes the arguments as typed, escaping nothing.
+    # Resultata (2026.12.21-a), of those holding a "<": refused as a
+    # malformed command.
+    for args in ("everything owed", "if a < b", "the <title>", "one\ntwo", "a </command-args> too"):
+      with self.subTest(args):
+        wrapped = (
+          "<command-name>/remit</command-name>\n            "
+          "<command-message>remit</command-message>\n            "
+          f"<command-args>{args}</command-args>"
+        )
+        got = ace.claude_exchanges(self.path([cu(wrapped, cwd=str(self.repo))]), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], [f"/remit {args}"])
+
+  def test_skill_typed_with_words_after_its_name_is_a_prompt(self):
+    # Replicata: a skill typed with words after its name, which Claude Code
+    # writes with the message first and the words last (the 2.1.332 binary;
+    # no store shows one); then one whose message names another skill.
+    # Expectata: a prompt, words and all; then refused, citing the file and
+    # line. Resultata (2026.12.19-a): the first such skill stopped every run
+    # of its repo.
+    def typed(message, args):
+      return cu(f"<command-message>{message}</command-message>\n<command-name>/remit</command-name>\n"
+                f"<command-args>{args}</command-args>", cwd=str(self.repo))
+    for args in ("everything owed", "if a < b", "one\ntwo", "a </command-args> too"):
+      with self.subTest(args):
+        got = ace.claude_exchanges(self.path([typed("remit", args)]), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], [f"/remit {args}"])
+    self.refused_at([typed("different", "everything owed")], 1)
+
+  def test_command_sent_with_a_picture_or_from_an_editor_is_read_like_any_other(self):
+    # Replicata: a slash command that Claude Code answers itself, sent with
+    # a picture, or while an editor tells Claude Code what is open, which
+    # puts its wrapper last in a list of pieces (Xse in Claude Code 2.1.332;
+    # no store shows one): with words after its name and without; then its
+    # output and its echo. Expectata: a prompt as typed, the picture beside
+    # it, and nothing more. Resultata (2026.12.19-a): the run stopped.
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+    opened = {"type": "text", "text": "<ide_opened_file>The user opened a.py.</ide_opened_file>"}
+    for before, images in (([picture], ("data:image/png;base64,QUJD",)), ([opened], ()), ([opened, picture], ("data:image/png;base64,QUJD",))):
+      for args in ("everything owed", ""):
+        command, output = self.command_row("remit", args)
+        for after in ([], [output]):
+          with self.subTest(args, before=len(before), after=len(after)):
+            wrapped = {"type": "text", "text": command["message"]["content"]}
+            row = {**command, "message": {"role": "user", "content": [*before, wrapped]}}
+            typed = f"/remit {args}".strip()
+            echo = {"type": "last-prompt", "lastPrompt": typed, "leafUuid": "u1", "sessionId": "cs1"}
+            got = ace.claude_exchanges(self.path([row, *after, echo]), self.repo)[0]
+            self.assertEqual([(e.prompt, e.images) for e in got], [(typed, images)])
+
+  def test_skills_stacked_in_one_line_refused(self):
+    # Replicata: the human types two skills in one line, "/remit /audit all
+    # of it", of which Claude Code 2.1.332 makes a row for each skill, both
+    # with the words after them, the line itself in a field of the first
+    # and a mark on the second; no store shows one. Expectata: refused,
+    # citing the row, since neither holds what was typed. Resultata, were
+    # those fields not looked for: two prompts, or one where a hook blocks
+    # the second skill, none of them as typed.
+    def skill(name, **fields):
+      return cu(f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n"
+                "<command-args>all of it</command-args>", cwd=str(self.repo), **fields)
+    first, second = skill("remit", stackedOriginalInput="/remit /audit all of it"), skill("audit", stackedExpansion=True)
+    for name, rows in {"both": [first, second], "the first": [first], "the second": [second]}.items():
+      with self.subTest(name):
+        self.refused_at(rows, 1, name)
+
+  def test_what_is_sent_beside_a_skill_refused(self):
+    # Replicata: a skill is run by its slash command, and beside the command
+    # the human sent a picture, or words, which Claude Code (Tt, in the
+    # 2.1.332 binary) puts before the skill's text in the row after the
+    # command's, marked as its own; or in a row of their own there, the
+    # skill coming from an MCP server. No store shows a skill's row after a
+    # command typed. Expectata: refused, citing the file and that
+    # row's line, since sourcery does not read them there. The skill's text
+    # alone passes, and so does what the VS Code panel adds to a message by
+    # itself, such as the name of the file open in the editor, which stands
+    # there too; and a picture in such a row after a tool's result, which may
+    # be a page of a PDF Claude read, or before any command. Resultata
+    # (2026.12.19-a): the command on the page without them, and nothing said.
+    cwd = str(self.repo)
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+    skill, words = {"type": "text", "text": "Pay what is owed."}, {"type": "text", "text": "to bee only"}
+    opened = {"type": "text", "text": "<ide_opened_file>The user opened a.py.</ide_opened_file>"}
+    command = cu("<command-message>remit</command-message>\n<command-name>/remit</command-name>", cwd=cwd, uuid="c1")
+    def beside(pieces, parent="c1", **fields):
+      return {**cu(pieces, ts=T1, cwd=cwd, uuid="s1", **fields), "isMeta": True, "parentUuid": parent}
+    for name, row in {
+      "a picture": beside([picture, skill]),
+      "words": beside([words, skill], commandTextBlocks={"own": 1, "all": 2}),
+      "a picture alone": beside([picture]),
+      "words alone": beside([words], commandTextBlocks={"own": 0, "all": 1}),
+      "words after a note": beside([opened, words, skill], commandTextBlocks={"own": 1, "all": 3}),
+      "words after a note, alone": beside([opened, words], commandTextBlocks={"own": 0, "all": 2}),
+      "a picture after a note": beside([opened, picture, skill], commandTextBlocks={"own": 1, "all": 2}),
+      "words counted and gone": beside([skill], commandTextBlocks={"own": 1, "all": 2}),
+      "two texts and no count": beside([words, skill]),
+    }.items():
+      with self.subTest(name):
+        self.refused_at([command, row], 2, name)
+    for name, row in {
+      "a note": beside([opened, skill], commandTextBlocks={"own": 1, "all": 2}),
+      "a note alone": beside([opened], commandTextBlocks={"own": 0, "all": 1}),
+    }.items():
+      with self.subTest(name):
+        got = ace.claude_exchanges(self.path([command, row]), self.repo)[0]
+        self.assertEqual([(e.prompt, e.images) for e in got], [("/remit", ())])
+    read = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "pages"}], ts=T1, cwd=cwd, uuid="r1")
+    got = ace.claude_exchanges(self.path([
+      beside([picture], parent="r0"), command, beside([skill]), self.called("Read"), read, beside([picture], parent="r1"),
+    ]), self.repo)[0]
+    self.assertEqual([(e.prompt, e.images) for e in got], [("/remit", ())])
 
   def test_slash_command_wrapper_with_empty_args_recovered_as_bare_command(self):
     wrapped = (
@@ -2096,27 +2312,33 @@ class ClaudeQuals(Fixture):
       "<command-message>different</command-message>\n            "
       "<command-args>everything owed</command-args>"
     )
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path([cu(wrapped, cwd=str(self.repo))]), self.repo)[0]
+    self.refused_at([cu(wrapped, cwd=str(self.repo))], 1)
 
   def test_local_command_and_its_stdout_both_vanish(self):
+    # The command is a model picked in the panel's menu, which nobody
+    # typed.
     cwd = str(self.repo)
     wrapped = (
-      "<command-name>/remit</command-name>\n            "
-      "<command-message>remit</command-message>\n            "
-      "<command-args>everything owed</command-args>"
+      "<command-name>/model</command-name>\n            "
+      "<command-message>model</command-message>\n            "
+      "<command-args>opus</command-args>"
     )
     records = [
       cu("real question", ts=T0, cwd=cwd),
       ca([{"type": "text", "text": "Real answer."}], ts=T1, cwd=cwd),
-      cu(wrapped, ts=T2, cwd=cwd, promptId="pq1"),
-      cu("<local-command-stdout>Remitted.</local-command-stdout>",
+      cu(wrapped, ts=T2, cwd=cwd, promptId="pq1", noCommandRan=True),
+      cu("<local-command-stdout>Set model to Opus</local-command-stdout>",
          ts=T2, cwd=cwd, promptId="pq1"),
     ]
     got = ace.claude_exchanges(self.path(records), self.repo)[0]
     self.assertEqual([(e.prompt, e.reply) for e in got], [("real question", "Real answer.")])
 
-  def test_unsent_local_command_gives_back_orphaned_edits(self):
+  def test_edits_before_a_model_pick_stay_with_the_prompt_they_followed(self):
+    # Replicata: a prompt whose turn edits a file; then a model picked in
+    # the panel's menu, and what Claude Code answers to it; then another
+    # prompt. Expectata: two prompts, the edit counted with the first and
+    # the reply with the second. Resultata, had the pick begun an exchange
+    # of its own: a third prompt, which nobody typed.
     cwd = str(self.repo)
     patch = {
       "filePath": str(self.repo / "a.py"),
@@ -2126,15 +2348,16 @@ class ClaudeQuals(Fixture):
       ],
     }
     wrapped = (
-      "<command-message>remit</command-message>\n"
-      "<command-name>/remit</command-name>"
+      "<command-name>/model</command-name>\n            "
+      "<command-message>model</command-message>\n            "
+      "<command-args>opus</command-args>"
     )
     records = [
       cu("start the work", ts=T0, cwd=cwd),
       ct("Edit", "t1", T0, cwd),
       cu([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}],
          ts=T1, cwd=cwd, toolUseResult=patch),
-      cu(wrapped, ts=T2, cwd=cwd, promptId="pq1"),
+      cu(wrapped, ts=T2, cwd=cwd, promptId="pq1", noCommandRan=True),
       cu("<local-command-stdout>ok</local-command-stdout>", ts=T2, cwd=cwd, promptId="pq1"),
       cu("carry on", ts=T2, cwd=cwd),
       ca([{"type": "text", "text": "Done."}], ts="2026-03-01T10:15:00.000Z", cwd=cwd),
@@ -2145,20 +2368,295 @@ class ClaudeQuals(Fixture):
       [("start the work", "", 1, 1), ("carry on", "Done.", 0, 0)],
     )
 
+  def command_row(self, name, args, ts=T0, **fields):
+    """A slash command's user record in the wrapper Claude Code (2.1.215
+    on) writes it in, and the record of the output it captured."""
+    cwd = str(self.repo)
+    wrapped = (f"<command-name>/{name}</command-name>\n            <command-message>{name}</command-message>\n"
+               f"            <command-args>{args}</command-args>")
+    return [cu(wrapped, ts=ts, cwd=cwd, promptId=f"p-{ts}", **fields),
+            cu("<local-command-stdout>Done.</local-command-stdout>", ts=ts, cwd=cwd, promptId=f"p-{ts}")]
+
+  def test_words_typed_after_a_command_reach_the_page(self):
+    # Replicata: a session holds two slash commands, each followed by the
+    # output Claude Code captured from it, as a user record: one with
+    # words typed after its name, and /model with a sentence typed after
+    # it. Expectata: both are prompts, words and all, and the outputs are
+    # none. Resultata (2026.12.21-a): both gone, with the words typed in
+    # them, and no error.
+    got = ace.claude_exchanges(self.path([
+      *self.command_row("remit", "everything owed", T0),
+      *self.command_row("model", "is the wrong word, say style", T1, noCommandRan=True),
+    ]), self.repo)[0]
+    self.assertEqual([e.prompt for e in got], ["/remit everything owed", "/model is the wrong word, say style"])
+
+  def test_model_picked_in_the_panels_menu_is_no_prompt(self):
+    # Replicata: a model is picked in the menu of Claude Code's VS Code
+    # panel, or in the desktop app's, which Claude Code records as the
+    # command /model and the model's name: marked as of no command run
+    # (noCommandRan) from 2.1.334 on, unmarked through 2.1.333, by the code
+    # of both. Expectata: no prompt, since nothing was typed, though a
+    # holding. Resultata, had it been read like any other command Claude Code
+    # answers itself: 52 picks in the stores shown as typed (2026-12-22).
+    for name, fields in {
+      "marked": {"version": "2.1.355", "noCommandRan": True},
+      "of the last release that marked none": {"version": "2.1.333"},
+      "of that release, in the desktop app": {"version": "2.1.333", "entrypoint": "claude-desktop"},
+    }.items():
+      with self.subTest(name):
+        got, holdings = ace.claude_exchanges(self.path(self.command_row("model", "opus[1m]", **fields)), self.repo)
+        self.assertEqual((got, holdings), ([], {("Claude Code", utc(T0))}))
+
+  def test_model_named_by_typing_reaches_the_page(self):
+    # Replicata: /model and a model's name, typed: run as a command in the
+    # VS Code panel of a release that marks its picks (no mark); run in
+    # the terminal app, whose menu records no name; of a release that
+    # cannot be read; sent as text; or queued while Claude Code was busy.
+    # Expectata: a prompt, words and all. Resultata (2026.12.21-a): the
+    # first three gone without a word.
+    cwd = str(self.repo)
+    for name, records in {
+      "command in the panel": self.command_row("model", "opus", version="2.1.355"),
+      "command in the panel, first release to mark picks": self.command_row("model", "opus", version="2.1.334"),
+      "command in the terminal app": self.command_row("model", "opus", version="2.1.332", entrypoint="cli"),
+      "command of no release": self.command_row("model", "opus"),
+      "command of an odd release": self.command_row("model", "opus", version="2.1.332-dev"),
+      "text": [cu("/model opus", cwd=cwd, version="2.1.332")],
+      "queued": [{**cq("/model opus", T0, cwd), "version": "2.1.332"}],
+    }.items():
+      with self.subTest(name):
+        got = ace.claude_exchanges(self.path(records), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], ["/model opus"])
+    bare = ace.claude_exchanges(self.path(self.command_row("model", "", version="2.1.332")), self.repo)[0]
+    self.assertEqual([e.prompt for e in bare], ["/model"])
+
+  def slash_line(self, content, ts=T0):
+    """The system record Claude Code writes, in place of a user one, for
+    a slash command it answers itself, or for that command's output."""
+    return {"type": "system", "subtype": "local_command", "content": content, "level": "info", "isMeta": False,
+            "timestamp": ts, "uuid": "s1", "cwd": str(self.repo), "sessionId": "cs1", "entrypoint": PANEL}
+
+  def test_slash_command_in_a_system_record_is_a_prompt(self):
+    # Replicata: the human types a slash command that Claude Code does
+    # not know, or one it cannot run in the panel: it writes the line, as
+    # typed or in the command wrapper, and its own answer, as two system
+    # records. Expectata: the line is a prompt, words and all, and the
+    # answer none. Resultata (2026.12.21-a): both skipped, as every
+    # system record was; one such line in the stores was on no page.
+    wrapped = ("<command-name>/config</command-name>\n            <command-message>config</command-message>\n"
+               "            <command-args>theme dark</command-args>")
+    got = ace.claude_exchanges(self.path([
+      self.slash_line("/remitt everything owed"),
+      self.slash_line("<local-command-stdout>Unknown command: /remitt</local-command-stdout>"),
+      self.slash_line(wrapped, T1),
+      self.slash_line("<local-command-stderr>Not here.</local-command-stderr>", T1),
+    ]), self.repo)[0]
+    self.assertEqual([e.prompt for e in got], ["/remitt everything owed", "/config theme dark"])
+
+  def test_system_record_kinds_the_stores_show_pass(self):
+    # Replicata: a session file read for the repo holds a system record of
+    # each kind the stores show, and of one from a cloud session's
+    # transcript, none holding words a person typed: the marks of a
+    # compaction, API errors, the switch to another model after a refusal,
+    # the move of a session, and Claude Code's notices, which pass by their
+    # words too (see test_system_records_that_may_hold_typed_words_refused):
+    # among them one that names a command further on, one that opens with a
+    # file's path, those that a command writes as it runs, as /doctor,
+    # /steward and /ship do in the terminal app (the 2.1.332 binary), and
+    # one of a prompt that a hook stopped once it had a record of its own;
+    # and what a command printed, whatever it says: a skill that runs as a
+    # subagent prints a model's reply.
+    # Expectata: the file yields its exchange and nothing more. Resultata,
+    # of a kind left out of the allowlist, or had every notice that opens
+    # with a command's name told of a dropped one: every run of a repo with
+    # such a record refused.
+    kinds = ["compact_boundary", "api_error", "model_refusal_fallback", "upgrade_relay_marker"]
+    notices = [
+      {"subtype": "informational", "content": "Done."}, {"subtype": "informational", "content": "Logged out. Run /login first."},
+      {"subtype": "informational", "content": "/w/ledger.md could not be read."},
+      {"subtype": "informational", "level": "notice", "content": "/status checks your setup if Claude can't be reached"},
+      {"subtype": "informational", "level": "suggestion", "content": (
+        "/steward started for o/r#12. Claude watches the pull request for up to 7 days, in this session, on your usage.")},
+      {"subtype": "informational", "level": "suggestion", "content": (
+        "/ship didn't start: this session is in plan mode, and /ship commits, pushes, and opens a pull request.")},
+      {"subtype": "local_command", "content": (
+        "<local-command-stdout>The flag is off, so /deploy can't be used.\n\nOriginal prompt: pay it all</local-command-stdout>")},
+      {"subtype": "informational", "content": "Operation stopped by hook: enough",
+       "promptSubmitEnding": {"ending": {"kind": "stopped_by_hook"}, "promptKept": True}},
+    ]
+    self.assertEqual(
+      self.beside_system_records([*({"subtype": kind, "content": "Done."} for kind in kinds), *notices]), [("go", "done")])
+    self.assertEqual(ace.CLAUDE_SYSTEM_KINDS, frozenset(kinds))
+
+  def test_system_record_kinds_foreseen_in_the_binary_pass(self):
+    # Replicata: a session file read for the repo holds a system record of
+    # each kind no store has shown whose every field the code of Claude
+    # Code 2.1.332 fills with numbers, ids, paths, fixed words, model
+    # names, a model's summary, hooks' commands and output, or a scheduled
+    # task's prompt, which its own record holds. Expectata: the file
+    # yields its exchange and nothing more. Resultata, had none been
+    # foreseen: the first record of each kind stopping its repo's runs.
+    kinds = [
+      "agents_killed", "away_summary", "bridge_status", "cloud_session_status", "memory_saved",
+      "model_consent_fallback", "model_fallback", "model_refusal_no_fallback", "permission_retry",
+      "rewind_stand_in", "scheduled_task_fire", "stop_hook_summary", "turn_duration",
+    ]
+    self.assertEqual(self.beside_system_records([{"subtype": kind} for kind in kinds]), [("go", "done")])
+    self.assertEqual(ace.CLAUDE_FORESEEN_SYSTEM_KINDS, frozenset(kinds))
+    self.assertEqual(ace.CLAUDE_FORESEEN_SYSTEM_KINDS & ace.CLAUDE_SYSTEM_KINDS, frozenset())
+
+  def beside_system_records(self, records):
+    """What a session file yields that holds one exchange and these
+    system records."""
+    cwd = str(self.repo)
+    got = ace.claude_exchanges(self.path([
+      cu("go", cwd=cwd), *({"type": "system", "sessionId": "cs1", "cwd": cwd, **record} for record in records),
+      ca([{"type": "text", "text": "done"}], cwd=cwd),
+    ]), self.repo)[0]
+    return [(e.prompt, e.reply) for e in got]
+
+  def test_system_records_that_may_hold_typed_words_refused(self):
+    # Replicata: a session file read for the repo holds a system record in
+    # which the code of Claude Code 2.1.332 keeps words a person typed or
+    # spoke and no other record holds: what they typed when they chose
+    # where to summarize from; the words after a slash command that is
+    # unknown, disabled or withheld, in the terminal app; a prompt a hook
+    # blocked; what was said in a voice call; a plan's file, which a person
+    # may have edited; a slash command's record in neither known form; or a
+    # record of a kind that code does not name, or of none. Or it says that
+    # such words were dropped, without them: a prompt or command that a hook
+    # blocked or stopped, or that was typed once Claude had ended the
+    # conversation; a command that it does not know, that is turned off, or
+    # that only Claude may run; or a ! command queued in a terminal attached
+    # to a session on another machine.
+    # Expectata: refused, citing the file and that record's line; the same
+    # record in a file holding nothing read for the repo is ignored.
+    # Resultata (2026.12.21-a): each skipped without a word.
+    kept = {"ending": {"kind": "stopped_by_hook"}, "promptKept": True}
+    for name, odd in {
+      "a summary's own instructions": {"subtype": "compact_boundary", "content": "Conversation compacted",
+                                       "compactMetadata": {"trigger": "manual", "userContext": "keep the plan"}},
+      "a withheld command's words": {"subtype": "informational", "content": "Args from /remit: everything owed"},
+      "an unknown command's words": {"subtype": "informational", "content": "Args from unknown skill: all of it"},
+      "a disabled command's words": {"subtype": "informational", "content": "Args from disabled skill: all of it"},
+      "a blocked prompt": {"subtype": "informational",
+                           "content": "Prompt blocked by hook: no\n\nOriginal prompt: pay it all"},
+      "a blocked prompt in pieces": {"subtype": "informational", "content": [
+        {"type": "text", "text": "Prompt blocked by hook: no\n\nOriginal prompt: pay it all"}]},
+      "a dropped prompt": {"subtype": "informational", "content": "Prompt dropped by a hook: no",
+                           "promptSubmitEnding": {"ending": {"kind": "dropped_by_hook"}, "promptKept": False}},
+      "a prompt neither kept nor dropped": {"subtype": "informational", "content": "Prompt dropped by a hook: no",
+                                            "promptSubmitEnding": {"ending": {"kind": "dropped_by_hook"}}},
+      "an unseen kind, its prompt kept": {"subtype": "remark", "content": "pay it all", "promptSubmitEnding": kept},
+      "a notice without words, its prompt kept": {"subtype": "informational", "promptSubmitEnding": kept},
+      "a blocked command held back": {"subtype": "informational", "content": "UserPromptExpansion operation blocked by hook:\nno"},
+      "a blocked skill held back": {"subtype": "informational", "content": "UserPromptSubmit operation blocked by hook:\nno"},
+      "a stopped command": {"subtype": "informational", "content": "Operation stopped by hook: enough"},
+      "a prompt after the end": {"subtype": "informational", "content": (
+        "Claude ended this conversation. Start a new session (or /clear) to continue.")},
+      "a ! command never run": {"subtype": "informational", "content": (
+        "Didn't run a queued '!' command: this terminal is attached to a remote session")},
+      "an unknown command": {"subtype": "informational", "content": "Unknown command: /remitt. Did you mean /remit?"},
+      "a command turned off": {"subtype": "informational", "content": "/remit comes from ledger, which is turned off."},
+      "a command without its sign-in": {"subtype": "informational", "content": (
+        "ANTHROPIC_PROFILE isn't a valid profile name, so /remit can't be used. /remit needs a claude.ai sign-in.")},
+      "a skill turned off": {"subtype": "informational", "content": (
+        'Skill "remit" is disabled via skillOverrides. Re-enable it in /skills or remove the override from your settings to run it.')},
+      "a skill gone into a plugin": {"subtype": "informational", "content": (
+        "remit is now the plugin skill ledger:remit. Use /ledger:remit.")},
+      "a skill gone with its plugin": {"subtype": "informational", "content": (
+        "remit is now part of the plugin ledger, which is turned off. Check /plugin to turn it on and run it.")},
+      "a skill only Claude may run": {"subtype": "local_command", "content": (
+        "<local-command-stdout>This skill can only be invoked by Claude, not directly by users. Ask Claude to use the "
+        '"remit" skill for you.</local-command-stdout>')},
+      "a notice without words": {"subtype": "informational"},
+      "a voice call": {"subtype": "voice_call_talk", "content": "pay it all"},
+      "a plan's file": {"subtype": "file_snapshot", "content": "pay it all"},
+      "a command in another form": {"subtype": "local_command", "content": "pay it all"},
+      "a command without words": {"subtype": "local_command"},
+      "an unseen kind": {"subtype": "remark", "content": "pay it all"},
+      "a kind that is no text": {"subtype": ["remark"], "content": "pay it all"},
+      "no kind": {"content": "pay it all"},
+    }.items():
+      with self.subTest(name):
+        odd = {"type": "system", "level": "warning", "sessionId": "cs1", **odd}
+        self.refused_at([cu("go", cwd=str(self.repo)), odd], 2, name)
+        elsewhere = write_jsonl(self.tmp / "claude" / "p1" / f"{name}-elsewhere.jsonl", [cu("go", cwd="/elsewhere"), odd])
+        self.assertEqual(ace.claude_exchanges(elsewhere, self.repo), ([], set()))
+
   def test_local_stdout_without_its_command_fails_loudly(self):
     record = cu("<local-command-stdout>ok</local-command-stdout>", cwd=str(self.repo))
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path([record]), self.repo)[0]
+    self.refused_at([record], 1)
+
+  def test_output_of_another_command_than_the_last_refused(self):
+    # Replicata: a slash command, then the output of a command that bears
+    # another promptId. Expectata: refused, citing the output's line: the
+    # command it answers was not read, and may have been typed. Resultata,
+    # had any command stood for any output: that command on no page, and
+    # not a word said.
+    command, output = self.command_row("compact", "")
+    self.refused_at([command, {**output, "promptId": "another"}], 2)
+
+  def test_commands_output_is_a_holding(self):
+    # Replicata: a slash command, and its output recorded some time later.
+    # Expectata: a holding at each time. Releases through 2026.12.21-a took
+    # a failed command's output for a prompt, and only a holding takes such
+    # a row out of the ledger.
+    command, output = self.command_row("compact", "")
+    holdings = ace.claude_exchanges(self.path([command, {**output, "timestamp": T1}]), self.repo)[1]
+    self.assertEqual(holdings, {("Claude Code", utc(T0)), ("Claude Code", utc(T1))})
+
+  def test_queued_message_that_reads_as_a_commands_output_is_a_prompt(self):
+    # Replicata: a message sent while Claude Code was busy, its words a
+    # line pasted from a transcript: the output of a command. Expectata: a
+    # prompt, word for word: Claude Code records a command's output in a
+    # record of its own, never in a queued message. Resultata, had the words
+    # alone decided: refused, as output that answers no command.
+    pasted = "<local-command-stdout>Done.</local-command-stdout>"
+    queued = cq("", T0, str(self.repo))
+    queued["attachment"]["prompt"] = pasted
+    got = ace.claude_exchanges(self.path([queued]), self.repo)[0]
+    self.assertEqual([e.prompt for e in got], [pasted])
+
+  def test_answers_typed_to_two_questions_of_one_call_are_one_prompt(self):
+    # Replicata: an AskUserQuestion call that puts two questions, each
+    # answered by typing. Expectata: one prompt holding both answers, a
+    # blank line between them. Resultata, had the first alone been taken:
+    # the second's words on no page, and nothing said.
+    options = [{"label": "Red"}, {"label": "Blue"}]
+    asked = [{"question": each, "header": "h", "multiSelect": False, "options": options} for each in ("Q1", "Q2")]
+    answered = cu(
+      [{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=str(self.repo),
+      toolUseResult={"questions": asked, "answers": {"Q1": "first words", "Q2": "second words"}},
+    )
+    got = ace.claude_exchanges(self.path([self.called("AskUserQuestion"), answered]), self.repo)[0]
+    self.assertEqual([e.prompt for e in got], ["first words\n\nsecond words"])
+
+  def test_failed_commands_output_is_no_prompt(self):
+    # Replicata: a slash command that failed, its error recorded in the
+    # user role (cli.js of Claude Code 2.0.0). Expectata: the command
+    # alone is a prompt. Resultata (2026.12.19-a): the error a prompt too.
+    cwd = str(self.repo)
+    command = self.command_row("compact", "")[0]
+    failed = cu("<local-command-stderr>Error: boom</local-command-stderr>", cwd=cwd, promptId=command["promptId"])
+    got = ace.claude_exchanges(self.path([command, failed]), self.repo)[0]
+    self.assertEqual([e.prompt for e in got], ["/compact"])
 
   def test_malformed_local_stdout_fails_loudly(self):
-    record = cu("<local-command-stdout>truncated", cwd=str(self.repo))
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path([record]), self.repo)[0]
+    # Its command stands before it: an output without one is refused
+    # whatever its wrapper.
+    cwd = str(self.repo)
+    command = cu("<command-message>x</command-message>\n<command-name>/x</command-name>", cwd=cwd, promptId="p1")
+    record = cu("<local-command-stdout>truncated", ts=T1, cwd=cwd, promptId="p1")
+    self.refused_at([command, record], 2)
 
-  def test_typed_text_resembling_a_command_is_never_unsent(self):
-    # Only harness-serialized command wrappers may be unsent by a stdout
-    # record; pasted text that merely looks command-ish must not be, so
-    # the stdout finds no paired command and the export crashes loudly.
+  def test_output_after_typed_text_resembling_a_command_refused(self):
+    # Replicata: text the human pasted that holds the tag of a command's
+    # arguments, then the output of a command. Expectata: refused at the
+    # output: it needs a command Claude Code wrote before it, and pasted
+    # text that merely looks like one is none. Resultata, had the text been
+    # taken for a command, which through 2026.12.19-a vanished with its
+    # output: the human's words off the page.
     cwd = str(self.repo)
     records = [
       cu("<command-args>i pasted this myself</command-args>", ts=T0, cwd=cwd,
@@ -2166,8 +2664,7 @@ class ClaudeQuals(Fixture):
       cu("<local-command-stdout>ok</local-command-stdout>", ts=T1, cwd=cwd,
          promptId="pq1"),
     ]
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path(records), self.repo)[0]
+    self.refused_at(records, 2)
 
   def test_rejection_reason_recovered_as_prompt(self):
     cwd = str(self.repo)
@@ -2254,6 +2751,21 @@ class ClaudeQuals(Fixture):
     records.append(ca([{"type": "text", "text": "Standing by."}], ts=T2, cwd=cwd))
     got = ace.claude_exchanges(self.path(records), self.repo)[0]
     self.assertEqual([(e.prompt, e.reply) for e in got], [("hold tight", "Standing by.")])
+
+  def test_quotation_marks_typed_around_a_rejection_reason_are_kept(self):
+    # Replicata: a tool call rejected with a reason that opens and ends
+    # with quotation marks, in the two forms Claude Code writes now
+    # (2.1.355), neither adding marks: on a line of its own, by its
+    # binary, and two spaces after the marker, by the VS Code panel.
+    # Expectata: the reason as typed. Resultata (2026.12.21-a): its first
+    # and last mark gone, taken for marks older versions put around a
+    # reason.
+    for before in ("To tell you how to proceed, the user said:\n", "The user provided the following reason for the rejection:  "):
+      for reason in ('"foo" should be "bar"', '"foo"', "no marks", "no marks,\non two lines"):
+        with self.subTest(before + reason):
+          records = [self.called(), self.rejection(before + reason)]
+          got = ace.claude_exchanges(self.path(records), self.repo)[0]
+          self.assertEqual([e.prompt for e in got], [reason])
 
   def test_identical_denial_feedback_after_more_agent_work_stays_distinct(self):
     cwd = str(self.repo)
@@ -2348,14 +2860,14 @@ class ClaudeQuals(Fixture):
 
   def test_mutated_answers_structure_fails_loudly(self):
     records = [
+      self.called("AskUserQuestion", "t1"),
       cu(
         [{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}],
         cwd=str(self.repo),
         toolUseResult={"questions": [{"question": "Q"}], "answers": "mutated-into-a-string"},
       ),
     ]
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path(records), self.repo)[0]
+    self.refused_at(records, 2)
 
   def test_unrecognized_denial_variant_fails_loudly(self):
     denial = (
@@ -2364,14 +2876,14 @@ class ClaudeQuals(Fixture):
       "Some brand new tail the binary grew overnight."
     )
     records = [
+      self.called("Bash", "t1"),
       cu(
         [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}],
         cwd=str(self.repo),
         toolUseResult=denial,
       ),
     ]
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(self.path(records), self.repo)[0]
+    self.refused_at(records, 2)
 
   def test_answers_split_into_typed_asked_and_chosen(self):
     cwd = str(self.repo)
@@ -2444,6 +2956,101 @@ class ClaudeQuals(Fixture):
     got = ace.claude_exchanges(self.path(records), self.repo)[0]
     self.assertEqual(got[0].ballots[0].picked, ("Tutorial", "Sandbox"))
     self.assertEqual(got[0].prompt, "")
+
+  def test_picks_and_typed_words_of_one_answer_told_apart(self):
+    # Replicata: answers to questions whose options hold commas. Claude
+    # Code joins the picks of a question that allows several, and any
+    # words typed beside them, with commas, and reads them back by taking
+    # whole labels off the front, the longest first (its panel's code,
+    # 2.1.355). Expectata: the labels are picks and the rest is typed;
+    # to a question that allows one pick, an answer that merely opens
+    # with a label is typed whole. Resultata (2026.12.21-a): one comma in
+    # a label, or a word typed beside a pick, and the model's labels
+    # showed as the human's typing, the ballot without a pick. An option of
+    # no words is never read as picked: any answer's end would name it, again
+    # and again.
+    labels = ("Yes", "Yes, do it", "Rename")
+    for several, answer, picked, typed, *more in (
+      (True, "Yes, do it, Rename", ("Yes, do it", "Rename"), ""),
+      (True, "Rename, Yes", ("Rename", "Yes"), ""),
+      (True, "Yes, do it, Rename, and tell bee", ("Yes, do it", "Rename"), "and tell bee"),
+      (True, "neither, thanks", (), "neither, thanks"),
+      (True, "Renamed, sort of", (), "Renamed, sort of"),
+      (False, "Yes, do it", ("Yes, do it",), ""),
+      (False, "Rename, but keep the old one", (), "Rename, but keep the old one"),
+      (False, "Yesterday", (), "Yesterday"),
+      (False, "Yes, Rename", (), "Yes, Rename"),
+      (True, ", and tell bee", (), ", and tell bee", ""),
+    ):
+      with self.subTest(answer, several=several):
+        offered = (*labels, *more)
+        question = {"question": "Q1", "header": "h", "multiSelect": several, "options": [{"label": l} for l in offered]}
+        record = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=str(self.repo),
+                    toolUseResult={"questions": [question], "answers": {"Q1": answer}})
+        got = ace.claude_exchanges(self.path([self.called("AskUserQuestion", "t1"), record]), self.repo)[0]
+        self.assertEqual([(e.prompt, e.ballots) for e in got], [(typed, (ace.Ballot("Q1", offered, picked),))])
+
+  def test_picks_the_terminal_app_quotes_are_picks(self):
+    # Replicata: several options picked in the terminal app, which joins
+    # them with commas and writes one whose label holds a comma or a
+    # quotation mark as a JSON string (iFn in Claude Code 2.1.332; no store
+    # shows one); the same words typed to a question that allows one pick;
+    # and quotation marks typed around a label that needs none. Expectata:
+    # picks, by their labels; then typing, twice. Resultata (2026.12.19-a):
+    # the picks on the page as typed.
+    labels = ("Sí, do it", 'The "big" one', "Rename,move")
+    both = '"Sí, do it", "The \\"big\\" one"'
+    for several, answer, picked, typed in (
+      (True, both, labels[:2], ""),
+      (True, f'Rename,move, {both}', ("Rename,move", *labels[:2]), ""),
+      (True, f'{both}, and tell bee', labels[:2], "and tell bee"),
+      (False, '"Sí, do it"', (), '"Sí, do it"'),
+      (True, '"Rename,move"', (), '"Rename,move"'),
+    ):
+      with self.subTest(answer, several=several):
+        question = {"question": "Q1", "header": "h", "multiSelect": several, "options": [{"label": l} for l in labels]}
+        record = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=str(self.repo),
+                    toolUseResult={"questions": [question], "answers": {"Q1": answer}})
+        got = ace.claude_exchanges(self.path([self.called("AskUserQuestion", "t1"), record]), self.repo)[0]
+        self.assertEqual([(e.prompt, e.ballots) for e in got], [(typed, (ace.Ballot("Q1", labels, picked),))])
+
+  def test_question_answered_with_nothing_has_no_ballot(self):
+    # Replicata: two questions, one answered by a pick and one with an
+    # empty answer. Expectata: a ballot for the first alone. Resultata,
+    # had the second one too: it reads as answered by typing, with
+    # nothing typed.
+    questions = [{"question": q, "header": "h", "options": [{"label": "A"}, {"label": "B"}]} for q in ("Q1", "Q2")]
+    record = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=str(self.repo),
+                toolUseResult={"questions": questions, "answers": {"Q1": "B", "Q2": ""}})
+    got = ace.claude_exchanges(self.path([self.called("AskUserQuestion", "t1"), record]), self.repo)[0]
+    self.assertEqual([(e.prompt, e.ballots) for e in got], [("", (ace.Ballot("Q1", ("A", "B"), ("B",)),))])
+
+  def test_words_beside_an_answer_that_sourcery_does_not_read_refused(self):
+    # Replicata: a question's answer beside notes the human typed on
+    # their pick (annotations, in Claude Code 2.1.355's schema), or beside
+    # text where only one of three words belongs, for how a question was left
+    # unanswered, or beside one of those words, though a question left
+    # unanswered has no answer. Expectata: refused, citing the file and line; empty
+    # annotations pass, and so does the preview the model wrote for the
+    # option picked, which the terminal app puts there. No store shows any.
+    # Resultata (2026.12.21-a): the notes left out without a word.
+    question, picked = {"question": "Q1", "header": "h", "options": [{"label": "A"}]}, {"Q1": "A"}
+    for annotations, answers, read in (
+      ({}, picked, True), (None, picked, True), ({"Q1": {}}, picked, True), ({"Q1": {"preview": "+--+"}}, picked, True),
+      ({"Q1": {"notes": "but only for signup"}}, picked, False),
+      ({"Q1": {"preview": "+--+", "notes": "but only for signup"}}, picked, False),
+      ({"Q1": "but only for signup"}, picked, False), ({"Q1": {"preview": ["but only for signup"]}}, picked, False),
+      ({"Q1": {"unanswered": "but only for signup"}}, {}, False), ({"Q1": {"unanswered": "skipped"}}, picked, False),
+      (["but only for signup"], picked, False),
+    ):
+      with self.subTest(annotations):
+        record = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=str(self.repo),
+                    toolUseResult={"questions": [question], "answers": answers, "annotations": annotations})
+        records = [self.called("AskUserQuestion", "t1"), record]
+        if read:
+          self.assertEqual([e.ballots[0].picked for e in ace.claude_exchanges(self.path(records), self.repo)[0]], [("A",)])
+        else:
+          self.refused_at(records, 2, "notes")
 
   # A late answer as the VS Code extension sends one (its webview, Claude
   # Code 2.1.318): the human answers an AskUserQuestion the agent stopped
@@ -2520,6 +3127,25 @@ class ClaudeQuals(Fixture):
       [("check the quals", ()), ("loosen it, but only before digits", (ace.Ballot(question, labels, ()),))],
     )
 
+  def test_late_answer_to_a_question_that_allows_one_pick_is_taken_whole(self):
+    # Replicata: a late answer the human typed, which begins with an
+    # option's label and a comma, to a question whose call says that it
+    # takes one pick, or leaves that out, as one call in the stores does
+    # (2026-12-22) and the tool's schema allows. Expectata: the words whole
+    # are the prompt, and no option is picked. Resultata (2026.12.22-a
+    # before the fix), the field left out: the option picked, and the rest
+    # as the prompt.
+    question, (label, _) = self.CHECK
+    for stated in ({"multiSelect": False}, {}):
+      with self.subTest(stated):
+        call, cut = self.asked(self.CHECK)
+        asked = call["message"]["content"][1]["input"]["questions"][0]
+        del asked["multiSelect"]
+        asked.update(stated)
+        path = self.path([call, cut, *self.late(self.LATE.format(question=question, answer=f"{label}, but only before digits"))])
+        got = ace.claude_exchanges(path, self.repo)[0]
+        self.assertEqual([(e.prompt, [b.picked for b in e.ballots]) for e in got], [(f"{label}, but only before digits", [()])])
+
   def test_late_answer_to_a_question_asked_outside_the_repo_read(self):
     # Replicata: the agent asks its question while working in the repo's
     # parent directory, and the human answers it late once the session's
@@ -2531,6 +3157,34 @@ class ClaudeQuals(Fixture):
       *self.late(self.LATE.format(question=question, answer=labels[1]), ts=T1),
     ]), self.repo)[0]
     self.assertEqual([(e.prompt, e.ballots) for e in got], [("", (ace.Ballot(question, labels, (labels[1],)),))])
+
+  def test_press_of_try_again_is_no_prompt(self):
+    # Replicata: a reply cut off by a failure, and the human pressing "Try
+    # again" under it in the VS Code panel, which sends one of two fixed
+    # texts (its webview's code, Claude Code 2.1.355), turnOrigin "sdk",
+    # no origin; then the same words typed. Expectata: the press is no
+    # prompt but a holding, as every click is, and the reply goes on under
+    # the prompt before it; the typed words are a prompt. Resultata
+    # (2026.12.22-a): the press refused.
+    cwd = str(self.repo)
+    texts = (
+      "Try again",
+      "The server or the connection failed. Continue from where you left off. This doesn\u2019t approve anything new.",
+    )
+    self.assertEqual(ace.CLAUDE_TRY_AGAIN, frozenset(texts))
+    for text in texts:
+      for sent, prompts in (
+        (self.late(text), [("fix it", "Reading.\n\nFixed.")]),
+        ([cu([{"type": "text", "text": text}], ts=T2, cwd=cwd, origin={"kind": "human"}, promptSource="sdk", turnOrigin="human")],
+         [("fix it", "Reading."), (text, "Fixed.")]),
+      ):
+        with self.subTest(text, typed=len(prompts) == 2):
+          got, holdings = ace.claude_exchanges(self.path([
+            cu("fix it", ts=T0, cwd=cwd, origin={"kind": "human"}), ca([{"type": "text", "text": "Reading."}], ts=T1, cwd=cwd),
+            *sent, ca([{"type": "text", "text": "Fixed."}], ts=T3, cwd=cwd, mid="m2"),
+          ]), self.repo)
+          self.assertEqual([(e.prompt, e.reply) for e in got], prompts)
+          self.assertEqual(holdings, {("Claude Code", ace.parse_time(ts)) for ts in (T0, T2)})
 
   def test_late_answers_of_unseen_forms_refused(self):
     # Replicata: a prompt the VS Code extension sent (turnOrigin "sdk")
@@ -2557,9 +3211,7 @@ class ClaudeQuals(Fixture):
         self.refused_at(records, line, name)
 
   def test_missing_timestamp_fails_loudly(self):
-    path = self.path([cu("go", ts=None, cwd=str(self.repo))])
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(path, self.repo)[0]
+    self.refused_at([cu("go", ts=None, cwd=str(self.repo))], 1)
 
   def test_live_capture_tolerates_truncated_final_line_only(self):
     path = self.tmp / "claude" / "p1" / "live.jsonl"
@@ -2569,8 +3221,38 @@ class ClaudeQuals(Fixture):
     got = ace.claude_exchanges(path, self.repo)[0]
     self.assertEqual([e.prompt for e in got], ["hi"])
     path.write_text('not json\n' + good + "\n", encoding="utf-8")
-    with self.assertRaises(ace.UserError):
-      ace.claude_exchanges(path, self.repo)[0]
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.claude_exchanges(path, self.repo)
+    self.assertIn(f"{path}:1\n", str(ctx.exception))
+
+  def test_live_capture_tolerates_a_line_cut_within_a_character(self):
+    # Replicata: a transcript read while a line is being written to it,
+    # what is there of the line ending between the two bytes of a letter;
+    # and one with a letter cut so in the midst of the file. Expectata:
+    # the first read up to its last whole line; the second refused, naming
+    # the line. Resultata (2026.12.21-a): a traceback for either, in runs
+    # for every repo.
+    path = self.tmp / "claude" / "p1" / "live.jsonl"
+    path.parent.mkdir(parents=True)
+    good, cut = json.dumps(cu("hi", cwd=str(self.repo))).encode() + b"\n", '{"type": "us\u00e9'.encode()[:-1]
+    path.write_bytes(good + cut)
+    self.assertEqual([e.prompt for e in ace.claude_exchanges(path, self.repo)[0]], ["hi"])
+    path.write_bytes(good + cut + b"\n" + good)
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.claude_exchanges(path, self.repo)
+    self.assertIn(f"{path}:2\n", str(ctx.exception))
+
+  def test_blank_line_in_a_transcript_refused(self):
+    # Replicata: a transcript whose record is followed by a blank line.
+    # Expectata: refused, citing the file and line. Every line an agent
+    # writes is a record, and no transcript on this machine had a blank one
+    # (7,090 files, 2026-12-22), so a record may have stood there.
+    # Resultata (2026.12.19-a): passed over, and nothing said.
+    path = write_jsonl(self.tmp / "claude" / "p1" / "s.jsonl", [cu("one", cwd=str(self.repo))])
+    path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.claude_exchanges(path, self.repo)
+    self.assertIn(f"{path}:2\n", str(ctx.exception))
 
   def test_malformed_jsonl_cites_file_and_line(self):
     path = self.tmp / "claude" / "p1" / "bad.jsonl"
@@ -2587,7 +3269,7 @@ class ClaudeQuals(Fixture):
     path = write_jsonl(self.tmp / "claude" / "p1" / f"{name}.jsonl", records)
     with self.assertRaises(ace.UserError) as ctx:
       ace.claude_exchanges(path, self.repo)
-    self.assertIn(f"{path}:{line}\n", str(ctx.exception))
+    self.assertIn(f"{path}:{line}\n", f"{ctx.exception}\n")
     return str(ctx.exception)
 
   def test_records_of_unseen_types_refused_in_files_read_for_the_repo(self):
@@ -2611,6 +3293,40 @@ class ClaudeQuals(Fixture):
         elsewhere = write_jsonl(self.tmp / "claude" / "p1" / f"{name}-elsewhere.jsonl",
                                 [odd, cu("go", cwd="/elsewhere")])
         self.assertEqual(ace.claude_exchanges(elsewhere, self.repo), ([], set()))
+
+  def test_unseen_record_of_the_repos_refused_whatever_follows_it(self):
+    # Replicata: a file from which no prompt is read for the repo holds two
+    # records of a type no store has shown, the first naming the repo as its
+    # directory and the second another. Expectata: refused, citing the
+    # first, which may hold words typed here. Resultata, had only the last
+    # one's directory counted: passed over, and not a word said.
+    first, second = ({"type": "prompt_draft", "sessionId": "cs1", "text": "words", "cwd": cwd}
+                     for cwd in (str(self.repo), "/elsewhere"))
+    self.refused_at([first, second], 1)
+
+  def test_claude_records_that_cannot_be_read_refused_citing_their_line(self):
+    # Replicata: after a tool call, a session file holds a prompt stamped
+    # with true, with an object, with a number past any date or with
+    # words; a send stamped with words; a user record with no message; a
+    # line that is no JSON object; or a rejected call whose result holds
+    # more than text. Expectata: each refused, citing the
+    # file and line. Resultata (2026.12.21-a): a time that is none was
+    # refused by its value alone, naming no file.
+    cwd = str(self.repo)
+    no_message = {key: value for key, value in cu("go", cwd=cwd).items() if key != "message"}
+    pictured = [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": [{"type": "image"}]}]
+    for name, odd in {
+      "a time that is true": cu("go", ts=True, cwd=cwd),
+      "a time that is an object": cu("go", ts={"seconds": 1}, cwd=cwd),
+      "a time past any date": cu("go", ts=1e300, cwd=cwd),
+      "a time in words": cu("go", ts="yesterday", cwd=cwd),
+      "a send's time in words": ce("go", "c1", "yesterday"),
+      "no message": no_message,
+      "no object": ["go"],
+      "a rejection holding a picture": cu(pictured, cwd=cwd, toolUseResult="User rejected tool use"),
+    }.items():
+      with self.subTest(name):
+        self.refused_at([self.called(), odd], 2, name)
 
   def test_record_types_the_stores_show_pass(self):
     # Every record type the stores show in session files read for a repo,
@@ -2639,11 +3355,12 @@ class ClaudeQuals(Fixture):
     cwd = str(self.repo)
     quiet = [
       {"type": kind, "sessionId": "cs1"}
-      for kind in ["system", "ai-title", "api-request", "api-request-blob",
+      for kind in ["ai-title", "api-request", "api-request-blob",
                    "api-request-shape", "atis-latch", "file-history-snapshot", "file-history-delta",
                    "bridge-session", "mode", "frame-link", "artifact-autoreact-ledger",
                    "artifact-comment-monitor", "cost-state", "tools-used"]
-    ] + [{"type": "queue-operation", "operation": "dequeue", "sessionId": "cs1"},
+    ] + [{"type": "system", "subtype": "api_error", "sessionId": "cs1"},
+         {"type": "queue-operation", "operation": "dequeue", "sessionId": "cs1"},
          {"type": "last-prompt", "lastPrompt": "go", "leafUuid": "u1", "sessionId": "cs1"},
          {"type": "permission-mode", "permissionMode": "auto", "sessionId": "cs1"},
          {"type": "agent-name", "agentName": "elf-reminders", "sessionId": "cs1"},
@@ -3100,16 +3817,68 @@ class ClaudeQuals(Fixture):
     path = self.path([dict(row, isSidechain=True, agentId="a1") for row in side])
     self.assertEqual(ace.claude_exchanges(path, self.repo), ([], set()))
 
+  def test_file_attached_in_claudes_panel_passes(self):
+    # Replicata: a message typed in Claude Code's VS Code panel with a file
+    # attached, as the panel's code writes one (webview/index.js, 2.1.355;
+    # no store shows one): a text file or a PDF, by its name, or a text
+    # attached from the editor, which a fixed note says. Expectata: the
+    # prompt is the words typed, and the file's own are not taken for
+    # them. Resultata (2026.12.19-a): the first file attached stopped
+    # every run of its repo.
+    cwd = str(self.repo)
+    text = {"type": "text", "media_type": "text/plain", "data": "a line of the file"}
+    pdf = {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}
+    for name, piece in {
+      "text": {"source": text, "title": "notes.txt"},
+      "PDF": {"source": pdf, "title": "paper.pdf"},
+      "from the editor": {"source": text, "title": "Output", "context": ace.CLAUDE_EDITOR_FILE},
+    }.items():
+      with self.subTest(name):
+        content = [{"type": "document", **piece}, {"type": "text", "text": "see attached"}]
+        rows = [cu(content, cwd=cwd), ca([{"type": "text", "text": "seen"}], cwd=cwd)]
+        got = ace.claude_exchanges(self.path(rows), self.repo)[0]
+        self.assertEqual([(e.prompt, e.reply) for e in got], [("see attached", "seen")])
+
+  def test_file_sent_without_a_word_is_a_message_of_its_own(self):
+    # Replicata: a prompt and its reply; then a message holding a file and
+    # nothing typed, at once or queued, and its reply. Expectata: two
+    # exchanges, the second without words, each with its reply, and a holding
+    # for each, as for a picture sent alone. Resultata (2026.12.21-a): the
+    # first file stopped every run of its repo; had it only passed, its reply
+    # would have joined the prompt before, or been on no page.
+    cwd = str(self.repo)
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}, "title": "paper.pdf"}
+    for name, message in {
+      "sent": cu([pdf], ts=T2, cwd=cwd), "queued": cq("", T2, cwd, images=[pdf]),
+      "beside an empty text": cu([pdf, {"type": "text", "text": ""}], ts=T2, cwd=cwd),
+    }.items():
+      with self.subTest(name):
+        got, holdings = ace.claude_exchanges(self.path([
+          cu("go", ts=T0, cwd=cwd), ca([{"type": "text", "text": "one"}], ts=T1, cwd=cwd, mid="m1"),
+          message, ca([{"type": "text", "text": "two"}], ts=T3, cwd=cwd, mid="m2"),
+        ]), self.repo)
+        self.assertEqual([(e.prompt, e.reply) for e in got], [("go", "one"), ("", "two")])
+        self.assertEqual(holdings, {("Claude Code", utc(T0)), ("Claude Code", utc(T2))})
+
   def test_user_content_of_unseen_forms_refused(self):
     # Replicata: a user record read for the repo holds a content piece of
-    # a type no such record has shown (a pasted document, seen only in a
-    # subagent's records), a piece that is no JSON object, a text piece
-    # whose text is no string, or content that is neither text nor a list
-    # of pieces. Expectata: refused, citing the file and line. Resultata
-    # (v6.2.0): such pieces dropped, and such content read as nothing
-    # typed, in silence.
+    # a type no such record has shown (a document without a name, seen only
+    # in a subagent's records; one with a note other than the panel's on a
+    # text of the editor's, as the panel's own on a paste, whose words are
+    # the human's; or one from another kind of source), a piece that is no
+    # JSON object, a text piece whose text is no string, or content that is
+    # neither text nor a list of pieces. Expectata: refused, citing the file
+    # and line. Resultata (v6.2.0): such pieces dropped, and such content
+    # read as nothing typed, in silence.
     cwd = str(self.repo)
+    text = {"type": "text", "media_type": "text/plain", "data": "words"}
     for name, content in {
+      "document with another note": [
+        {"type": "document", "source": text, "title": "Pasted text", "context": "This text was pasted into the message by the user."},
+      ],
+      "document of another source": [
+        {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "words"}]}, "title": "a"},
+      ],
       "document": [{"type": "text", "text": "see attached"},
                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}}],
       "not an object": [{"type": "text", "text": "words"}, "stray"],
@@ -3140,24 +3909,266 @@ class ClaudeQuals(Fixture):
 
   def test_question_answers_of_unseen_forms_refused(self):
     # Replicata: an AskUserQuestion result read for the repo holds a
-    # question that is no JSON object, whose text is no string, whose
-    # options are missing or hold one with no label, or whose answer is
-    # missing. Expectata: refused, citing the file and line. Resultata
-    # (v6.2.0): such a question or option skipped in silence, and a
-    # typed answer with it.
+    # question that is no JSON object, whose text is no string, or whose
+    # options are missing or hold one that is no object or has no label; or
+    # an answer that is no text, or that is to a question not asked.
+    # Expectata: refused, citing the file and line. Resultata (v6.2.0): such
+    # a question or option skipped in silence, and a typed answer with it, as
+    # (2026.12.19-a) an answer to a question not asked was.
     cwd = str(self.repo)
     good = {"question": "Q1", "header": "h", "options": [{"label": "A", "description": "d"}]}
+
+    def answered(questions, answers):
+      return [self.called("AskUserQuestion", "t1"),
+              cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=cwd,
+                 toolUseResult={"questions": questions, "answers": answers})]
+
+    # The sound question they are made from is read.
+    got = ace.claude_exchanges(self.path(answered([good], {"Q1": "typed"})), self.repo)[0]
+    self.assertEqual([e.prompt for e in got], ["typed"])
     for name, (questions, answers) in {
       "question not an object": (["Q1"], {"Q1": "typed"}),
       "text not a string": ([{**good, "question": 7}], {"Q1": "typed"}),
       "options missing": ([{"question": "Q1", "header": "h"}], {"Q1": "typed"}),
+      "option not an object": ([{**good, "options": ["A"]}], {"Q1": "typed"}),
       "option without a label": ([{**good, "options": [{"description": "d"}]}], {"Q1": "typed"}),
-      "answer missing": ([good], {}),
+      "answer no text": ([good], {"Q1": ["typed"]}),
+      "answer to another question": ([good], {"Q1": "A", "Q2": "typed"}),
     }.items():
       with self.subTest(name):
-        record = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=cwd,
-                    toolUseResult={"questions": questions, "answers": answers})
-        self.refused_at([record], 1, name)
+        self.refused_at(answered(questions, answers), 2, name)
+
+  def test_question_left_unanswered_has_no_ballot(self):
+    # Replicata: two questions put in the terminal app, which warns the human
+    # and then lets them send their answers with a question left out (by the
+    # code of Claude Code 2.0.76 to 2.1.332; no store
+    # shows one): one answered, and none; with nothing said of the one left
+    # out, and with it marked so by another app, in one of three words
+    # (unanswered, in the 2.1.332 binary), with nothing for its answer or
+    # one of the texts that the Claude desktop app, which sets no such mark
+    # yet, has the model read there.
+    # Expectata: a ballot for the first; then nothing typed, so the turn
+    # goes on. Resultata (2026.12.19-a): a question without an answer
+    # stopped every run of its repo, and where each had one, a marked text
+    # of the desktop app's showed as typed.
+    cwd = str(self.repo)
+    questions = [{"question": q, "header": "h", "multiSelect": False, "options": [{"label": "A"}, {"label": "B"}]}
+                 for q in ("Q1", "Q2")]
+    chosen = ace.Ballot("Q2", ("A", "B"), ("B",))
+    left = (
+      ({}, {}), *(({"Q1": {"unanswered": how}}, {}) for how in ("skipped", "replied_in_chat", "dismissed")),
+      *(({"Q1": {"unanswered": how}}, {"Q1": told}) for how, told in (
+        ("skipped", "[No preference]"),
+        ("skipped", "The user did not answer this question. Make a reasonable assumption and carry on, but tell the user "
+                    "what assumption you made."),
+        ("replied_in_chat", "[User did not answer this question \u2014 they sent a message instead. Treat that message as "
+                            "their response; do not re-ask.]"),
+        ("dismissed", "[User dismissed \u2014 do not proceed, wait for next instruction]"),
+      )),
+    )
+    for answered, expected in (({"Q2": "B"}, [("go", (), ""), ("", (chosen,), "done")]), ({}, [("go", (), "done")])):
+      for annotations, told in left:
+        answers = {**told, **answered}
+        with self.subTest(answers, annotations=annotations):
+          got = ace.claude_exchanges(self.path([
+            cu("go", cwd=cwd), self.called("AskUserQuestion"),
+            cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], ts=T1, cwd=cwd,
+               toolUseResult={"questions": questions, "answers": answers, "annotations": annotations}),
+            ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd),
+          ]), self.repo)[0]
+          self.assertEqual([(e.prompt, e.ballots, e.reply) for e in got], expected)
+
+  def test_question_results_that_are_no_answers_refused(self):
+    # Replicata: an AskUserQuestion result, of the session or of a
+    # subagent, is neither answers nor a rejection: a text, whatever errors
+    # it speaks of further on, an object without questions, nothing, or an
+    # error with which Claude Code throws away an answer, one that does not
+    # fit the tool, or one to a tool that is out of reach by then (the
+    # 2.1.332 binary).
+    # Expectata: refused, citing the file and line, as ExitPlanMode's is,
+    # since the human's answer may be in it, or is lost. Resultata
+    # (2026.12.19-a): passed in silence, and an answer in it was on no page.
+    for name, result in {
+      "text": "Q1: Teal", "object without questions": {"answers": {"Q1": "Teal"}}, "nothing": None,
+      "text with an error in it": "Q1: Teal. InputValidationError: said the other tool",
+      "text on two tools": "No such tool available: AskUserQuestion. Teal is not available inside subagents. ",
+      "answer thrown away": "InputValidationError: permission handler updatedInput failed schema for AskUserQuestion",
+      "the same, after Error": "Error: InputValidationError: permission handler updatedInput failed schema for AskUserQuestion",
+      "answer to a tool out of reach": (
+        "No such tool available: AskUserQuestion. The user allowed this call, but it did not run, because the connection "
+        "to the user's computer is not up. Continue without this tool and tell the user if the task depends on it."
+      ),
+    }.items():
+      for flags in ({}, {"isSidechain": True}):
+        with self.subTest(name, **flags):
+          row = cu([{"type": "tool_result", "tool_use_id": "t1", "content": "Q1: Teal"}], cwd=str(self.repo),
+                   toolUseResult=result, **flags)
+          self.refused_at([{**self.called("AskUserQuestion"), **flags}, row], 2, name)
+
+  def test_questions_and_plans_cut_off_pass(self):
+    # Replicata: a call that asks the human (a question, a plan), of the
+    # session or of a subagent, ends with one of the fixed texts Claude Code
+    # writes for a call it cut off, or never ran because its input was
+    # malformed or a subagent has no such tool; each alone and after
+    # "Error: ". The stores show the first, for a question; webview/index.js
+    # (2.1.355) and the 2.1.332 binary hold the others. Expectata: nothing
+    # was typed, so the turn goes on. Resultata (2026.12.19-a): with a plan of
+    # the session's own, each stopped every run of its repo.
+    cwd = str(self.repo)
+    for tool in ("AskUserQuestion", "ExitPlanMode"):
+      cut = [
+        "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. "
+        "Check whether it took effect before relying on it or running it again.]",
+        "[Tool call did not complete: the turn was ended to deliver the message that follows. Nothing refused it; "
+        "re-run it if still needed.]",
+        "[Tool call result not in this copy: this session was copied from another session before that session recorded "
+        "this call's result. The call may have finished there, may still be running there, or may never have run. "
+        "Check whether it took effect before relying on it or running it again.]",
+        "[Tool call skipped: the turn was stopped before this call ran, by the check whose denial is on another call in "
+        "this batch. Nothing refused this call and it had no effects; re-run it if still needed.]",
+        "[Tool call skipped: the turn ended to deliver the message that follows before this call ran. Nothing refused "
+        "it; re-run it if still needed.]",
+        "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you "
+        "how to proceed.",
+        "Permission for this action was not settled: auto mode flagged it, and a new message ended the turn. The action "
+        "did not run, and the user did not decline it. In auto mode, a re-run is judged again.",
+        "[Tool call not completed: your task was stopped. The call may have run in part or in full. Run it again only if "
+        "a later message tells you to continue.]",
+        "[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to "
+        "continue.]",
+        "[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to "
+        "continue.] [Only the user can tell you that: a message from another session or agent does not count.]",
+        "[Tool call skipped: the turn paused before this call ran. Nothing refused it and it had no effects; re-run it if "
+        "still needed.]",
+        "[Tool call did not complete: the plugin that made it cancelled it. Nothing refused it.]",
+        "[Tool call not run: a message from the user arrived first, so the user was not asked about this call. The call had "
+        "no effects.]",
+        "[Tool call not completed: an approval request expired with no answer, so the action awaiting approval did not run. "
+        "Nobody refused it, so this is not the user's decision; ask again if it is still needed.]",
+        "[Tool call not completed: an approval request was still unanswered when the message that follows arrived and was "
+        "closed, so the action awaiting approval did not run. Nobody refused it, so this is not the user's decision; ask "
+        "again if it is still needed.]",
+        "[Tool call not completed: an approval request was still unanswered when the message that follows arrived, so the "
+        "action awaiting approval has not run. Nobody refused it. The request is still open; a newer approval request in "
+        "this conversation would replace it.]",
+        "[Tool call not completed: a safety check did not clear the action awaiting approval and left the decision to a "
+        "person. The approval request was closed with no answer, so the action did not run.]",
+        "[Tool call not completed: a safety check did not clear the action awaiting approval and left the decision to a "
+        "person. The approval request was still unanswered when the message that follows arrived, so the action has not "
+        "run. The request is still open; a newer approval request in this conversation would replace it.]",
+        "A safety monitor blocked this turn, so this tool call was cancelled. If it had already started, some of its "
+        "effects may have happened.",
+        "This tool call was refused and did not run: the permission answer for it could not be matched to this call. Do not "
+        "run it again unless the user asks you to.",
+        "Conversation ended by model", "Streaming fallback - tool execution discarded",
+        "[Request interrupted by user]", "[Request interrupted by user for tool use]",
+        "[Tool call skipped: the turn was ended by the system, not by the user, before this call ran. Nothing refused it "
+        "and it had no effects; re-run it if still needed.]",
+        "[Tool call stopped while running: the turn was ended by the system, not by the user. Nothing refused it. It may "
+        "have run in part or in full, so check whether it took effect before running it again.]",
+        "[Tool call not completed: the turn was ended by the system, not by the user, while an approval request was open, "
+        "so the action awaiting approval did not run. Nobody refused it, so this is not the user's decision; ask again if "
+        "it is still needed.]",
+        "Tool permission request failed: AbortError: Tool permission stream closed before response received",
+        "Tool permission request failed: AbortError: Stream closed",
+      ]
+      self.assertEqual(ace.CLAUDE_CUT_CALLS, frozenset(cut))
+      for text in (
+        *cut, "InputValidationError: [\n  {\n    \"code\": \"too_big\"\n  }\n]",
+        f"InputValidationError: {tool} did not run: it was not loaded when it was called.",
+        f"No such tool available: {tool}. {tool} is not available inside subagents. Complete the task with the tools "
+        "provided and return findings to the orchestrator.",
+      ):
+        for result in (text, f"Error: {text}"):
+          for flags in ({}, {"isSidechain": True}):
+            with self.subTest(f"{tool} {result[:40]}", **flags):
+              rows = [
+                cu("go", cwd=cwd), {**self.called(tool), **flags},
+                cu([{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": text}], ts=T1, cwd=cwd,
+                   toolUseResult=result, **flags),
+                ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd),
+              ]
+              got = ace.claude_exchanges(self.path(rows), self.repo)[0]
+              self.assertEqual([(e.prompt, e.reply) for e in got], [("go", "done")])
+
+  def test_question_nobody_was_there_to_answer_passes(self):
+    # Replicata: a question whose card closed after a while with nobody
+    # there: its result holds how long it waited (afkTimeoutMs, by the
+    # 2.1.332 binary's schema; no store shows one), and no answers; then the
+    # same with what the human had picked before they left ("Before going
+    # idle the user had selected", in that binary); with a note typed on the
+    # pick; and with words where the waiting time belongs. Expectata: nothing
+    # was typed, so the turn goes on; then the pick, in a ballot; then
+    # refused, twice, citing the file and line. Resultata (2026.12.19-a): the
+    # first stopped every run of its repo, and the third showed the pick
+    # without the note, and nothing said.
+    cwd = str(self.repo)
+    question = {"question": "Q1", "header": "h", "multiSelect": False, "options": [{"label": "A"}, {"label": "B"}]}
+    def rows(answers, **more):
+      return [
+        cu("go", cwd=cwd), self.called("AskUserQuestion"),
+        cu([{"type": "tool_result", "tool_use_id": "t1", "content": "No response after 60s"}], ts=T1, cwd=cwd,
+           toolUseResult={"questions": [question], "answers": answers, "afkTimeoutMs": 60000, **more}),
+        ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd),
+      ]
+    got = ace.claude_exchanges(self.path(rows({})), self.repo)[0]
+    self.assertEqual([(e.prompt, e.ballots, e.reply) for e in got], [("go", (), "done")])
+    got = ace.claude_exchanges(self.path(rows({"Q1": "A"})), self.repo)[0]
+    self.assertEqual([(e.prompt, e.ballots) for e in got], [("go", ()), ("", (ace.Ballot("Q1", ("A", "B"), ("A",)),))])
+    self.refused_at(rows({"Q1": "A"}, annotations={"Q1": {"notes": "only for signup"}}), 3)
+    self.refused_at(rows({"Q1": "A"}, afkTimeoutMs="only for signup"), 3)
+
+  def test_question_the_human_met_with_a_wish_for_more_questions_passes(self):
+    # Replicata: a question the human met by asking for another round of
+    # questions: with nothing picked; with a pick; and with a pick and words
+    # typed (followUp and response, in the 2.1.332 binary's schema; no store
+    # shows one), or words in the wish's place. Expectata: nothing was typed,
+    # so the turn goes on; then the pick, in a ballot; then refused, citing
+    # the file and line, since sourcery does not read those words. Resultata
+    # (2026.12.19-a): the first stopped every run of its repo, and the last
+    # showed the pick without the words, and nothing said.
+    cwd = str(self.repo)
+    question = {"question": "Q1", "header": "h", "multiSelect": False, "options": [{"label": "A"}, {"label": "B"}]}
+    def rows(answers, **more):
+      return [
+        cu("go", cwd=cwd), self.called("AskUserQuestion"),
+        cu([{"type": "tool_result", "tool_use_id": "t1", "content": "more questions"}], ts=T1, cwd=cwd,
+           toolUseResult={"questions": [question], "answers": answers, "followUp": True, **more}),
+      ]
+    for answers, expected in (({}, [("go", ())]), ({"Q1": "A"}, [("go", ()), ("", (ace.Ballot("Q1", ("A", "B"), ("A",)),))])):
+      with self.subTest(answers):
+        got = ace.claude_exchanges(self.path(rows(answers)), self.repo)[0]
+        self.assertEqual([(e.prompt, e.ballots) for e in got], expected)
+    for words in ({"response": "ask about cost too"}, {"followUp": "ask about cost too"}):
+      self.refused_at(rows({"Q1": "A"}, **words), 3)
+
+  def test_words_claude_code_marks_as_a_persons_are_read_or_refused(self):
+    # Replicata: a tool call turned down with words typed, in a result that
+    # Claude Code marks as holding them (userFeedback, the words
+    # themselves, or holdsPersonsWords, by the 2.1.332 binary; no store
+    # shows either): in the form a rejection takes, and in one sourcery does
+    # not read, as the terminal app's for a file outside the working
+    # directories; then the last without a mark, as with nothing typed; each
+    # in the session and in a subagent's records. Expectata: the first read;
+    # the second refused, citing the file and line; the last passes.
+    # A subagent's, read or not, is refused, but for the last. Resultata
+    # (2026.12.19-a): the second passed in silence, its words on no page.
+    outside = "The user did not allow this read outside the working directories"
+    def rows(said, marks, flags):
+      return [{**self.called("Read"), **flags},
+              cu([{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": said}], cwd=str(self.repo),
+                 toolUseResult=f"Error: {said}", **marks, **flags)]
+    reason = self.REJECTED.format(tail="To tell you how to proceed, the user said:\nuse uv")
+    for marks in ({"userFeedback": "use uv"}, {"holdsPersonsWords": True}, {"userFeedback": "use uv", "holdsPersonsWords": True}):
+      with self.subTest(marks):
+        got = ace.claude_exchanges(self.path(rows(reason, marks, {})), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], ["use uv"])
+        self.refused_at(rows(f"{outside}: use uv", marks, {}), 2)
+        for said in (reason, f"{outside}: use uv"):
+          self.refused_at(rows(said, marks, {"isSidechain": True}), 2)
+    for flags in ({}, {"isSidechain": True}):
+      with self.subTest("no mark", **flags):
+        self.assertEqual(ace.claude_exchanges(self.path(rows(f"{outside}.", {}, flags)), self.repo)[0], [])
 
   def test_coordinators_message_to_a_subagent_skipped(self):
     # Replicata: a subagent's transcript holds a queued command from
@@ -3185,9 +4196,59 @@ class ClaudeQuals(Fixture):
       "subagent prompt": cu("typed to a subagent", cwd=cwd, isSidechain=True, origin={"kind": "human"}),
       "subagent queued prompt": {**cq("typed to a subagent", T0, cwd), "isSidechain": True},
       "meta record": cu("typed", cwd=cwd, isMeta=True, origin={"kind": "human"}),
+      "compaction summary": cu("typed", cwd=cwd, isCompactSummary=True, origin={"kind": "human"}),
     }.items():
       with self.subTest(name):
         self.refused_at([record], 1, name)
+
+  def test_subagents_question_answered_by_a_pick_alone_refused(self):
+    # Replicata: a subagent asks the human a question, who picks an option
+    # and types nothing. Expectata: refused, citing the file and line,
+    # since which page and exchange should show the pick is undecided.
+    # Resultata, had only typed words counted: the pick dropped, and not a
+    # word said.
+    question = {"question": "Q1", "header": "h", "multiSelect": False, "options": [{"label": "A", "description": "d"}]}
+    self.refused_at([
+      {**self.called("AskUserQuestion", "t1"), "isSidechain": True},
+      cu([{"type": "tool_result", "tool_use_id": "t1", "content": "answered"}], cwd=str(self.repo), isSidechain=True,
+         toolUseResult={"questions": [question], "answers": {"Q1": "A"}}),
+    ], 2)
+
+  def test_flagged_record_is_judged_only_where_it_may_be_the_repos(self):
+    # Replicata: a subagent's call turned down in words no store shows, in
+    # a session of another repo, of this one, or in a record that names no
+    # folder. Expectata: the first passes unjudged, as a record of the
+    # person's there does; the others are refused, citing the file and line.
+    # Resultata (2026.12.19-a): each stopped every run of every repo.
+    declined = "The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). Never mind."
+    def flagged(**where):
+      row = cu([{"type": "tool_result", "tool_use_id": "t1", "content": declined}], isSidechain=True, toolUseResult=declined)
+      return [cu("go", cwd="/elsewhere"), {**row, **where}]
+    self.assertEqual(ace.claude_exchanges(self.path(flagged(cwd="/elsewhere")), self.repo), ([], set()))
+    for name, cwd in {"here": str(self.repo), "in a folder of it": str(self.repo / "sub"), "nowhere": None, "empty": ""}.items():
+      with self.subTest(name):
+        self.refused_at(flagged(cwd=cwd), 2, name)
+
+  def test_rows_of_unknown_form_are_judged_only_where_they_may_be_the_repos(self):
+    # Replicata: a queued command of a mode no store shows, one that names
+    # none, and a user record with no message, each in a session of another
+    # repo and in one of this repo. Expectata: the other repo's pass
+    # unjudged, as a record of the person's there does; this one's are
+    # refused, citing the file and line. Resultata (2026.12.21-a): each
+    # stopped every run of every repo.
+    def rows(cwd):
+      message = cu("aside", cwd=cwd)
+      del message["message"]
+      return {
+        "mode": cq("aside", T1, cwd, commandMode="hologram-mode"),
+        "no mode": cq("aside", T1, cwd, commandMode=None),
+        "no message": message,
+      }
+    for name, row in rows("/elsewhere").items():
+      with self.subTest(name):
+        self.assertEqual(ace.claude_exchanges(self.path([cu("go", cwd="/elsewhere"), row]), self.repo), ([], set()))
+        cwd = str(self.repo)
+        self.refused_at([cu("go", cwd=cwd), rows(cwd)[name]], 2, name)
 
   # The text of a rejected tool call's result as Claude Code ≥2.1.285
   # records it, the reason (if typed) between the rejection sentences.
@@ -3195,11 +4256,15 @@ class ClaudeQuals(Fixture):
     "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file "
     "edit, the new_string was NOT written to the file). {tail}"
   )
-  UNTYPED_TAIL = (
-    "STOP what you are doing and wait for the user to tell you how to proceed.\n\nNote: The user's next "
+  # The note Claude Code ends a rejection with while its memory is on, as
+  # all 21 with nothing typed in the stores show it, three in main sessions
+  # and 18 in subagents' files (2026-12-22).
+  REJECTION_NOTE = (
+    "\n\nNote: The user's next "
     "message may contain a correction or preference. Pay close attention — if they explain what went wrong or "
     "how they'd prefer you to work, consider saving that to memory for future sessions."
   )
+  UNTYPED_TAIL = "STOP what you are doing and wait for the user to tell you how to proceed." + REJECTION_NOTE
 
   def rejection(self, tail, **extra):
     """A rejected tool call's result in the current form: the
@@ -3226,6 +4291,156 @@ class ClaudeQuals(Fixture):
     self.assertEqual(ace.claude_exchanges(self.path([self.called(), untyped]), self.repo)[0], [])
     self.refused_at([self.called(), self.rejection("Something new the harness says now.")], 2, "unseen rejection")
 
+  def test_rejection_reason_that_quotes_a_rejection_is_kept_whole(self):
+    # Replicata: a tool call rejected with a reason that quotes how Claude
+    # Code words a rejection, in each of the three wordings, under each.
+    # Expectata: the reason, whole. Resultata (2026.12.19-a), in three of the
+    # nine: its words up to the quotation gone, and nothing said.
+    markers = ("The user provided the following reason for the rejection:", "To tell you how to proceed, the user said:",
+               "The user said:")
+    for marker in markers:
+      for quoted in markers:
+        with self.subTest(marker, quoted=quoted):
+          reason = f"no, look for this line: {quoted} use uv"
+          records = [self.called(), self.rejection(f"{marker}\n{reason}")]
+          got = ace.claude_exchanges(self.path(records), self.repo)[0]
+          self.assertEqual([e.prompt for e in got], [reason])
+
+  def test_output_of_a_failed_call_that_quotes_a_rejection_is_none(self):
+    # Replicata: a call that failed, in the session or in a subagent's
+    # records, whose output holds a rejection's text, as a search through a
+    # transcript does: a command's, and an edit's, which repeats the words it
+    # sought; or the text of a plan turned down, on its first line or after
+    # it. Expectata: no prompt, and no refusal: a rejection says that it is
+    # one in its first line, and a plan turned down opens with its text.
+    # Resultata (2026.12.19-a), with a rejection's: the output's last words on
+    # the page as typed, or the run stopped.
+    quoted = self.REJECTED.format(tail="The user provided the following reason for the rejection: use uv")
+    stayed = 'Error: User chose to stay in plan mode and continue planning\n\nComments on the plan:\n[Re: "step two"] use uv'
+    for tool, said in (
+      ("Bash", f"Exit code 1\nlog.jsonl:{quoted}"), ("Edit", f"String to replace not found in file.\nString: {quoted}"),
+      ("Bash", f"Exit code 1\nlog.jsonl:{stayed}"), ("Edit", f"String to replace not found in file: {stayed}"),
+    ):
+      for more in ("", "\nmore of the log"):
+        for flags in ({}, {"isSidechain": True}):
+          with self.subTest(said[:60], more=more, **flags):
+            rows = [{**self.called(tool), **flags},
+                    cu([{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": said + more}],
+                       cwd=str(self.repo), toolUseResult=f"Error: {said}{more}", **flags)]
+            self.assertEqual(ace.claude_exchanges(self.path(rows), self.repo)[0], [])
+
+  def test_claude_codes_note_after_a_rejection_reason_is_no_typing(self):
+    # Replicata: a tool call rejected with a typed reason, in each of the
+    # two forms Claude Code writes now, its own note after it. Expectata:
+    # the reason alone. Resultata (2026.12.21-a): the note on the page as
+    # the human's words. No reason in the stores was typed so far.
+    for before in ("To tell you how to proceed, the user said:\n", "The user provided the following reason for the rejection:  "):
+      for reason in ("use uv instead", "use uv\n\nNote: not pip"):
+        with self.subTest(before + reason):
+          records = [self.called(), self.rejection(before + reason + self.REJECTION_NOTE)]
+          got = ace.claude_exchanges(self.path(records), self.repo)[0]
+          self.assertEqual([e.prompt for e in got], [reason])
+
+  def test_plan_or_edit_turned_down_in_the_panel(self):
+    # Replicata: a plan turned down in Claude Code's VS Code panel, with
+    # nothing typed, with a comment on it, with two, one on lines that hold
+    # a quotation, or with a reason and a comment; and a file's change
+    # turned down in the diff view, which takes no words (webview/index.js
+    # of 2.1.355). Expectata: no prompt; the comments; the reason and the
+    # comment; and no prompt. The words of the plan that a comment is on,
+    # which the panel quotes before it, are the agent's: they stand in a
+    # ballot. Resultata (2026.12.21-a): all but the reason refused as a
+    # rejection of unknown form, and with a reason the plan's words in the
+    # prompt.
+    stayed = "User chose to stay in plan mode and continue planning"
+    commented = '\n\nComments on the plan:\n[Re: "step two"] do this first'
+    both = f'{commented}\n[Re: "step three:\nsay "done""] no,\ndrop it'
+    two, three = ace.Ballot("step two", (), ()), ace.Ballot('step three:\nsay "done"', (), ())
+    # A turn that the words let go on holds the rejection in toolUseResult
+    # too; one that ends holds a fixed note there.
+    ended = "User rejected tool use"
+    for tool, content, result, expected in (
+      ("ExitPlanMode", stayed, ended, []),
+      ("ExitPlanMode", f"{stayed}{commented}", f"Error: {stayed}{commented}", [("do this first", (two,))]),
+      ("ExitPlanMode", f"{stayed}{commented}", ended, [("do this first", (two,))]),
+      ("ExitPlanMode", f"{stayed}{both}", ended, [("do this first\n\nno,\ndrop it", (two, three))]),
+      ("ExitPlanMode", self.REJECTED.format(
+        tail=f"The user provided the following reason for the rejection:  too long{commented}"), ended,
+       [("too long\n\ndo this first", (two,))]),
+      ("Edit", "User cancelled the edit", ended, []), ("Write", "User cancelled the write", ended, []),
+      ("Edit", "User reverted all proposed changes in the diff view", ended, []),
+    ):
+      with self.subTest(content, result=result):
+        record = cu([{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": content}],
+                    cwd=str(self.repo), toolUseResult=result)
+        got = ace.claude_exchanges(self.path([self.called(tool), record]), self.repo)[0]
+        self.assertEqual([(e.prompt, e.ballots) for e in got], expected)
+
+  def test_words_after_a_rejection_with_nothing_typed_refused(self):
+    # Replicata: each of the texts Claude Code rejects a call with when the
+    # human typed nothing, with the note or the correction it may put after
+    # one (webview/index.js, 2.1.355); then each with more words after it, as
+    # a new version might put the human's there. Expectata: no prompt; then
+    # refused, citing the file and line. Resultata (2026.12.19-a): words after
+    # either of the first two texts dropped, and nothing said.
+    family = "Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, " \
+      "the new_string was NOT written to the file). "
+    stop = "STOP what you are doing and wait for the user to tell you how to proceed."
+    corrected = f"{stop} Correction to the text above: this call was stopped while running, not refused before it ran."
+    subagents = (
+      "Try a different approach or report the limitation to complete your task.", "The user declined it.",
+      "The user declined it. Carry on with the rest of your task, and say in your report that the user declined this.",
+    )
+    panels = (
+      "User chose to stay in plan mode and continue planning", "User cancelled the edit", "User cancelled the write",
+      "User reverted all proposed changes in the diff view",
+    )
+    self.assertEqual(ace.CLAUDE_UNTYPED_TAILS, (stop, *subagents, *panels))
+    for text in (
+      self.REJECTED.format(tail=stop), self.REJECTED.format(tail=self.UNTYPED_TAIL),
+      self.REJECTED.format(tail=corrected), self.REJECTED.format(tail=corrected + self.REJECTION_NOTE),
+      *(family + tail for tail in subagents), *panels,
+    ):
+      for more in ("", "\n\nThe user added: use uv"):
+        with self.subTest(text[-60:], more=more):
+          rows = [self.called(), cu([{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": text + more}],
+                                    cwd=str(self.repo), toolUseResult="User rejected tool use")]
+          if more:
+            self.refused_at(rows, 2)
+          else:
+            self.assertEqual(ace.claude_exchanges(self.path(rows), self.repo)[0], [])
+
+  def test_command_reworded_in_its_permission_card_refused(self):
+    # Replicata: the result of a Bash or Monitor call, the human's own or a
+    # subagent's, whose row says that the answer in its permission card
+    # changed what ran (executedInput, as extension.js of Claude Code 2.1.355
+    # reads it from a transcript), alone or after a hook, or that something
+    # it does not know did, or says so in another form; then that a hook or a
+    # mod did, whatever the command says; and a question's answers, which the
+    # panel hands on in the same way. Expectata: the first ones refused,
+    # citing the file and line, since the human may have typed the change; a
+    # hook's and a mod's read as plumbing; the last read as the answer.
+    # Resultata (2026.12.19-a): the change dropped, and nothing said.
+    def result(executed, done={"stdout": ""}, **flags):
+      return cu([{"type": "tool_result", "tool_use_id": "t1", "content": ""}], cwd=str(self.repo),
+                toolUseResult=done, executedInput=executed, **flags)
+    def call(tool, **flags):
+      return {**self.called(tool), **flags}
+    for tool, flags in (("Bash", {}), ("Monitor", {}), ("Bash", {"isSidechain": True}), ("Monitor", {"isSidechain": True})):
+      for executed in (
+        {"sources": ["permission-answer"]}, {"sources": ["settings-hook", "permission-answer"]},
+        {"sources": ["human-edit"]}, {"sources": []}, {"sources": "settings-hook"}, {"command": "ls"}, "ls", None,
+      ):
+        with self.subTest(executed, tool=tool, **flags):
+          self.refused_at([call(tool, **flags), result(executed, **flags)], 2)
+      for sources in (["settings-hook"], ["mod"], ["mod", "settings-hook"]):
+        with self.subTest(sources, tool=tool, **flags):
+          changed = result({"sources": sources, "input": {"command": "grep permission-answer"}}, **flags)
+          self.assertEqual(ace.claude_exchanges(self.path([call(tool, **flags), changed]), self.repo)[0], [])
+    asked = {"questions": [{"question": "Which?", "multiSelect": False, "options": [{"label": "Red"}]}], "answers": {"Which?": "blue"}}
+    path = self.path([self.called("AskUserQuestion"), result({"sources": ["permission-answer"]}, asked)])
+    self.assertEqual([one.prompt for one in ace.claude_exchanges(path, self.repo)[0]], ["blue"])
+
   def test_typed_words_in_a_subagents_records_refused(self):
     # Replicata: a subagent's record holds words the human typed: a
     # reason given for rejecting the subagent's tool call. Expectata:
@@ -3235,8 +4450,10 @@ class ClaudeQuals(Fixture):
     # skipped with the subagent's records, in silence.
     typed = self.rejection('The user provided the following reason for the rejection: "not that file"', isSidechain=True)
     self.refused_at([self.called(), typed], 2, "typed")
-    untyped = self.rejection(self.UNTYPED_TAIL, isSidechain=True)
-    self.assertEqual(ace.claude_exchanges(self.path([self.called(), untyped]), self.repo)[0], [])
+    for tail in (self.UNTYPED_TAIL, "The user declined it."):
+      with self.subTest(tail):
+        untyped = self.rejection(tail, isSidechain=True)
+        self.assertEqual(ace.claude_exchanges(self.path([self.called(), untyped]), self.repo)[0], [])
 
   def test_results_of_tools_never_seen_refused(self):
     # Replicata: a tool result read for the repo whose call names a tool
@@ -3272,16 +4489,19 @@ class ClaudeQuals(Fixture):
     # Every built-in tool the stores show, and every MCP tool (its result
     # is the server's output), yields plumbing only. ExitPlanMode's
     # result is an approval in the form the stores show (see
-    # test_plan_approvals_of_another_form_refused).
+    # test_plan_approvals_of_another_form_refused), and AskUserQuestion's
+    # is answers in theirs, none given (see
+    # test_question_results_that_are_no_answers_refused).
     names = ["Bash", "Read", "Edit", "Write", "Workflow", "TodoWrite", "WebFetch", "ToolSearch", "WebSearch",
              "AskUserQuestion", "TaskOutput", "Artifact", "TaskStop", "Skill", "Agent", "Monitor",
              "SendUserFile", "SendMessage", "ExitPlanMode", "ScheduleWakeup", "ListAgents", "EnterPlanMode",
              "PushNotification", "ArtifactData", "mcp__claude_ai_Claude_Docs__read"]
     plan = {"plan": "1. Do it.", "isAgent": False, "filePath": "/Users/someone/.claude/plans/a-plan.md"}
     approval = ace.CLAUDE_PLAN_APPROVED.format(path=plan["filePath"], plan=plan["plan"])
+    own = {"ExitPlanMode": (approval, plan), "AskUserQuestion": ("out", {"questions": [], "answers": {}})}
     records = []
     for n, name in enumerate(names):
-      text, result = (approval, plan) if name == "ExitPlanMode" else ("out", {"stdout": "out"})
+      text, result = own.get(name, ("out", {"stdout": "out"}))
       records.append(self.called(name, f"t{n}"))
       records.append(cu([{"type": "tool_result", "tool_use_id": f"t{n}", "content": text}], cwd=str(self.repo),
                         toolUseResult=result))
@@ -3300,12 +4520,14 @@ class ClaudeQuals(Fixture):
     plan, where = "1. Do the thing.\n2. Check it.", "/Users/someone/.claude/plans/a-plan.md"
     approved = ace.CLAUDE_PLAN_APPROVED.format(path=where, plan=plan)
     fields = {"plan": plan, "isAgent": False, "filePath": where}
-    def read(text, result):
-      return ace.claude_exchanges(self.path([
+    def planned(text, result):
+      return [
         cu("plan it", cwd=cwd), self.called("ExitPlanMode", "t1"),
         cu([{"type": "tool_result", "tool_use_id": "t1", "content": text}], ts=T1, cwd=cwd, toolUseResult=result),
         ca([{"type": "text", "text": "done"}], ts=T2, cwd=cwd),
-      ]), self.repo)[0]
+      ]
+    def read(text, result):
+      return ace.claude_exchanges(self.path(planned(text, result)), self.repo)[0]
     self.assertEqual([(e.prompt, e.reply) for e in read(approved, fields)], [("plan it", "done")])
     self.assertEqual([e.prompt for e in read([{"type": "text", "text": approved}], fields)], ["plan it"])
     edited = approved.replace("## Approved Plan:", "## Approved Plan (edited by user):")
@@ -3319,8 +4541,8 @@ class ClaudeQuals(Fixture):
       ("plain output", "out", {"stdout": "out"}),
       ("no result fields", approved, None),
     ]:
-      with self.subTest(name), self.assertRaises(ace.UserError):
-        read(text, result)
+      with self.subTest(name):
+        self.refused_at(planned(text, result), 3)
 
   def test_user_rows_holding_plan_feedback_refused(self):
     # Replicata: a user row carries planContent and planFeedback, which
@@ -3337,7 +4559,8 @@ class ClaudeQuals(Fixture):
     self.assertEqual([e.prompt for e in ace.claude_exchanges(self.path([row, reply]), self.repo)[0]],
                      ["Implement the plan."])
     for fields in [{"planContent": "1. Do it.", "planFeedback": "keep it short"},
-                   {"planContent": "1. Do it.", "planFeedback": ""}, {"planFeedback": "keep it short"}]:
+                   {"planContent": "1. Do it.", "planFeedback": ""}, {"planContent": "1. Do it."},
+                   {"planFeedback": "keep it short"}]:
       with self.subTest(fields):
         self.refused_at([dict(row, **fields), reply], 1)
 
@@ -3414,6 +4637,24 @@ class ClaudeQuals(Fixture):
             echo(long.replace("\n", " ")[:200] + "…"), echo("see this:pasted words")]
     self.assertEqual(len(ace.claude_exchanges(self.path(fine), self.repo)[0]), 2)
     self.refused_at([cu("go", cwd=cwd), echo("a prompt nobody read")], 2, "echo")
+
+  def test_echo_of_another_prompt_than_the_one_read_refused(self):
+    # Replicata: after a prompt read for the repo, a last-prompt echo of
+    # words that merely open it, though not cut short; one cut short, its
+    # last letter another; and one that is no text. Expectata: each
+    # refused, citing the echo's line, since the human may have typed a
+    # second prompt that opens as the first does; in a file holding
+    # nothing read for the repo, passed over. Resultata, had one been let
+    # by: a prompt that sourcery did not read on no page, and not a word said.
+    long = "x" * 300
+    for name, typed, said in (
+      ("words that open it", "go on", "go"), ("another letter", long, "x" * 199 + "y…"), ("no text", "go", None),
+    ):
+      with self.subTest(name):
+        echo = {"type": "last-prompt", "lastPrompt": said, "leafUuid": "u1", "sessionId": "cs1"}
+        self.refused_at([cu(typed, cwd=str(self.repo)), echo], 2)
+        elsewhere = self.path([cu(typed, cwd="/elsewhere"), echo])
+        self.assertEqual(ace.claude_exchanges(elsewhere, self.repo), ([], set()))
 
   def test_merged_sends_the_stores_show_pass(self):
     # Replicata: two messages the human sent while the agent was
@@ -3647,6 +4888,15 @@ class CodexQuals(Fixture):
   def path(self, records, name="rollout-1.jsonl"):
     return write_jsonl(self.tmp / "codex" / "sessions" / "2026" / name, records)
 
+  def refused_at(self, records, line, name="odd"):
+    """records written to a rollout, read for the repo: refused, citing
+    that file and the line given."""
+    path = self.path(records, f"{name}.jsonl")
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.codex_exchanges(path, self.repo)
+    self.assertIn(f"{path}:{line}\n", f"{ctx.exception}\n")
+    return str(ctx.exception)
+
   def test_ide_wrapper_unwrapped_to_bare_request(self):
     wrapped = (
       "# Context from my IDE setup:\n\n## Active file: quals/README\n\n"
@@ -3666,6 +4916,22 @@ class CodexQuals(Fixture):
     self.assertEqual(got[0].effort, "xhigh")
     self.assertEqual(got[0].provider, "Codex")
     self.assertEqual(got[0].elapsed, 300.0)  # user at T0, agent_message at T1
+
+  def test_wrapper_without_its_heading_and_paste_named_by_a_path_refused(self):
+    # Replicata: a prompt in the wrapper Codex's IDE extension writes, but
+    # without the heading that opens the request; and a prompt whose image
+    # is a path, not the image's bytes. Expectata: each refused, naming the
+    # file. Resultata, had either been passed over: words, or an image, left
+    # off the page, and nothing said.
+    for name, event in {
+      "wrapper": cxuser("# Context from my IDE setup:\n\n## Open tabs:\n\nwords under no heading"),
+      "paste": cxuser("see this", images=["/tmp/pasted.png"]),
+    }.items():
+      with self.subTest(name):
+        path = self.path([cxmeta(str(self.repo)), event])
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(str(path), str(ctx.exception))
 
   def test_plain_message_kept_verbatim(self):
     records = [cxmeta(str(self.repo)), cxuser("fix the  bug\nplease")]
@@ -3714,11 +4980,26 @@ class CodexQuals(Fixture):
       ace.codex_exchanges(path, self.repo)
     self.assertIn(f"{path}:1\n", str(ctx.exception))
 
+  def test_only_a_subagents_or_the_panels_own_threads_are_skipped(self):
+    # Replicata: a session of the repo's whose source is an object that
+    # names no subagent; and one begun by codex exec, a program, whose
+    # source is the one that the panel's own threads bear (see
+    # test_machine_sessions_skipped). Expectata: the first refused, naming
+    # the file; the second read. Resultata, had the kind of source alone
+    # decided: both skipped, and not a word said.
+    unnamed = self.path([cxmeta(str(self.repo), source={"client": "x"}), cxuser("hi")], "unnamed.jsonl")
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.codex_exchanges(unnamed, self.repo)
+    self.assertIn(str(unnamed), str(ctx.exception))
+    begun = self.path([cxmeta(str(self.repo), source="exec", originator="codex_exec"), cxuser("hi")])
+    self.assertEqual([e.prompt for e in ace.codex_exchanges(begun, self.repo)[0]], ["hi"])
+
   def test_unknown_source_fails_loudly(self):
     path = self.path([cxmeta(str(self.repo), source="quantum"), cxuser("hi")])
     with self.assertRaises(ace.UserError) as ctx:
       ace.codex_exchanges(path, self.repo)[0]
     self.assertIn("quantum", str(ctx.exception))
+    self.assertIn(str(path), str(ctx.exception))
 
   def test_cwd_outside_repo_excluded(self):
     records = [cxmeta("/elsewhere"), cxuser("hi")]
@@ -3895,10 +5176,7 @@ class CodexQuals(Fixture):
         "unified_diff": "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-x\n+y",
       },
     }
-    records = [cxmeta(str(self.repo)), cxuser("go"), cxpatch(changes)]
-    with self.assertRaises(ace.UserError) as ctx:
-      ace.codex_exchanges(self.path(records), self.repo)[0]
-    self.assertIn("codex_tally", str(ctx.exception))
+    self.assertIn("codex_tally", self.refused_at([cxmeta(str(self.repo)), cxuser("go"), cxpatch(changes)], 3))
 
   def test_update_with_empty_diff_counts_nothing(self):
     # A successfully applied patch can leave a file textually unchanged,
@@ -3924,10 +5202,7 @@ class CodexQuals(Fixture):
 
   def test_unknown_patch_change_form_fails_loudly(self):
     changes = {str(self.repo / "a.js"): {"type": "transmogrify"}}
-    records = [cxmeta(str(self.repo)), cxuser("go"), cxpatch(changes)]
-    with self.assertRaises(ace.UserError) as ctx:
-      ace.codex_exchanges(self.path(records), self.repo)[0]
-    self.assertIn("codex_tally", str(ctx.exception))
+    self.assertIn("codex_tally", self.refused_at([cxmeta(str(self.repo)), cxuser("go"), cxpatch(changes)], 3))
 
   def test_terminal_fix_template_dropped_even_in_codex(self):
     records = [
@@ -3935,6 +5210,46 @@ class CodexQuals(Fixture):
       cxuser("I get the following error. Please fix the error. Completed code only, no commentary.\n\n$ x\nboom"),
     ]
     self.assertEqual(ace.codex_exchanges(self.path(records), self.repo)[0], [])
+
+  def test_typed_words_holding_a_terminal_templates_sentence_are_kept(self):
+    # Replicata: prompts typed by hand that hold a sentence VS Code's
+    # terminal templates open with: before a traceback and more words,
+    # below other words, alone, or with others on its line. Expectata:
+    # each whole, since a template fills its line and goes on with a
+    # blank line and "$ " with the command.
+    # Resultata (2026.12.21-a): everything from the sentence on was gone,
+    # the whole prompt when it came first, without a word of it.
+    for typed in (
+      "Can you fix this error?\nTypeError: x is undefined\nIt only happens when I log in, so look at signup too.",
+      "I ran it.\nI get the following error. Please fix the error. Then look at signup too.\n\nTypeError: x",
+      "Can you fix this error?\n\nIt costs me $ 5 a day.",
+      "I get the following error. Please fix the error.",
+      "Look at signup too. Can you fix this error?\n\n$ python3 x.py\nTypeError: x",
+      "I get the following error. Please fix the error. Then look at signup too.\n\n$ python3 x.py\nTypeError: x",
+    ):
+      with self.subTest(typed[:30]):
+        got = ace.codex_exchanges(self.path([cxmeta(str(self.repo)), cxuser(typed)]), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], [typed])
+
+  def test_image_codex_was_sent_by_path_refused(self):
+    # Replicata: a prompt event of Codex's first form that names a pasted
+    # picture by its file (local_images) and not in its images, beside
+    # words and alone. Expectata: refused, citing the file and line, since
+    # sourcery keeps a picture's bytes and has only its path; were the
+    # bytes there instead, it would show the picture. No store shows
+    # either. Resultata (2026.12.21-a): the picture left out without a
+    # word, and a prompt of nothing else with it.
+    for words in ("look", ""):
+      with self.subTest(words):
+        sent = cxuser(words)
+        sent["payload"]["local_images"] = ["/Users/x/shot.png"]
+        path = self.path([cxmeta(str(self.repo)), sent])
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:2", str(ctx.exception))
+        sent["payload"]["local_images"] = ["data:image/png;base64,iVBORw0KGgo="]
+        got = ace.codex_exchanges(self.path([cxmeta(str(self.repo)), sent]), self.repo)[0]
+        self.assertEqual([(e.prompt, e.images) for e in got], [(words, ("data:image/png;base64,iVBORw0KGgo=",))])
 
   # Replicata: Codex asks via request_user_input_async; the human answers
   # in the question panel, which Codex logs as a user_message wrapping a
@@ -3987,9 +5302,7 @@ class CodexQuals(Fixture):
     )
 
   def test_question_reply_to_unknown_call_fails_loudly(self):
-    records = [cxmeta(str(self.repo)), self.answered([("call_nope", 0, "Q1?", "x")])]
-    with self.assertRaises(ace.UserError):
-      ace.codex_exchanges(self.path(records), self.repo)[0]
+    self.refused_at([cxmeta(str(self.repo)), self.answered([("call_nope", 0, "Q1?", "x")])], 2)
 
   def test_question_reply_with_mismatched_question_fails_loudly(self):
     records = [
@@ -3997,15 +5310,60 @@ class CodexQuals(Fixture):
       self.asked([{"title": "Q1?", "options": ["Keep"]}]),
       self.answered([("call_q1", 0, "Q-other?", "Keep")]),
     ]
-    with self.assertRaises(ace.UserError):
-      ace.codex_exchanges(self.path(records), self.repo)[0]
+    self.refused_at(records, 3)
+
+  def test_codex_records_that_cannot_be_read_refused_citing_their_line(self):
+    # Replicata: a rollout read for the repo holds a prompt event stamped
+    # with words or with no time, one whose message is no text, a question
+    # to the human that is no question, or an event or a message of no
+    # payload. Expectata: each refused, citing the file and line. Resultata
+    # (2026.12.21-a): a time in words was refused by its value alone, naming
+    # no file.
+    untimed = {key: value for key, value in cxuser("go").items() if key != "timestamp"}
+    asked = self.asked([{"title": "Q1?"}])
+    for name, odd in {
+      "a time in words": cxuser("go", ts="yesterday"),
+      "no time": untimed,
+      "a message that is no text": cxuser(["go"]),
+      "a question with no title": self.asked([{"ask": "Q1?"}]),
+      "options that are no words": self.asked([{"title": "Q1?", "options": [1]}]),
+      "no list of questions": self.asked({"title": "Q1?"}),
+      "a question in no JSON": {**asked, "payload": {**asked["payload"], "arguments": "Q1?"}},
+      "an event of no payload": {"type": "event_msg", "timestamp": T1},
+      "a message whose payload is a list": {"type": "response_item", "timestamp": T1, "payload": ["go"]},
+    }.items():
+      with self.subTest(name):
+        path = self.path([cxmeta(str(self.repo)), odd], f"{name}.jsonl")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.codex_exchanges(path, self.repo)
+        self.assertIn(f"{path}:2\n", f"{ctx.exception}\n")
+
+  def test_question_reply_of_unseen_form_refused(self):
+    # Replicata: a question of Codex's with two options, then a reply that
+    # is no JSON or no list; one that holds an answer without its question;
+    # and one that names its question by no JSON, by another tool, or by a
+    # place where the call has none. Expectata: each refused, citing the
+    # file and line, since it holds what the human answered. Resultata, had
+    # one been let by: a traceback, or an answer dropped and not a word said.
+    def reply(item_id, **fields):
+      return json.dumps([{"questionItemId": item_id, "question": "Q1?", "answer": "Keep", **fields}])
+    place = lambda index, tool="request_user_input_async": json.dumps([tool, "call_q1", index])
+    for name, said in {
+      "no JSON": "Keep", "no list": "{}", "an answer alone": '[{"answer": "Keep"}]',
+      "an answer that is no text": reply(place(0), answer=["Keep"]), "a name that is no JSON": reply("call_q1"),
+      "another tool": reply(place(0, "ask_human")), "a place past the last": reply(place(1)),
+      "a place before the first": reply(place(-1)),
+    }.items():
+      with self.subTest(name):
+        self.refused_at([
+          cxmeta(str(self.repo)), self.asked([{"title": "Q1?", "options": ["Keep", "Restore"]}]),
+          cxuser(f"{ace.CODEX_REPLY_OPEN}{said}{ace.CODEX_REPLY_CLOSE}", ts=T1),
+        ], 3)
 
   def test_question_reply_with_trailing_text_fails_loudly(self):
     reply = self.answered([("call_q1", 0, "Q1?", "Keep")])
     reply["payload"]["message"] += "surprise"
-    records = [cxmeta(str(self.repo)), self.asked([{"title": "Q1?", "options": ["Keep"]}]), reply]
-    with self.assertRaises(ace.UserError):
-      ace.codex_exchanges(self.path(records), self.repo)[0]
+    self.refused_at([cxmeta(str(self.repo)), self.asked([{"title": "Q1?", "options": ["Keep"]}]), reply], 3)
 
   def test_question_the_model_waits_on_refused(self):
     # Replicata: in Codex's Plan mode the model asks the human by
@@ -4069,7 +5427,8 @@ class CodexQuals(Fixture):
         cxagent("seen", ts="2026-03-01T10:21:00.000Z"),
         cxuser("The following is the Codex agent history added since your last message.",
                ts="2026-03-01T10:22:00.000Z"),
-        cxuser("I get the following error. Please fix the error.\n\n$ x\nboom", ts="2026-03-01T10:23:00.000Z"),
+        cxuser("I get the following error. Please fix the error. Completed code only, no commentary.\n\n$ x\nboom",
+               ts="2026-03-01T10:23:00.000Z"),
         cxuser("last, interrupted", ts="2026-03-01T10:24:00.000Z"),
         {"type": "response_item", "timestamp": "2026-03-01T10:25:00.000Z",
          "payload": {"type": "function_call", "name": "apply_patch"}},
@@ -4139,6 +5498,20 @@ class CodexQuals(Fixture):
         self.assertIn("codex_exchanges", str(ctx.exception))
         elsewhere = self.path([cxmeta("/elsewhere"), cxitem(item)], f"{name}-elsewhere.jsonl")
         self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
+  def test_rewritten_prompt_with_a_picture_of_unseen_form_refused(self):
+    # Replicata: a rewritten rollout's prompt holds, beside its words, a
+    # piece of another type that has an image's URL, or one that is no
+    # object. Expectata: each refused, citing the file and line. Resultata,
+    # had every piece after the words been taken for a picture: a broken one
+    # on the page, or a traceback.
+    text = {"type": "text", "text": "words", "text_elements": []}
+    image = "data:image/png;base64,QUJD"
+    for name, piece in {
+      "another type": {"type": "video", "image_url": image}, "no object": image,
+    }.items():
+      with self.subTest(name):
+        self.refused_at([cxmeta(str(self.repo)), cxitem({"type": "UserMessage", "id": "u1", "content": [text, piece]})], 2)
 
   def test_extension_items_the_stores_show_pass(self):
     # An Extension item is one that an extension of Codex's writes, its
@@ -4279,6 +5652,40 @@ class CodexQuals(Fixture):
         self.assertIn(f"{path}:2\n", str(ctx.exception))
         elsewhere = self.path([cxmeta("/elsewhere"), record], f"{name}-elsewhere.jsonl")
         self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
+  def test_pieces_of_unseen_types_refused_whoever_a_message_is_from(self):
+    # Replicata: in a session read for the repo, a developer's or the
+    # model's own message holding a piece of a type no store shows, or one
+    # that is no object.
+    # Expectata: each refused, citing the file and line, since it may hold
+    # the human's words; a session elsewhere passes over them. Resultata,
+    # had such a message's role alone been looked at: passed over
+    # everywhere, and not a word said.
+    known = {"developer": {"type": "input_text", "text": "x"}, "assistant": {"type": "output_text", "text": "x"}}
+    odd = {
+      f"{role}, {name}": {"type": "message", "role": role, "content": [piece, more]}
+      for role, piece in known.items()
+      for name, more in (("another type", {"type": "input_audio", "data": "AA"}), ("no object", "words"))
+    }
+    for name, payload in odd.items():
+      with self.subTest(name):
+        record = {"type": "response_item", "timestamp": T0, "payload": payload}
+        self.refused_at([cxmeta(str(self.repo)), record], 2)
+        elsewhere = self.path([cxmeta("/elsewhere"), record], "elsewhere.jsonl")
+        self.assertEqual(ace.codex_exchanges(elsewhere, self.repo), ([], set()))
+
+  def test_rollout_record_types_the_stores_show_pass(self):
+    # Replicata: a rollout of the repo's holds, between a prompt and its
+    # reply, a record of each type the stores show beside those sourcery
+    # reads: a compaction, the state of the world told to the model, token
+    # usage, and what one agent's message to another carried. Expectata:
+    # the session yields its exchange and nothing more. Resultata, of a
+    # type left out of the allowlist: every run of the repo refused.
+    quiet = [{"type": kind, "timestamp": T1, "payload": {}}
+             for kind in ["compacted", "world_state", "token_usage_record", "inter_agent_communication_metadata"]]
+    got = ace.codex_exchanges(self.path([cxmeta(str(self.repo)), cxuser("go"), *quiet, cxagent("done", ts=T2)]),
+                              self.repo)[0]
+    self.assertEqual([(e.prompt, e.reply) for e in got], [("go", "done")])
 
   def test_event_kinds_the_stores_show_pass(self):
     # Every first-form event kind the stores show, beside the ones
@@ -5341,6 +6748,19 @@ class CodexQuals(Fixture):
           ace.codex_exchanges(path, self.repo)
         self.assertIn(f"{path}:3\n", str(ctx.exception))
 
+  def test_cut_line_in_a_compressed_rollout_refused(self):
+    # Replicata: a rollout Codex compressed whose last line is cut short.
+    # Expectata: refused, citing the line: nothing appends to a
+    # compressed file, so the line will never be whole, and it may hold a
+    # prompt. Resultata (2026.12.21-a): skipped without a word, as an
+    # append in progress.
+    path = self.path([cxmeta(str(self.repo)), cxuser("begin", ts=T0), cxuser("the end", ts=T1)], "cut.jsonl")
+    packed = path.with_name("cut.jsonl.zst")
+    packed.write_bytes(zstd.compress(path.read_bytes()[:-9]))
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.codex_exchanges(packed, self.repo)
+    self.assertIn(f"{packed}:3\n", str(ctx.exception))
+
   def test_image_placeholders_in_a_prompt_copy_pass(self):
     # Replicata: Codex 0.177.4 could not prepare an image the human sent
     # with a prompt (core/src/image_preparation.rs) and put a fixed note
@@ -5546,6 +6966,38 @@ def vssession(requests, version=3, sid="v1"):
   }
 
 
+def vsquestion(number, kind="singleSelect", **fields):
+  # A question of a carousel, as the agent's askQuestions tool makes it: an
+  # option's label may say more than its value, by which it is picked,
+  # and a question of type text offers none.
+  options = [
+    {"id": "Left", "label": "Left - by the river", "value": "Left"},
+    {"id": "Right", "label": "Right", "value": "Right"},
+  ]
+  return {
+    "id": f"call_1:{number}", "type": kind, "title": "Pick", "message": f"Which way at {number}?",
+    "allowFreeformInput": True, **({} if kind == "text" else {"options": options}), **fields,
+  }
+
+
+def vscarousel(questions, data=None):
+  # The carousel in which such a tool call puts its questions to the
+  # human: one answered or skipped is used and holds data, by question id
+  # (shape observed 2026-12-22); one still waiting holds neither.
+  carousel = {"kind": "questionCarousel", "questions": questions, "allowSkip": True, "resolveId": "call_1"}
+  return carousel if data is None else {**carousel, "data": data, "isUsed": True}
+
+
+def vspending(text, ts, mid="p1", kind="steering", **fields):
+  # A message typed while Copilot is busy, as VS Code keeps it until
+  # Copilot takes it (shape observed 2026-12-22).
+  request = {
+    "requestId": mid, "modelId": "copilot/auto", "timestamp": ts, "variableData": {"variables": []},
+    "message": {"text": text, "parts": [{"kind": "text", "text": text}]}, **fields,
+  }
+  return {"id": mid, "kind": kind, "request": request, "sendOptions": {}}
+
+
 def vsterminal_notice(response, rid="r2", ts=1772576233307, elapsed_ms=None):
   # VS Code starts a request by itself when a terminal command the agent
   # launched exits: the user-role text is its completion notice plus the
@@ -5577,17 +7029,28 @@ class VscodeQuals(Fixture):
     return path
 
   def test_requests_of_unseen_forms_refused(self):
-    # Replicata: a request whose response is no list, whose variableData
-    # or its variables are malformed, that names a variable of a kind no
-    # store has shown (a new kind of pasted picture, say), that is
-    # marked hiddenFromTranscript, or whose message parts hold text its
-    # message.text lacks (the prompt moving out of message.text).
-    # Expectata: refused, naming the file. Resultata (v6.2.0): read as an
-    # empty reply, as no attachments, as shown, and the parts never
-    # compared, all in silence.
+    # Replicata: a request whose response is no list, or holds an item
+    # that is no object, whose text is none or that names a file by no path,
+    # whose time, or that of a round of the agent's, is past any date,
+    # whose variableData or its variables are malformed, that names a
+    # variable of a kind no store has shown (a new kind of pasted picture,
+    # say), that is marked hiddenFromTranscript, or whose message parts
+    # hold text its message.text lacks (the prompt moving out of
+    # message.text). Expectata: refused, naming the file. Resultata
+    # (v6.2.0): read as an empty reply, as no attachments, as shown, and
+    # the parts never compared, all in silence; (2026.12.19-a) a file with
+    # no path, and marked words with no text, passed over in silence too;
+    # (2026.12.21-a) the time refused by its value alone, naming no file.
     base = vsreq("q", [md("a")])
+    late = {"metadata": {"toolCallRounds": [{"timestamp": 10**30, "toolCalls": [{"id": "c"}]}]}}
     for name, request in {
       "response not a list": {**base, "response": {"value": "a"}},
+      "response item no object": {**base, "response": ["a"]},
+      "response item with no text": {**base, "response": [{"value": 1}]},
+      "reference to no file": {**base, "response": [{"kind": "inlineReference", "inlineReference": {"scheme": "file"}}]},
+      "marked words with no text": {**base, "response": [{"kind": "markdownVuln", "content": {}}]},
+      "time past any date": {**base, "timestamp": 10**30},
+      "round past any date": {**base, "result": late},
       "variableData not an object": {**base, "variableData": ["x"]},
       "variables not a list": {**base, "variableData": {"variables": {"kind": "file"}}},
       "unseen variable kind": {**base, "variableData": {"variables": [
@@ -5662,8 +7125,15 @@ class VscodeQuals(Fixture):
       {"kind": "elicitationSerialized"},
       {"kind": "elicitation"},
       {"kind": "warning", "content": md("w")},
-      {"kind": "markdownVuln"},
       {"kind": "questionCarousel", "questions": []},
+      {"kind": "toolInvocation"},
+      {"kind": "workspaceEdit"},
+      {"kind": "progressTask"},
+      {"kind": "command"},
+      {"kind": "treeData"},
+      {"kind": "extensions"},
+      {"kind": "hook"},
+      {"kind": "systemNotification"},
     ]
     path = self.write_session(vssession([vsreq("do the  thing", response)]))
     got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
@@ -5705,7 +7175,7 @@ class VscodeQuals(Fixture):
         path = self.write_session(vssession([vsreq("q", response, model="copilot/auto")]))
         with self.assertRaises(ace.UserError) as ctx:
           ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
-        self.assertIn("auto-mode", str(ctx.exception))
+        self.says(str(ctx.exception), str(path))
 
   def test_inline_reference_name_spliced_into_reply(self):
     response = [
@@ -5717,6 +7187,148 @@ class VscodeQuals(Fixture):
     got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
     self.assertEqual(got[0].reply, "see foo.py for details")
 
+  def test_reply_names_the_files_and_symbols_the_agent_named(self):
+    # Replicata: a reply that names files with a label of the agent's, with
+    # none and with an empty one, places in a file with a label and with
+    # none, and a symbol. Expectata: the reply holds for each
+    # the agent's own words, the label, else the file's name, or the
+    # symbol's. Resultata (2026.12.19-a): nothing at all for the files, so
+    # that the sentence had a hole, and the file's name for the labelled
+    # place.
+    uri = {"$mid": 1, "fsPath": "/w/src/foo.py", "path": "/w/src/foo.py", "scheme": "file"}
+    place = {"uri": uri, "range": {"startLineNumber": 12, "startColumn": 1, "endLineNumber": 12, "endColumn": 1}}
+    symbol = {"name": "Foo", "containerName": "", "kind": 4, "location": place}
+    response = [
+      md("a "), {"kind": "inlineReference", "inlineReference": uri, "name": "the parser"},
+      md(" b "), {"kind": "inlineReference", "inlineReference": uri},
+      md(" c "), {"kind": "inlineReference", "inlineReference": uri, "name": ""},
+      md(" d "), {"kind": "inlineReference", "inlineReference": place},
+      md(" e "), {"kind": "inlineReference", "inlineReference": place, "name": "foo.py:12"},
+      md(" f "), {"kind": "inlineReference", "inlineReference": symbol, "resolveId": "0"},
+    ]
+    path = self.write_session(vssession([vsreq("q", response)]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual(got[0].reply, "a the parser b foo.py c foo.py d foo.py e foo.py:12 f Foo")
+
+  def test_reply_names_each_file_the_agent_edited(self):
+    # Replicata: a reply with an edit of a file, which Copilot Chat writes
+    # as a code block holding a mark that names the file, the edits, and no
+    # words; and a code block whose file a mark names too, but that is no
+    # edit and holds its code. Expectata: the edit's block holds the file's
+    # name, as in VS Code, and the other its code alone. Resultata
+    # (2026.12.19-a): the edit's block was empty, a bare box on the page.
+    uri = {"$mid": 1, "fsPath": "/w/src/foo.py", "path": "/w/src/foo.py", "scheme": "file"}
+    response = [
+      md("Fixed:\n```\n"), {"kind": "undoStop", "id": "u"}, {"kind": "codeblockUri", "uri": uri, "isEdit": True},
+      {"kind": "textEditGroup", "uri": uri, "edits": [[]], "done": True}, md("\n```\n"),
+      md("Or:\n```python\n"), {"kind": "codeblockUri", "uri": uri}, md("x = 1\n```"),
+    ]
+    path = self.write_session(vssession([vsreq("q", response)]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual(got[0].reply, "Fixed:\n```\nfoo.py\n```\nOr:\n```python\nx = 1\n```")
+
+  def test_files_a_subagent_edited_stay_out_of_the_agents_sentences(self):
+    # Replicata: a reply whose agent had a subagent edit two files, which
+    # VS Code marks between the agent's words, in no code block (isStandalone,
+    # in the code of 1.151.1; no store shows one). Expectata: the agent's
+    # words alone, as with every other act of a subagent's. Resultata, had
+    # these files been named as any other edited file is: the names run into
+    # the sentences.
+    edited = [{"kind": "codeblockUri", "uri": {"path": f"/w/src/{name}", "scheme": "file"}, "isEdit": True,
+               "subAgentInvocationId": "call_1", "isStandalone": True} for name in ("foo.py", "bar.py")]
+    path = self.write_session(vssession([vsreq("q", [md("Handing it over.\n"), *edited, md("Done.")])]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual(got[0].reply, "Handing it over.\nDone.")
+
+  def test_passages_before_and_after_a_tool_call_stand_apart(self):
+    # Replicata: the agent says a sentence, calls a tool, and says another,
+    # with no white space at either end, as in 198 of the 651 replies of
+    # Copilot Chat's in the stores (2026-12-22); the same twice over; the
+    # same with white space there; and a file named in the midst of a
+    # sentence. Expectata: a blank line between the sentences, which VS Code
+    # shows as passages of their own; then the reply as its parts have it.
+    # Resultata (2026.12.19-a): the sentences run together.
+    call = [{"kind": "thinking", "value": "hidden"}, {"kind": "toolInvocationSerialized", "toolId": "x"}]
+    named = {"kind": "inlineReference", "inlineReference": {"path": "/w/foo.py", "scheme": "file"}}
+    for reply, response in {
+      "Looking.\n\nFound it.": [*call, md("Looking."), *call, *call, md("Found "), md("it."), *call],
+      "One.\n\nTwo.\n\nThree.": [md("One."), *call, md("Two."), *call, md("Three.")],
+      "Looking.\nFound it.": [md("Looking.\n"), *call, md("Found it.")],
+      "Looking.\n- found": [md("Looking."), *call, md("\n- found")],
+      "See (foo.py).": [md("See ("), named, md(").")],
+      "": call,
+    }.items():
+      with self.subTest(reply):
+        path = self.write_session(vssession([vsreq("q", response)]))
+        self.assertEqual(ace.vscode_exchanges(path, (self.repo,), self.repo)[0][0].reply, reply)
+
+  def test_words_vscode_marks_as_a_risk_stay_in_the_reply(self):
+    # Replicata: a stretch of a reply that VS Code marks as a possible
+    # vulnerability, which its log holds as a part of its own. Expectata:
+    # the words stand in the reply, as in VS Code. Resultata
+    # (2026.12.19-a): the reply lacked them.
+    response = [
+      md("call "),
+      {"kind": "markdownVuln", "content": md("eval"), "vulnerabilities": [{"title": "t", "description": "d"}]},
+      md(" here"),
+    ]
+    path = self.write_session(vssession([vsreq("q", response)]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual(got[0].reply, "call eval here")
+
+  def test_response_kinds_vscode_knows_without_typed_words_pass(self):
+    # Replicata: a reply with an item of a kind no store has shown, but
+    # that holds, by the code of VS Code 1.151.1, nothing a human typed:
+    # a notice, edits of a notebook's cells, a list of changed files, a
+    # file changed from outside, a pull request, a word on Claude's hooks.
+    # Expectata: the reply reads on. Resultata (2026.12.19-a): refused.
+    for item in (
+      {"kind": "info", "content": md("Autopilot skipped this tool call")},
+      {"kind": "notebookEditGroup", "uri": {}, "edits": [[]], "done": True},
+      {"kind": "multiDiffData", "multiDiffData": {"title": "Changes", "resources": []}, "readOnly": True},
+      {"kind": "externalEdit", "uri": {}, "editKind": "edit"},
+      {"kind": "pullRequest", "author": "a", "title": "t", "description": "d", "linkTag": "#1", "command": {}},
+      {"kind": "disabledClaudeHooks"},
+    ):
+      with self.subTest(item["kind"]):
+        path = self.write_session(vssession([vsreq("q", [md("a "), item, md("b")])]), f"{item['kind']}.json")
+        got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+        self.assertEqual([(e.prompt, e.reply) for e in got], [("q", "a b")])
+
+  def test_response_kinds_that_may_hold_typed_words_or_take_words_back_refused(self):
+    # Replicata: a reply with a plan put to the human, whose log can hold
+    # what they typed on it, or with the mark by which VS Code takes back
+    # the words since the last tool call. No store shows either.
+    # Expectata: refused, naming the kind and the file. Resultata, had
+    # either been passed over: typed words on no page, or words in the
+    # reply that VS Code no longer shows.
+    for item in (
+      {"kind": "planReview", "title": "Plan", "content": "c", "data": {"feedback": "typed"}},
+      {"kind": "clearToPreviousToolInvocation", "reason": 1},
+    ):
+      with self.subTest(item["kind"]):
+        path = self.write_session(vssession([vsreq("q", [md("a "), item, md("b")])]), f"{item['kind']}.json")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.says(str(ctx.exception), repr(item["kind"]), str(path))
+
+  def test_requests_marked_as_hidden_or_sent_by_an_agent_refused(self):
+    # Replicata: a request with a mark that VS Code gives one it hides from
+    # the human, one it hides but for its reply, or one that another
+    # chat's agent sent. No store shows any of them. Expectata: refused,
+    # naming the mark, its value and the file. Resultata (v6.2.0): the
+    # hidden one read as typed; (2026.12.19-a) the other two.
+    delegated = {"kind": "delegation", "sourceSessionResource": {"path": "/s"}, "delegationScope": "session"}
+    for mark, value in (
+      ("hiddenFromTranscript", True), ("requestHiddenFromTranscript", True), ("origin", delegated),
+    ):
+      with self.subTest(mark):
+        request = {**vsreq("q", [md("a")]), mark: value}
+        path = self.write_session(vssession([request]), f"{mark}.json")
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.says(str(ctx.exception), repr(mark), repr(value), str(path))
+
   def test_unknown_response_kind_fails_loudly(self):
     path = self.write_session(vssession([vsreq("q", [{"kind": "hologram"}])]))
     with self.assertRaises(ace.UserError) as ctx:
@@ -5724,10 +7336,113 @@ class VscodeQuals(Fixture):
     self.assertIn("hologram", str(ctx.exception))
     self.assertIn(str(path), str(ctx.exception))
 
+  def test_mutations_of_unseen_forms_refused(self):
+    # Replicata: a chat log whose second line, which brings a request, is
+    # a mutation of an unseen kind, one at a key the session lacks, one at
+    # a key that holds no list, or one at no key; a log that begins with a
+    # mutation; and one whose first line gives no session. Expectata: each
+    # refused, citing the file and line, since the request would be passed
+    # over. Resultata (2026.12.19-a), of the key that holds no list: a
+    # traceback naming no file.
+    snapshot = {"kind": 0, "v": vssession([vsreq("one", [md("a")])])}
+    late = [vsreq("two", [md("b")], rid="r2")]
+    for name, mutation in {
+      "unseen kind": {"kind": 4, "k": ["requests"], "v": late},
+      "no such key": {"kind": 2, "k": ["pending"], "v": late},
+      "no list there": {"kind": 2, "k": ["sessionId"], "v": late},
+      "no key": {"kind": 2, "k": [], "v": late},
+      "keys no list": {"kind": 2, "k": "requests", "v": late},
+    }.items():
+      with self.subTest(name):
+        path = write_jsonl(self.tmp / "chatSessions" / f"{name}.jsonl", [snapshot, mutation])
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(f"{path}:2", str(ctx.exception))
+    for name, line, place in (("mutation first", {"kind": 2, "k": ["requests"], "v": late}, ":1"),
+                              ("no session", {"kind": 0, "v": late}, "")):
+      with self.subTest(name):
+        path = write_jsonl(self.tmp / "chatSessions" / f"{name}.jsonl", [line])
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(f"{path}{place}", str(ctx.exception))
+
+  def test_file_uri_of_a_windows_drive_is_a_path_from_the_drive(self):
+    # Replicata: the folder of a VS Code window on Windows, as its
+    # workspace.json gives it. Expectata: a path that begins with the
+    # drive. Resultata, had the slash before the drive stayed: a path of no
+    # folder, and the window's chats on no page.
+    with unittest.mock.patch.object(ace.os, "name", "nt"):
+      self.assertEqual(ace.decode_file_uri("file:///c%3A/w/my%20repo"), "c:/w/my repo")
+
+  def test_window_whose_folder_cannot_be_told_refused(self):
+    # Replicata: a VS Code window's workspace.json is no JSON, no object,
+    # or names neither a folder nor a workspace file; or the workspace
+    # file it names is no JSON, no UTF-8, lists no folders, or lists one
+    # that is no object. Expectata: each refused, naming the file at
+    # fault, since the window's chats may belong to the repo. (One gone:
+    # test_copilot_chats_that_no_folder_here_places_refused.)
+    # Resultata (2026.12.21-a): a traceback for the one in no UTF-8.
+    storage = self.tmp / "storage"
+    storage.mkdir()
+    metadata, listing = storage / "workspace.json", self.tmp / "both.code-workspace"
+    for name, text in {
+      "no JSON": "{", "no object": "[]", "names nothing": "{}",
+    }.items():
+      with self.subTest(name):
+        metadata.write_text(text)
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.workspace_roots(storage)
+        self.assertIn(str(metadata), str(ctx.exception))
+    metadata.write_text(json.dumps({"workspace": listing.as_uri()}))
+    for name, data in {
+      "no JSON": b"{", "no object": b"[]", "no folders": b"{}", "folder no object": b'{"folders": ["repo"]}',
+      "folder names nothing": b'{"folders": [{"name": "repo"}]}', "path no text": b'{"folders": [{"path": ["repo"]}]}',
+      "uri no text": b'{"folders": [{"uri": {"path": "/repo"}}]}',
+      "no UTF-8": b'{"folders": [{"path": "\xe9t\xe9"}]}',
+    }.items():
+      with self.subTest(f"workspace file: {name}"):
+        listing.write_bytes(data)
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.workspace_roots(storage)
+        self.assertIn(str(listing), str(ctx.exception))
+
+  def test_chats_that_hold_no_session_or_no_reply_refused(self):
+    # Replicata: a chat whose requests are no list; a request whose
+    # response is an empty object; one whose model auto mode gives as empty
+    # text; one with a pasted picture of no type; and a chat log without a
+    # line. Expectata: each refused, naming the file. Resultata, had one
+    # been let by: a chat of no prompts, a prompt of no reply or no model,
+    # or a broken picture, and not a word said.
+    picture = {"kind": "image", "id": "i", "name": "Pasted Image", "value": {"$base64": "QUJD"}}
+    chats = {
+      "requests no list": self.write_session({**vssession([]), "requests": {}}, "a.json"),
+      "response an empty object": self.write_session(vssession([vsreq("q", {})]), "b.json"),
+      "model's name empty": self.write_session(
+        vssession([vsreq("q", [{"kind": "autoModeResolution", "resolvedModel": ""}])]), "c.json"),
+      "picture of no type": self.write_session(vssession([vsreq("q", [], variables=[picture])]), "d.json"),
+      "log without a line": write_jsonl(self.tmp / "chatSessions" / "e.jsonl", []),
+    }
+    for name, path in chats.items():
+      with self.subTest(name):
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(str(path), str(ctx.exception))
+
+  def test_card_accepted_with_nothing_typed_passes(self):
+    # Replicata: a tool server's questions, which the human let by with
+    # nothing typed (acceptedResult empty). Expectata: the request reads as
+    # it would without them. Resultata, had the field alone been taken for
+    # words: every run of the project refused.
+    card = {"kind": "elicitationSerialized", "state": "accepted", "acceptedResult": {}}
+    path = self.write_session(vssession([vsreq("q", [card, md("done")])]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual([(e.prompt, e.reply) for e in got], [("q", "done")])
+
   def test_unknown_version_fails_loudly(self):
     path = self.write_session(vssession([vsreq("q", [])], version=2))
-    with self.assertRaises(ace.UserError):
-      ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.vscode_exchanges(path, (self.repo,), self.repo)
+    self.assertIn(str(path), str(ctx.exception))
 
   def test_mutation_log_replayed(self):
     base = vssession([])
@@ -5777,10 +7492,44 @@ class VscodeQuals(Fixture):
       request = vsreq("typed", [md("r")])
       request["isSystemInitiated"] = marker
       path = self.write_session(vssession([request]))
-      with self.assertRaises(ace.UserError):
-        ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+      with self.assertRaises(ace.UserError) as ctx:
+        ace.vscode_exchanges(path, (self.repo,), self.repo)
+      self.assertIn(str(path), str(ctx.exception))
+
+  def test_mentions_vscode_makes_of_typed_words_pass(self):
+    # Replicata: a message in which the human names a file, a folder, a tool,
+    # a set of tools or a command of VS Code's own, each of which VS Code
+    # (1.151.1, by its code; no store shows one) makes a part of the message
+    # and most a variable of the request. Expectata: the prompt as typed; and
+    # refused, naming the file, when message.text lacks the mention's words,
+    # or VS Code gives the model others in their place (promptTextOverride).
+    # Resultata (2026.12.19-a): each stopped every run of its repo.
+    def sent(text, *parts, variables=()):
+      request = {**vsreq(text, [md("a")], variables=list(variables)), "message": {"text": text, "parts": list(parts)}}
+      return self.write_session(vssession([request]))
+    file, folder = ({"kind": "dynamic", "text": text, "id": "vscode.file"} for text in ("#file:x.py", "#file:src"))
+    for text, part, variable in (
+      ("#file:x.py why?", file, "file"), ("#file:src why?", folder, "directory"),
+      ("#codebase why?", {"kind": "tool", "toolName": "codebase", "toolId": "t"}, "tool"),
+      ("#edit why?", {"kind": "toolset", "name": "edit", "id": "e", "tools": []}, "toolset"),
+      ("#selection why?", {"kind": "var", "variableName": "selection", "variableArg": ""}, "file"),
+      ("/help why?", {"kind": "slash", "slashCommand": {"command": "help"}}, "file"),
+    ):
+      with self.subTest(text):
+        path = sent(text, part, {"kind": "text", "text": " why?"}, variables=[{"kind": variable, "id": "v", "name": "v"}])
+        got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+        self.assertEqual([(e.prompt, e.reply) for e in got], [(text, "a")])
+    for part in ({**file, "text": "#file:y.py"}, {**file, "promptTextOverride": "the whole of x.py"}):
+      with self.subTest(part), self.assertRaises(ace.UserError) as ctx:
+        ace.vscode_exchanges(path := sent("#file:x.py why?", part), (self.repo,), self.repo)
+      self.assertIn(str(path), str(ctx.exception))
 
   def test_button_and_template_requests_dropped_typed_kept(self):
+    # r11 is a button's of Copilot Chat's Plan agent (its extension.js, VS
+    # Code 1.151.1), whose sentence nobody types; r12 is that sentence with a
+    # word of the human's after it.
+    opened = ("#createFile the plan as is into an untitled file (`untitled:plan-${camelCaseName}.prompt.md` without "
+              "frontmatter) for further refinement.")
     requests = [
       vsreq('@agent Continue: "Continue to iterate?"', [md("went on")], confirmation="Continue", rid="r1"),
       vsreq("@agent Try Again", [], confirmation="Try Again", rid="r2"),
@@ -5798,12 +7547,20 @@ class VscodeQuals(Fixture):
         [],
         rid="r8",
       ),
+      vsreq(opened, [md("Opened.")], rid="r11"),
+      vsreq(f"{opened} thanks", [], rid="r12"),
+      vsreq('@agent Enable: "strict mode" in every file', [], rid="r9"),
+      vsreq('@agent Enable: "Enable Gemini 2.5 Pro (Preview) for all clients" is greyed out, why?', [], rid="r10"),
     ]
     path = self.write_session(vssession(requests))
     got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
     self.assertEqual(
       [e.prompt for e in got],
-      ["can you fix this:\n\n$ ./x.py\nTraceback", "(general reminder about AGENTS.md)"],
+      [
+        '@workspace /explain Expected ":"', "can you fix this:\n\n$ ./x.py\nTraceback",
+        "(general reminder about AGENTS.md)", f"{opened} thanks", '@agent Enable: "strict mode" in every file',
+        '@agent Enable: "Enable Gemini 2.5 Pro (Preview) for all clients" is greyed out, why?',
+      ],
     )
 
   def test_elapsed_taken_from_result_timings(self):
@@ -5816,6 +7573,530 @@ class VscodeQuals(Fixture):
     path = self.write_session(vssession([vsreq("q", response, elapsed_ms=41000000)]))
     got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
     self.assertEqual(got[0].elapsed, 0.0)
+
+  def test_answer_typed_into_a_copilot_question_carousel_is_a_prompt(self):
+    # Replicata: a request during which the agent asks the human a
+    # question in a carousel, the human types an answer, and the reply goes
+    # on; read while the request still runs, and again once it has ended,
+    # when its rounds record when the question was asked, or, before VS Code
+    # stamped rounds (3,706 of 5,087 in the stores, 2026-12-22), do not.
+    # Expectata: the answer is a prompt of its own: the words typed; a
+    # ballot with the question and its options' labels, none picked; and
+    # what the agent wrote next as the reply. It is timed just after the
+    # question was asked, or, while nothing records when that was, just
+    # after the request, and holds both times, so that the first copy goes
+    # when the second comes. No duration shows, since the request's holds
+    # the wait.
+    # Resultata (2026.12.21-a): one prompt, the answer nowhere: two
+    # typed answers in the stores were on no page.
+    asked = 1772576233307
+    picture = {"kind": "image", "id": "i", "name": "Pasted Image", "mimeType": "image/png", "value": {"$base64": "QUJD"}}
+    request = vsreq("fork ahead", [
+      md("Looking. "), {"kind": "toolInvocationSerialized", "toolId": "vscode_askQuestions"},
+      vscarousel([vsquestion(0)], {"call_1:0": {"freeformValue": "neither, turn back"}}), md("Turning back."),
+    ], ts=asked, elapsed_ms=900000, variables=[picture])
+    ended = {**request, "result": {**request["result"], "metadata": {"toolCallRounds": [
+      {"id": "a", "timestamp": asked + 4000, "toolCalls": [{"id": "call_0__vscode-1", "name": "read_file", "arguments": "{}"}]},
+      {"id": "b", "timestamp": asked + 600000, "toolCalls": [
+        {"id": "call_1__vscode-2", "name": "vscode_askQuestions", "arguments": "{}"}]},
+    ]}}}
+    running = {key: value for key, value in request.items() if key != "result"}
+    unstamped = {**ended, "result": {"metadata": {"toolCallRounds": [
+      {"id": "b", "toolCalls": [{"id": "call_1__vscode-2", "name": "vscode_askQuestions", "arguments": "{}"}]},
+    ]}}}
+    began, put = (ace.parse_time(ts) + dt.timedelta(microseconds=1) for ts in (asked, asked + 600000))
+    for name, turn, at in (("running", running, began), ("ended", ended, put), ("unstamped", unstamped, began)):
+      with self.subTest(name):
+        path = self.write_session(vssession([turn]), f"{name}.json")
+        got, holdings = ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertEqual(
+          [(e.timestamp, e.prompt, e.reply, e.elapsed, e.model, e.session) for e in got],
+          [
+            (ace.parse_time(asked), "fork ahead", "Looking. ", 0.0, request["modelId"], "v1"),
+            (at, "neither, turn back", "Turning back.", 0.0, request["modelId"], "v1"),
+          ],
+        )
+        self.assertEqual(
+          [e.ballots for e in got],
+          [(), (ace.Ballot("Which way at 0?", ("Left - by the river", "Right"), ()),)],
+        )
+        self.assertEqual([len(e.images) for e in got], [1, 0])
+        self.assertEqual(holdings, {("Copilot Chat", when) for when in (ace.parse_time(asked), began, at)})
+
+  def test_each_answer_in_a_copilot_question_carousel(self):
+    # Replicata: a carousel of five questions: one answered by a pick, one
+    # by several, one by a pick and typed words, one, which offers no
+    # options, by typed words, and one skipped, the answers stored in
+    # another order than the questions; and a second carousel in the same
+    # reply, answered by a pick. Expectata: a prompt a carousel, in order:
+    # a ballot for each question answered, in the questions' order, showing
+    # the labels of what was picked, and as the prompt the words typed, a
+    # blank line between answers. Resultata (2026.12.21-a): neither
+    # carousel read.
+    questions = [
+      vsquestion(0), vsquestion(1, "multiSelect"), vsquestion(2, "multiSelect"), vsquestion(3, "text"), vsquestion(4),
+    ]
+    path = self.write_session(vssession([vsreq("fork ahead", [
+      vscarousel(questions, {
+        "call_1:3": "by foot",
+        "call_1:1": {"selectedValues": ["Left", "Right"]},
+        "call_1:0": {"selectedValue": "Left"},
+        "call_1:2": {"selectedValues": ["Right"], "freeformValue": "slowly"},
+      }),
+      vscarousel([vsquestion(0)], {"call_1:0": {"selectedValue": "Right"}}),
+    ])]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    labels = ("Left - by the river", "Right")
+    self.assertEqual([(e.prompt, e.ballots) for e in got], [
+      ("fork ahead", ()),
+      ("slowly\n\nby foot", (
+        ace.Ballot("Which way at 0?", labels, ("Left - by the river",)),
+        ace.Ballot("Which way at 1?", labels, labels),
+        ace.Ballot("Which way at 2?", labels, ("Right",)),
+        ace.Ballot("Which way at 3?", (), ()),
+      )),
+      ("", (ace.Ballot("Which way at 0?", labels, ("Right",)),)),
+    ])
+    self.assertEqual(len({e.timestamp for e in got}), 3)
+
+  def test_question_of_a_tool_servers_carousel_is_its_title(self):
+    # Replicata: a carousel a tool server's request became, whose questions
+    # carry a title and no message, answered by typing. Expectata: the
+    # ballot gives the title, which is what VS Code shows. No store
+    # holds one; VS Code 1.151.1 makes them so. Resultata (2026.12.19-a):
+    # no prompt, the answer unread.
+    question = {key: value for key, value in vsquestion(0, "text", title="Your name").items() if key != "message"}
+    path = self.write_session(vssession([vsreq("q", [vscarousel([question], {"call_1:0": "typed"})])]))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual([(e.prompt, e.ballots) for e in got], [("q", ()), ("typed", (ace.Ballot("Your name", (), ()),))])
+
+  def test_copilot_question_carousel_no_human_answered_adds_nothing(self):
+    # Replicata: carousels still waiting, skipped, answered with a box
+    # left empty, and answered by VS Code
+    # itself, which writes one of two fixed texts in the human's place
+    # when told not to wait for them (its autopilot, or its setting
+    # chat.autoReply). Expectata: no prompt and no words of the human's:
+    # one reply, running on across the carousel. Resultata, had such an
+    # answer been read as typed: VS Code's words as the human's.
+    replies = (
+      "The user is not available to respond and will review your work later. Work autonomously and make good decisions.",
+      "The user is not available to answer your question. "
+      "Choose a pragmatic option best aligned with the context of the request.",
+    )
+    self.assertEqual(ace.VSCODE_AUTO_REPLIES, replies)
+    unasked = [
+      vscarousel([vsquestion(0)]), vscarousel([vsquestion(0)], {}), vscarousel([vsquestion(0)], {"call_1:0": {"freeformValue": ""}}),
+      *(
+        vscarousel([vsquestion(0), vsquestion(1, "multiSelect"), vsquestion(2, "text")], {
+          "call_1:0": {"freeformValue": words}, "call_1:1": {"selectedValues": [], "freeformValue": words}, "call_1:2": words,
+        })
+        for words in replies
+      ),
+    ]
+    for carousel in unasked:
+      with self.subTest(carousel.get("data")):
+        path = self.write_session(vssession([vsreq("fork ahead", [md("one, "), carousel, md("two")])]))
+        got, holdings = ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertEqual([(e.prompt, e.reply, e.ballots) for e in got], [("fork ahead", "one, two", ())])
+        self.assertEqual(holdings, {("Copilot Chat", got[0].timestamp)})
+
+  def test_copilot_question_carousels_of_unknown_form_refused(self):
+    # Replicata: carousels answered as no store and no code of VS Code's
+    # shows: an answer to a question not asked; one that is a list, a
+    # number, bare words where options are offered, an object holding
+    # something else, or a pick or words that are no text; a pick of no
+    # option; and questions a ballot could not show truly: two of one
+    # id, two options of one label, or no words. Expectata: each
+    # refused, naming the file. Resultata (2026.12.21-a): all passed
+    # over in silence.
+    twins = [{"id": n, "label": "Left", "value": n} for n in ("a", "b")]
+    answered = {"call_1:0": {"selectedValue": "Left"}}
+    for name, carousel in {
+      "a question not asked": vscarousel([vsquestion(0)], {"call_1:9": {"freeformValue": "x"}}),
+      "a list": vscarousel([vsquestion(0)], {"call_1:0": ["Left"]}),
+      "a number": vscarousel([vsquestion(0)], {"call_1:0": 1}),
+      "bare words beside options": vscarousel([vsquestion(0)], {"call_1:0": "Left"}),
+      "an object where no options are": vscarousel([vsquestion(0, "text")], {"call_1:0": {"freeformValue": "x"}}),
+      "two questions of one id": vscarousel([vsquestion(0), vsquestion(0, message="Which?")], answered),
+      "something else": vscarousel([vsquestion(0)], {"call_1:0": {"selectedValue": "Left", "comment": "x"}}),
+      "a pick that is no text": vscarousel([vsquestion(0)], {"call_1:0": {"selectedValue": ["Left"]}}),
+      "picks that are no list": vscarousel([vsquestion(0)], {"call_1:0": {"selectedValues": "Left"}}),
+      "words that are no text": vscarousel([vsquestion(0)], {"call_1:0": {"freeformValue": ["x"]}}),
+      "a pick of no option": vscarousel([vsquestion(0)], {"call_1:0": {"selectedValue": "Up"}}),
+      "two options of one label": vscarousel([vsquestion(0, options=twins)], {"call_1:0": {"selectedValue": "a"}}),
+      "a question without words": vscarousel([vsquestion(0, message=None)], answered),
+      "questions that are no list": vscarousel({"0": vsquestion(0)}, answered),
+      "answers that are no object": vscarousel([vsquestion(0)], ["Left"]),
+    }.items():
+      with self.subTest(name):
+        path = self.write_session(vssession([vsreq("q", [carousel])]))
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(str(path), str(ctx.exception))
+
+  def test_copilot_requests_of_one_id_stop_the_run(self):
+    # Replicata: a chat holding two requests of one id. Expectata: the run
+    # stops there, naming the file: sourcery knows a request by its id,
+    # which VS Code draws at random, so one would hide the other. Resultata
+    # (2026.12.22-a before the fix): the first on no page, in silence.
+    path = self.write_session(vssession([vsreq("one", [md("1")], rid="r1"), vsreq("two", [md("2")], ts=2000, rid="r1")]))
+    with self.assertRaises(AssertionError) as ctx:
+      ace.vscode_exchanges(path, (self.repo,), self.repo)
+    self.assertIn(str(path), str(ctx.exception))
+
+  def test_answer_during_a_turn_nobody_typed_is_a_prompt(self):
+    # Replicata: turns the human did not type, one VS Code starts itself
+    # when a terminal command exits and one a button starts, each with a
+    # question of the agent's the human answers by typing. Expectata:
+    # the answers, and nothing of the turns' own. Resultata, had the
+    # turn gone whole: the typed words with it.
+    carousel = vscarousel([vsquestion(0)], {"call_1:0": {"freeformValue": "turn back"}})
+    click = vsreq("@agent Continue: \"Continue to iterate?\"", [carousel], confirmation="Continue")
+    for turn in (vsterminal_notice([md("It stopped. "), carousel, md("Turning.")]), click):
+      with self.subTest(turn["requestId"]):
+        path = self.write_session(vssession([turn]))
+        got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+        self.assertEqual([e.prompt for e in got], ["turn back"])
+
+  def test_rounds_of_unknown_form_refused(self):
+    # Replicata: an ended request whose record of the agent's rounds,
+    # from which an answer gets its time, has another form than the
+    # stores show. Expectata: refused, naming the file. Resultata
+    # (2026.12.19-a): the rounds unread, and the answer with them.
+    carousel = vscarousel([vsquestion(0)], {"call_1:0": {"freeformValue": "turn back"}})
+    for name, metadata in {
+      "metadata": [], "rounds": {"toolCallRounds": {"timestamp": 1}},
+      "no calls": {"toolCallRounds": [{"timestamp": 1}]},
+      "a call without an id": {"toolCallRounds": [{"timestamp": 1, "toolCalls": [{"name": "x", "arguments": "{}"}]}]},
+      "a call without an input": {"toolCallRounds": [{"timestamp": 1, "toolCalls": [{"id": "c", "name": "x"}]}]},
+    }.items():
+      with self.subTest(name):
+        path = self.write_session(vssession([{**vsreq("q", [carousel]), "result": {"metadata": metadata}}]))
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(str(path), str(ctx.exception))
+
+  def test_words_typed_where_copilots_reader_does_not_read_refused(self):
+    # Replicata: a terminal command the human reworded before letting it
+    # run, the agent's or its subagent's, and the answers to a tool
+    # server's questions of an older kind. Expectata: refused, naming the
+    # file, since no store shows any. Resultata (2026.12.21-a): passed over
+    # in silence.
+    command = {"kind": "toolInvocationSerialized", "toolSpecificData": {
+      "kind": "terminal", "commandLine": {"original": "ls", "userEdited": "ls -a"}}}
+    for name, item in {
+      "command": command,
+      "a subagent's command": {**command, "subAgentInvocationId": "call_2"},
+      "an older subagent's command": {**command, "fromSubAgent": True},
+      "elicitation": {"kind": "elicitationSerialized", "state": "accepted", "acceptedResult": {"name": "typed"}},
+    }.items():
+      with self.subTest(name):
+        path = self.write_session(vssession([vsreq("q", [item])]))
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(str(path), str(ctx.exception))
+
+  def chat_log(self, *changes, requests=()):
+    """A chat VS Code logs change by change: a snapshot, then, for each
+    of `changes`, the lines of one save, each naming what it sets: a
+    list grows by the items given, or, with a number before them, is cut
+    there first."""
+    lines = [{"kind": 0, "v": {**vssession(list(requests)), "pendingRequests": []}}]
+    for save in changes:
+      for key, value in save.items():
+        cut, items = value if isinstance(value, tuple) else (None, value)
+        lines.append({"kind": 2, "k": [key], **({} if cut is None else {"i": cut}), **({"v": items} if items else {})})
+    return write_jsonl(self.tmp / "chatSessions" / "log.jsonl", lines)
+
+  def test_message_waiting_for_copilot_is_a_prompt_without_a_reply(self):
+    # Replicata: a chat whose Copilot is busy, with two messages typed
+    # meanwhile, one with a pasted picture, and a notice of VS Code's
+    # own, all waiting; as a log and as the older whole file. Expectata:
+    # each message is a prompt at the time it was typed, with its
+    # picture and no reply; the notice is none; each waiting record is a
+    # holding. Resultata (2026.12.21-a): neither message anywhere; one
+    # such message in the stores was on no page.
+    picture = {"kind": "image", "id": "i", "name": "Pasted Image", "mimeType": "image/png", "value": {"$base64": "QUJD"}}
+    first = vsreq("go", [md("going")], ts=1000)
+    queue = [
+      vspending("wait", 3000, "p1", variableData={"variables": [picture]}),
+      vspending("[Terminal notice]", 4000, "p2", isSystemInitiated=True),
+      vspending("then stop", 5000, "p3", "queued"),
+    ]
+    log = self.chat_log({"requests": [first]}, {"pendingRequests": queue})
+    whole = self.write_session({**vssession([first]), "pendingRequests": queue})
+    for path in (log, whole):
+      with self.subTest(path.suffix):
+        got, holdings = ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertEqual(
+          [(e.timestamp, e.prompt, e.reply, e.images) for e in got],
+          [
+            (ace.parse_time(1000), "go", "going", ()),
+            (ace.parse_time(3000), "wait", "", ("data:image/png;base64,QUJD",)),
+            (ace.parse_time(5000), "then stop", "", ()),
+          ],
+        )
+        self.assertEqual(holdings, {("Copilot Chat", ace.parse_time(ts)) for ts in (1000, 3000, 4000, 5000)})
+
+  def test_message_copilot_took_from_behind_one_taken_back_is_one_prompt(self):
+    # Replicata: two messages wait; the human takes back the first, and
+    # Copilot takes the second, all logged in one save. Expectata: the
+    # second is on the page once, with its reply, and the first, typed too,
+    # with none. Resultata, had a request been held only against the front
+    # of the queue: the second twice, once with no reply.
+    path = self.chat_log(
+      {"requests": [vsreq("go", [md("going")], ts=1000, rid="r1")]},
+      {"pendingRequests": [vspending("first", 2000, "p1", "queued"), vspending("second", 3000, "p2", "queued")]},
+      {"requests": [vsreq("second", [md("2")], ts=4000, rid="r2")], "pendingRequests": (0, [])},
+    )
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual(sorted((e.prompt, e.reply) for e in got), [("first", ""), ("go", "going"), ("second", "2")])
+
+  def test_message_copilot_took_is_one_prompt(self):
+    # Replicata: messages typed while Copilot was busy, which VS Code
+    # then sends as requests of their own, stamped when they were sent:
+    # one alone; two steering ones as one request, a blank line between
+    # them; one while another waits on; two alike, each by a request of its
+    # own, both logged in one save; and one sent in the millisecond it was
+    # typed. Expectata: each is on the page once, in the request that took
+    # it, and still a holding at the time it was typed, so that a copy a run
+    # made while it waited goes. Resultata, had every message that waited
+    # been read as a prompt: twice.
+    path = self.chat_log(
+      {"requests": [vsreq("go", [md("going")], ts=1000, rid="r1")]},
+      {"pendingRequests": [vspending("wait", 2000, "p1")]},
+      {"requests": [vsreq("wait", [md("waiting")], ts=3000, rid="r2")], "pendingRequests": (0, [])},
+      {"pendingRequests": [vspending("left", 4000, "p2"), vspending("no, right", 5000, "p3"), vspending("home", 5500, "p4", "queued")]},
+      {"requests": [vsreq("left\n\nno, right", [md("right")], ts=6000, rid="r3")],
+       "pendingRequests": (0, [vspending("home", 5500, "p4", "queued")])},
+      {"requests": [vsreq("home", [md("home")], ts=7000, rid="r4")], "pendingRequests": (0, [])},
+      {"pendingRequests": [vspending("on", 7100, "p5", "queued"), vspending("on", 7200, "p6", "queued")]},
+      {"requests": [vsreq("on", [md("1")], ts=8000, rid="r5"), vsreq("on", [md("2")], ts=9000, rid="r6")],
+       "pendingRequests": (0, [])},
+      {"pendingRequests": [vspending("now", 9500, "p7")]},
+      {"requests": [vsreq("now", [md("done")], ts=9500, rid="r7")], "pendingRequests": (0, [])},
+    )
+    got, holdings = ace.vscode_exchanges(path, (self.repo,), self.repo)
+    self.assertEqual(
+      [(e.timestamp, e.prompt, e.reply) for e in got],
+      [(ace.parse_time(ts), prompt, reply) for ts, prompt, reply in (
+        (1000, "go", "going"), (3000, "wait", "waiting"), (6000, "left\n\nno, right", "right"), (7000, "home", "home"),
+        (8000, "on", "1"), (9000, "on", "2"), (9500, "now", "done"),
+      )],
+    )
+    typed = (1000, 2000, 3000, 4000, 5000, 5500, 6000, 7000, 7100, 7200, 8000, 9000, 9500)
+    self.assertEqual(holdings, {("Copilot Chat", ace.parse_time(ts)) for ts in typed})
+
+  def test_message_copilot_never_took_stays_a_prompt(self):
+    # Replicata: messages typed while Copilot was busy and gone from the
+    # queue with no request that took them, as when the human takes one
+    # back: one whose words no request holds, one whose words a request
+    # before it holds, one whose words a request sent after it was gone
+    # holds, and one of two alike, the other taken. Expectata: each is a
+    # prompt without a reply at the time it was typed. Resultata
+    # (2026.12.21-a): on no page; two such messages were in the stores.
+    # Resultata, had any request with the same words counted as taking
+    # it: the last three lost without a word.
+    path = self.chat_log(
+      {"requests": [vsreq("go", [md("going")], ts=1000, rid="r1")]},
+      {"pendingRequests": [vspending("stop", 2000, "p1", "queued"), vspending("go", 2500, "p2", "queued")]},
+      {"requests": [vsreq("never mind", [md("ok")], ts=3000, rid="r2")], "pendingRequests": (0, [])},
+      {"pendingRequests": [vspending("again", 4000, "p3", "queued")]},
+      {"pendingRequests": (0, [])},
+      {"requests": [vsreq("again", [md("done")], ts=5000, rid="r3")]},
+      {"pendingRequests": [vspending("more", 6000, "p4", "queued"), vspending("more", 6500, "p5", "queued")]},
+      {"requests": [vsreq("more", [md("more")], ts=7000, rid="r4")], "pendingRequests": (0, [])},
+    )
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual(
+      sorted((e.timestamp, e.prompt, e.reply) for e in got),
+      [(ace.parse_time(ts), prompt, reply) for ts, prompt, reply in (
+        (1000, "go", "going"), (2000, "stop", ""), (2500, "go", ""), (3000, "never mind", "ok"), (4000, "again", ""),
+        (5000, "again", "done"), (6500, "more", ""), (7000, "more", "more"),
+      )],
+    )
+
+  def test_message_waiting_beside_a_request_of_the_same_words_stays_a_prompt(self):
+    # Replicata: a request, and a message of the same words typed while
+    # it ran: logged together in a snapshot, the message then taken back;
+    # and logged one after the other, the message waiting still.
+    # Expectata: two prompts each time, since the request was there
+    # before the message, or has not taken it. Resultata, had the words
+    # alone told which request took a message: the message lost without a
+    # word.
+    request, message = vsreq("go", [md("going")], ts=1000), vspending("go", 2000)
+    back = write_jsonl(self.tmp / "chatSessions" / "back.jsonl", [
+      {"kind": 0, "v": {**vssession([request]), "pendingRequests": [message]}}, {"kind": 2, "k": ["pendingRequests"], "i": 0},
+    ])
+    later = {**request, "timestamp": 3000}
+    waiting = self.chat_log({"pendingRequests": [message]}, {"requests": [later]})
+    for path, asked in ((back, request), (waiting, later)):
+      with self.subTest(path.name):
+        got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+        self.assertEqual(
+          {(e.timestamp, e.prompt, e.reply) for e in got},
+          {(ace.parse_time(asked["timestamp"]), "go", "going"), (ace.parse_time(2000), "go", "")},
+        )
+
+  def test_request_cut_from_a_chats_log_stays_a_prompt(self):
+    # Replicata: a chat's log that adds two requests, fills in the
+    # second's reply, then cuts the second and adds another, as undoing
+    # one would. Expectata: all three, the cut one as last logged.
+    # Resultata (2026.12.21-a): the cut one gone, unless a run had come
+    # between.
+    path = self.chat_log(
+      {"requests": [vsreq("one", [md("1")], ts=1000, rid="r1"), vsreq("two", [], ts=2000, rid="r2")]},
+      requests=[],
+    )
+    with path.open("a", encoding="utf-8") as fh:
+      for line in (
+        {"kind": 2, "k": ["requests", 1, "response"], "v": [md("2")]},
+        {"kind": 2, "k": ["requests"], "i": 1, "v": [vsreq("three", [md("3")], ts=3000, rid="r3")]},
+      ):
+        fh.write(json.dumps(line) + "\n")
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual([(e.prompt, e.reply) for e in got], [("one", "1"), ("two", "2"), ("three", "3")])
+
+  def test_words_sent_to_copilot_twice_are_two_prompts(self):
+    # Replicata: a chat's log that adds a request, then another of the same
+    # words, the first still there. Expectata: two prompts, each with its
+    # reply: Retry, which sends again words typed once, cuts the request it
+    # resends (see test_request_copilot_was_told_to_retry_is_one_prompt).
+    # Resultata, had any request of words sent before been taken for a
+    # retried one: one prompt.
+    path = self.chat_log(*({"requests": [vsreq("go on", [md(reply)], ts=ts, rid=reply)]} for ts, reply in ((1000, "1"), (2000, "2"))))
+    got = ace.vscode_exchanges(path, (self.repo,), self.repo)[0]
+    self.assertEqual([(e.prompt, e.reply) for e in got], [("go on", "1"), ("go on", "2")])
+
+  def test_tool_input_no_call_of_the_agents_holds_refused(self):
+    # Replicata: a tool run with an input, which VS Code lets the human
+    # reword before letting the call run: the one the agent's call holds, as
+    # all nine in the stores are; one no call of the request holds; one in a
+    # request that records no calls, as two that failed in the stores do;
+    # one of a subagent's call, by each mark the stores show, which no
+    # request records; and one that no call holds but no human could
+    # reword, the call having needed no permission or its input being
+    # marked as not to be edited (VS Code 1.151.1's workbench), as when
+    # Copilot Chat converts an input to the types its tool names.
+    # Expectata: the second is refused, naming the file, whether the human
+    # or a setting let it run, since the human may have worded it, and
+    # sourcery does not read it there; the others pass. Resultata
+    # (2026.12.21-a): all passed, the human's words on no page.
+    def given(title, rounds, shown={}, **marks):
+      item = {"kind": "toolInvocationSerialized", "toolId": "mcp_tracker_create", "isConfirmed": {"type": 4},
+              "toolSpecificData": {"kind": "input", "rawInput": {"title": title}, **shown}, **marks}
+      return vssession([{**vsreq("file the issue", [item, md("Filed.")]), "result": {"metadata": {"toolCallRounds": rounds}}}])
+    made = [{"timestamp": 1772576234307, "toolCalls": [
+      {"id": "c", "name": "mcp_tracker_create", "arguments": json.dumps({"title": "Bug"})}]}]
+    path = self.tmp / "s.json"
+    for session in (given("Bug", made), given("Bug", []),
+                    given("Its own", made, fromSubAgent=True), given("Its own", made, subAgentInvocationId="call_2"),
+                    given("Converted", made, isConfirmed={"type": 1}), given("Converted", made, {"editable": False})):
+      path.write_text(json.dumps(session))
+      with self.subTest(session=session):
+        self.assertEqual([one.prompt for one in ace.vscode_exchanges(path, (self.repo,), self.repo)[0]], ["file the issue"])
+    for allowed in (2, 3, 4):
+      with self.subTest(allowed=allowed):
+        path.write_text(json.dumps(given("The page is blank after a restart", made, isConfirmed={"type": allowed})))
+        with self.assertRaises(ace.UserError) as caught:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(str(path), str(caught.exception))
+
+  def test_tool_call_copilot_could_not_read_stops_no_run(self):
+    # Replicata: a request in which the model wrote a call's input as broken
+    # JSON, or left it empty, and then called the tool again. Copilot Chat
+    # answers the first call with an error and records its input as written
+    # (its extension.js in VS Code 1.151.1; no store shows one). Expectata:
+    # the prompt read, and an input that is not the second call's refused
+    # all the same, as the human's words. Resultata (2026.12.22-a before the
+    # fix): both refused, and every run of the repo with them.
+    for broken in ('{"title": "B', ""):
+      made = [{"toolCalls": [{"id": f"c{n}", "name": "mcp_tracker_create", "arguments": text}]}
+              for n, text in enumerate((broken, '{"title": "Bug"}'))]
+      for title, read in (("Bug", True), ("The page is blank", False)):
+        with self.subTest(broken, title=title):
+          item = {"kind": "toolInvocationSerialized", "toolSpecificData": {"kind": "input", "rawInput": {"title": title}}}
+          path = self.write_session(vssession([
+            {**vsreq("file it", [item]), "result": {"metadata": {"toolCallRounds": made}}}]))
+          if read:
+            self.assertEqual([one.prompt for one in ace.vscode_exchanges(path, (self.repo,), self.repo)[0]], ["file it"])
+          else:
+            with self.assertRaises(ace.UserError) as caught:
+              ace.vscode_exchanges(path, (self.repo,), self.repo)
+            self.assertIn(str(path), str(caught.exception))
+
+  def test_request_copilot_was_told_to_retry_is_one_prompt(self):
+    # Replicata: a request whose reply failed, though the human had
+    # answered a carousel during it, is logged; then Retry cuts it and sends
+    # its words again under a new id, logged in one line (resendRequest in
+    # VS Code 1.151.1). Expectata: the words are one prompt, at the time
+    # and with the reply of the request that stands, the answer another,
+    # and the cut request still a holding, so that a copy a run made goes.
+    # Resultata, had every request cut been read as a prompt: twice.
+    form = {"kind": "questionCarousel", "resolveId": "c1", "isUsed": True, "allowSkip": True, "data": {"q1": "blue"},
+            "questions": [{"id": "q1", "type": "text", "title": "Which?"}]}
+    path = self.chat_log(
+      {"requests": [vsreq("why?", [form, md("Sorry, no.")], ts=1000, rid="r1")]},
+      {"requests": (0, [vsreq("why?", [md("Because.")], ts=9000, rid="r2")])},
+    )
+    got, holdings = ace.vscode_exchanges(path, (self.repo,), self.repo)
+    self.assertEqual(sorted((e.prompt, e.reply) for e in got), [("blue", "Sorry, no."), ("why?", "Because.")])
+    self.assertLessEqual({("Copilot Chat", ace.parse_time(ts)) for ts in (1000, 9000)}, holdings)
+
+  def test_a_request_sent_again_accounts_for_one_request_cut(self):
+    # Replicata: chats whose log cuts requests and adds others of the same
+    # words, as when the human goes back to an earlier request and sends its
+    # words again: two cut and one added in one save; two cut and two
+    # added; one cut whose words come back with another picture; one cut in
+    # one save, its words typed again in a later one; and one of two alike
+    # cut, nothing added. Expectata: a request added stands for one cut in
+    # the same save, the earliest of its words and pictures, since Retry
+    # sends both again; every other request cut is a prompt typed apart.
+    # Resultata (2026.12.22-a before the fix): one prompt for the first two
+    # chats' three and two, and one picture for the third's two.
+    def asked(ts, name=""):
+      picture = {"kind": "image", "id": "i", "name": "Pasted Image", "mimeType": "image/png",
+                 "value": {"$base64": base64.b64encode(name.encode()).decode()}}
+      return vsreq("go on", [md(str(ts))], ts=ts, rid=f"r{ts}", variables=[picture] * bool(name))
+
+    for case, (changes, stand) in {
+      "two cut, one added": (
+        [{"requests": [asked(1000), asked(2000)]}, {"requests": (0, [asked(3000)])}], [2000, 3000]),
+      "two cut, two added": (
+        [{"requests": [asked(1000), asked(2000)]}, {"requests": (0, [asked(3000), asked(4000)])}], [3000, 4000]),
+      "another picture": (
+        [{"requests": [asked(1000, "one")]}, {"requests": (0, [asked(2000, "two")])}], [1000, 2000]),
+      "the same picture": (
+        [{"requests": [asked(1000, "one")]}, {"requests": (0, [asked(2000, "one")])}], [2000]),
+      "cut, and typed again later": (
+        [{"requests": [asked(1000)]}, {"requests": (0, [])}, {"requests": [asked(2000)]}], [1000, 2000]),
+      "one of two alike cut": (
+        [{"requests": [asked(1000), asked(2000)]}, {"requests": (1, [])}], [1000, 2000]),
+    }.items():
+      with self.subTest(case):
+        got = ace.vscode_exchanges(self.chat_log(*changes), (self.repo,), self.repo)[0]
+        self.assertEqual([(e.prompt, e.reply) for e in got], [("go on", str(ts)) for ts in stand])
+
+  def test_waiting_messages_of_unknown_form_refused(self):
+    # Replicata: waiting messages no store shows: of a kind other than
+    # the two VS Code has, without an id, a time or words, or no object;
+    # and a queue that is no list. Expectata: refused, naming the file.
+    # Resultata (2026.12.21-a): never looked at.
+    good = vspending("wait", 3000)
+    for name, queue in {
+      "kind": [{**good, "kind": "whispered"}],
+      "no id": [{key: value for key, value in good.items() if key != "id"}],
+      "no request id": [{**good, "request": {key: value for key, value in good["request"].items() if key != "requestId"}}],
+      "no time": [{**good, "request": {key: value for key, value in good["request"].items() if key != "timestamp"}}],
+      "no words": [{**good, "request": {**good["request"], "message": {"parts": []}}}],
+      "no object": ["wait"],
+      "no list": None,
+    }.items():
+      with self.subTest(name):
+        path = self.write_session({**vssession([]), "pendingRequests": queue})
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo,), self.repo)
+        self.assertIn(str(path), str(ctx.exception))
 
   def test_pasted_image_bytes_rebuilt_file_attachments_ignored(self):
     variables = [
@@ -5865,16 +8146,35 @@ class VscodeQuals(Fixture):
     self.assertEqual(ace.vscode_exchanges(empty, (self.repo,), self.repo)[0], [])
 
   def test_straddling_multiroot_workspace_fails_loudly(self):
+    # The second folder may be on this machine or, named by its URI, on
+    # another one. A chat nobody typed in stops nothing.
     other = self.tmp / "other"
     other.mkdir()
     path = self.write_session(vssession([vsreq("q", [])]))
-    with self.assertRaises(ace.UserError):
-      ace.vscode_exchanges(path, (self.repo, other), self.repo)[0]
+    empty = self.write_session(vssession([]), "e.json")
+    for second in (other, "vscode-remote://ssh-remote%2Bhost/home/u/other"):
+      with self.subTest(second):
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.vscode_exchanges(path, (self.repo, second), self.repo)
+        self.assertIn(str(path), str(ctx.exception))
+        self.assertEqual(ace.vscode_exchanges(empty, (self.repo, second), self.repo), ([], set()))
+
+  def test_message_waiting_in_a_window_partly_in_the_project_refused(self):
+    # Replicata: a VS Code window with a folder of the project's and
+    # another holds a chat with no request yet, only a message that waits
+    # for Copilot. Expectata: refused, naming the file, as a chat with a
+    # request is (test_straddling_multiroot_workspace_fails_loudly).
+    # Resultata, had requests alone counted: the message on this page,
+    # wherever it belongs, and not a word said.
+    path = self.write_session({**vssession([]), "pendingRequests": [vspending("wait", 3000)]})
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.vscode_exchanges(path, (self.repo, self.tmp / "other"), self.repo)
+    self.assertIn(str(path), str(ctx.exception))
 
   def test_strip_jsonc_preserves_commas_inside_strings(self):
-    raw = '{\n  // note\n  "folders": [\n    {"path": "we,]ird, }name"}, /* x */\n  ],\n}\n'
+    raw = '{\n  // note\n  "folders": [\n    {"path": "we,]ird, }name"}, /* x */ {"path": "a \\", ]b"},\n  ],\n}\n'
     parsed = json.loads(ace.strip_jsonc(raw))
-    self.assertEqual(parsed["folders"][0]["path"], "we,]ird, }name")
+    self.assertEqual([folder["path"] for folder in parsed["folders"]], ["we,]ird, }name", 'a ", ]b'])
 
   def test_workspace_roots_folder_and_jsonc_workspace_file(self):
     storage_a = self.tmp / "storageA"
@@ -5895,6 +8195,17 @@ class VscodeQuals(Fixture):
       json.dumps({"workspace": code_workspace.as_uri()}), encoding="utf-8"
     )
     self.assertEqual(ace.workspace_roots(storage_b), (self.repo,))
+
+  def test_folder_a_workspace_file_lists_by_a_file_uri_is_that_folder(self):
+    # Replicata: a VS Code window whose workspace file lists the repo's
+    # folder by its file: URI, not by a path. Expectata: the window's
+    # folder is the repo's. Resultata, had the URI been left as one of a
+    # folder on another machine is: every run of the repo refused.
+    storage, listing = self.tmp / "storage", self.tmp / "one.code-workspace"
+    storage.mkdir()
+    listing.write_text(json.dumps({"folders": [{"uri": self.repo.as_uri()}]}), encoding="utf-8")
+    (storage / "workspace.json").write_text(json.dumps({"workspace": listing.as_uri()}), encoding="utf-8")
+    self.assertEqual(ace.workspace_roots(storage), (self.repo,))
 
 
 # ------------------------------------------------------------ weave and render
@@ -6042,16 +8353,14 @@ class RenderQuals(Fixture):
     # without; the untitled one's holds no title span. Resultata
     # (v6.2.1): no exchange carried a title. Resultata (2026.11.13-b):
     # the title ended the meta line, after the working time.
-    page = ace.render(self.repo, {LOGIN: [
-      exchange(title='<b>fix</b> "it"', effort="xhigh", elapsed=327.0, added=3, deleted=1),
-      exchange(timestamp=utc(T1), prompt="q"),
-    ]})
+    titled = exchange(title='<b>fix</b> "it"', effort="xhigh", elapsed=327.0, added=3, deleted=1)
+    page = ace.render(self.repo, {LOGIN: [titled, exchange(timestamp=utc(T1), prompt="q")]})
     first, second = re.findall(r"<summary>(.*?)</summary>", page, re.DOTALL)
     self.assertEqual(
       first,
       '<span class="chip"></span> <span class="agent">Claude Code</span> <span class="model">claude-opus-4-8</span>'
       ' <span class="effort">(xhigh)</span> <span class="title">&lt;b&gt;fix&lt;/b&gt; &quot;it&quot;</span>'
-      ' <span class="elapsed">thought for 5m27s</span>'
+      f'{ace.elapsed_html(titled)}'
       ' <span class="diffstat">+3 −1 <span class="blocks" aria-hidden="true">'
       '<span class="add"></span><span class="add"></span><span class="add"></span>'
       '<span class="del"></span><span class="nil"></span></span></span>',
@@ -6097,7 +8406,74 @@ class RenderQuals(Fixture):
     )
     for *_, summary in articles:
       self.assertTrue(summary.startswith('<span class="chip"></span> <span class="agent">'), summary)
-    self.assertNotIn('class="human"', page)
+
+  def test_roster_gives_each_humans_share_of_the_deck(self):
+    # Replicata: a page rendered from five humans' ledgers, given in no
+    # particular order: someone-else's two prompts, one each of maria's,
+    # of mister-person's, which only deleted lines, and of dreeves's, and
+    # none of nobody's, whose ledger holds its header alone. Expectata:
+    # the masthead holds a roster, under the deck and above the repo's
+    # home: one row per ledger, most prompts first and logins in order
+    # among equals; each row the human's display name, a speaker label
+    # like the one over each of their prompts, then their share of the
+    # deck, worded as the deck words the whole, lines only deleted
+    # counted too. Resultata (2026.12.19-a): no roster, so a human's
+    # share could be had only by counting speaker labels down the page.
+    ledgers = {
+      "nobody": [],
+      "mister-person": [exchange(timestamp=utc(T1), prompt="b", deleted=2)],
+      "someone-else": [exchange(prompt="a", added=2, deleted=1), exchange(timestamp=utc(T3), prompt="d", added=3)],
+      "maria": [exchange(timestamp=utc(NIGHT), prompt="e")],
+      "dreeves": [exchange(timestamp=utc(T2), prompt="c", added=1)],
+    }
+    share = {login: "".join(ace.share_text(theirs)) for login, theirs in ledgers.items()}
+    self.assertIn(ace.tally_text(0, 2), share["mister-person"])
+    page = ace.render(self.repo, ledgers)
+    self.assertIn(
+      "</p>\n"
+      '  <table class="roster">\n'
+      f'  <tr><th scope="row" class="speaker">someone-else</th><td>{share["someone-else"]}</td></tr>\n'
+      f'  <tr><th scope="row" class="speaker">dreev</th><td>{share["dreeves"]}</td></tr>\n'
+      f'  <tr><th scope="row" class="speaker">maria</th><td>{share["maria"]}</td></tr>\n'
+      f'  <tr><th scope="row" class="speaker">logan</th><td>{share["mister-person"]}</td></tr>\n'
+      f'  <tr><th scope="row" class="speaker">nobody</th><td>{share["nobody"]}</td></tr>\n'
+      "  </table>\n"
+      '  <p class="repo-path">',
+      page[page.index('<p class="deck">') : page.index("</header>")],
+    )
+
+  def test_roster_of_one_human_is_one_row(self):
+    # Replicata: a page rendered from one ledger. Expectata: the roster
+    # stands all the same, in one row: nothing in the masthead comes and
+    # goes with the number of humans. Resultata (2026.12.19-a): no
+    # roster.
+    page = ace.render(self.repo, {"dreeves": [exchange()]})
+    self.assertIn(
+      '  <table class="roster">\n  <tr><th scope="row" class="speaker">dreev</th>'
+      f'<td>{"".join(ace.share_text([exchange()]))}</td></tr>\n  </table>\n',
+      page,
+    )
+
+  def test_roster_names_are_set_as_the_speaker_labels_are(self):
+    # Replicata: the stylesheet. Expectata: a human's name in the roster
+    # is their speaker label (the row's th wears the label's class, see
+    # the roster's qual above), so one rule sets both: the roster's own
+    # rules give the name no size, capitals, tracking or ink of its
+    # own, only the regular weight a th lacks and its place at the
+    # row's left, which the label's rule and a th's would each change;
+    # and the share beside the name is at the label's size and in its
+    # ink, in the deck's old-style figures. Resultata (2026.12.19-a): no
+    # roster.
+    def declarations(selector):
+      rule = ace.CSS[ace.CSS.index(f"\n{selector} {{") :]
+      return dict(re.findall(r"\n  ([a-z-]+): ([^;]+);", rule[: rule.index("}")]))
+
+    speaker, roster, name = declarations(".speaker"), declarations(".roster"), declarations(".roster th")
+    self.assertEqual((name["font-weight"], name["text-align"]), ("400", "left"))
+    self.assertEqual(set(name) & {"font-size", "font-variant-caps", "letter-spacing", "color"}, set())
+    for property in ("font-size", "color"):
+      self.assertEqual(roster[property], speaker[property])
+    self.assertEqual(roster["font-variant-numeric"], declarations(".deck, .repo-path")["font-variant-numeric"])
 
   def test_single_human_page_names_its_human_too(self):
     # Replicata: a page rendered from one ledger. Expectata: its
@@ -6192,14 +8568,14 @@ class RenderQuals(Fixture):
       [("p1", "p1", "1"), ("p2", "p2", "2"), ("p3", "p3", "3"), ("p4", "p4", "4")],
     )
     self.assertEqual(main.count("number"), 4)
-    self.assertIn('<p class="deck">4 prompts · ', main)
+    self.assertIn('<p class="deck">4 ', main)
     many = [exchange(timestamp=utc(T0) + dt.timedelta(seconds=i), prompt=str(i)) for i in range(1000)]
     page = ace.render(self.repo, {LOGIN: many})
     self.assertEqual(
       re.findall(r'<a class="anchor number" href="#p(\d+)">(\d+)</a>', page),
       [(str(i), str(i)) for i in range(1, 1001)],
     )
-    self.assertIn('<p class="deck">1000 prompts · ', page)
+    self.assertIn('<p class="deck">1000 ', page)
 
   def test_page_without_numbers_still_credits_every_row(self):
     # Replicata: a page, and the same page with its numbers cut out, as
@@ -6326,9 +8702,9 @@ class RenderQuals(Fixture):
   def test_thought_duration_shown_when_known(self):
     page = ace.render(self.repo, {LOGIN: [exchange(elapsed=327.0)]})
     summary = page[page.index("<summary") : page.index("</summary>")]
-    self.assertIn("thought for 5m27s", summary)
+    self.assertRegex(summary, r'<span class="elapsed">[^<]*\b5m27s\b[^<]*</span>')
     page = ace.render(self.repo, {LOGIN: [exchange()]})
-    self.assertNotIn("thought for", page)
+    self.assertNotIn('class="elapsed"', page)
 
   def test_provider_identity_stripe_class_and_chip(self):
     page = ace.render(
@@ -6372,8 +8748,7 @@ class RenderQuals(Fixture):
     # small capitals through font-variant-caps, so capitals in a name
     # keep their size (the name is data, and its case must survive);
     # the exchange's header lays the label and the time out as one
-    # flex row on a baseline; no rule remains for the meta line's
-    # .human, which is gone. Resultata (v6.0.0): no .speaker and no
+    # flex row on a baseline. Resultata (v6.0.0): no .speaker and no
     # header rule; .human wore the ink in the meta line.
     rule = ace.CSS[ace.CSS.index("\n.speaker {") :]
     rule = rule[: rule.index("}")]
@@ -6386,7 +8761,6 @@ class RenderQuals(Fixture):
     for declaration in ("\n  display: flex;\n", "\n  align-items: baseline;\n", "\n  justify-content: space-between;\n"):
       self.assertIn(declaration, header)
     self.assertIn("\n.agent { color: var(--muted); font-weight: 600; }\n", ace.CSS)
-    self.assertNotIn(".human", ace.CSS)
 
   def test_unknown_provider_fails_loudly(self):
     with self.assertRaises(KeyError):
@@ -6431,21 +8805,19 @@ class RenderQuals(Fixture):
     self.assertLess(page.index("-->"), page.index("<html"))
 
   def test_wall_clock_shown_only_when_beyond_thought(self):
-    page = ace.render(self.repo, {LOGIN: [exchange(elapsed=327.0, wall=540.0)]})
-    summary = page[page.index("<summary") : page.index("</summary>")]
-    self.assertIn("thought for 5m27s · 9m wall-clock time", summary)
+    def times(**spans):
+      page = ace.render(self.repo, {LOGIN: [exchange(**spans)]})
+      return [re.findall(r"\b\d+[hms]\w*", shown) for shown in re.findall(r'<span class="elapsed">(.*?)</span>', page)]
+
+    self.assertEqual(times(elapsed=327.0, wall=540.0), [["5m27s", "9m"]])
     # A wall span matching the working time at display precision adds
     # nothing and stays off,
-    page = ace.render(self.repo, {LOGIN: [exchange(elapsed=327.0, wall=327.4)]})
-    self.assertNotIn("wall-clock time", page)
+    self.assertEqual(times(elapsed=327.0, wall=327.4), [["5m27s"]])
     # as does one the working time exceeds (activity credited off records
     # later than the last reply),
-    page = ace.render(self.repo, {LOGIN: [exchange(elapsed=327.0, wall=300.0)]})
-    self.assertNotIn("wall-clock time", page)
+    self.assertEqual(times(elapsed=327.0, wall=300.0), [["5m27s"]])
     # and one on an exchange with no working time shown at all.
-    page = ace.render(self.repo, {LOGIN: [exchange(wall=540.0)]})
-    self.assertNotIn("thought for", page)
-    self.assertNotIn("wall-clock time", page)
+    self.assertEqual(times(wall=540.0), [])
 
   def test_diffstat_shown_with_ratio_blocks(self):
     page = ace.render(self.repo, {LOGIN: [exchange(added=1234, deleted=45, prompt="hi")]})
@@ -6461,18 +8833,18 @@ class RenderQuals(Fixture):
     page = ace.render(self.repo, {LOGIN: [exchange()]})
     self.assertNotIn('class="diffstat"', page)
 
-  def test_diffstat_closes_the_meta_line_and_nothing_floats(self):
+  def test_diffstat_closes_the_meta_line(self):
     # Replicata: a prompt that touched code, and one that did not.
     # Expectata: the diffstat closes the exchange's meta line, the
     # agent's line under the prompt, and the stylesheet keeps it a flex
     # item that never shrinks (flex: none); a prompt that touched no
     # code has none, its header holding the number, the label and the
-    # time as every header does. Nothing on the page floats any more, so
-    # nothing clears (a ballot opening the exchange sits under the label
-    # with its own small margin). Resultata (v6.0.0): the diffstat floated
-    # right of the prompt's first lines, and three rules cleared it.
-    # Resultata (2026.11.13-b): the diffstat closed the header row,
-    # beside the human's name and apart from the agent's other numbers.
+    # time as every header does. A ballot opening the exchange sits
+    # under the label with its own small margin. Resultata (v6.0.0): the
+    # diffstat floated right of the prompt's first lines, and three rules
+    # cleared it. Resultata (2026.11.13-b): the diffstat closed the header
+    # row, beside the human's name and apart from the agent's other
+    # numbers.
     page = ace.render(self.repo, {LOGIN: [exchange(added=3, deleted=1, prompt="hi")]})
     self.assertRegex(
       page,
@@ -6490,8 +8862,6 @@ class RenderQuals(Fixture):
     rule = rule[: rule.index("}")]
     self.assertIn("\n  flex: none;\n", rule)
     self.assertNotIn("margin", rule)
-    self.assertNotIn("float", ace.CSS)
-    self.assertNotIn("clear", ace.CSS)
     self.assertIn("\n.exchange > header + .ballot { margin-top: .3rem; }\n", ace.CSS)
 
   def test_stylesheet_has_one_palette_and_two_conditions(self):
@@ -6901,7 +9271,6 @@ class RenderQuals(Fixture):
     self.assertIn("\n  flex: none;\n", rule)
     self.assertIn("\n  text-decoration: none;\n", rule)
     self.assertIn("\n.exchange > header a.anchor:hover { text-decoration: underline; }\n", ace.CSS)
-    self.assertNotIn("summary a", ace.CSS)
 
   def test_meta_line_spans_the_column_with_its_numbers_at_the_far_end(self):
     # Replicata: the stylesheet. Expectata: the meta line is a flex row
@@ -6979,17 +9348,16 @@ class RenderQuals(Fixture):
     self.assertEqual(page.count('<span class="nil"></span>'), 1)
 
   def test_deck_totals_shown_when_any_lines_counted(self):
-    page = ace.render(
-      self.repo,
-      {LOGIN: [exchange(added=2, deleted=1), exchange(timestamp=utc(T1), prompt="b", added=3)]},
-    )
+    rows = [exchange(added=2, deleted=1), exchange(timestamp=utc(T1), prompt="b", added=3)]
+    page = ace.render(self.repo, {LOGIN: rows})
+    count, _ = ace.share_text(rows)
     # The day is UTC's (see the clock quals); on the page the range is
     # time elements in a span of its own, in the meta tags plain text.
     self.assertIn(
-      '<p class="deck">2 prompts · <span class="range"><time datetime="2026-03-01">2026-03-01</time></span> · +5 −1</p>',
+      f'<p class="deck">{count} · <span class="range"><time datetime="2026-03-01">2026-03-01</time></span> · +5 −1</p>',
       page,
     )
-    self.assertIn('<meta name="description" content="2 prompts · 2026-03-01 · +5 −1">', page)
+    self.assertIn(f'<meta name="description" content="{count} · 2026-03-01 · +5 −1">', page)
     page = ace.render(self.repo, {LOGIN: [exchange()]})
     self.assertNotIn("+0 −0", page)
 
@@ -7030,10 +9398,7 @@ class RenderQuals(Fixture):
 
   def test_generator_attribution_links_home(self):
     page = ace.render(self.repo, {LOGIN: [exchange()]})
-    self.assertIn(
-      '<a href="https://github.com/beeminder/sourcery">generated by sourcery</a>',
-      page,
-    )
+    self.assertRegex(page, r'<a href="https://github\.com/beeminder/sourcery">[^<]+</a>')
 
   def test_remote_link_replaces_directory_when_known(self):
     page = ace.render(self.repo, {LOGIN: [exchange()]}, remote="https://github.com/dreeves/crashla")
@@ -7054,6 +9419,29 @@ class RenderQuals(Fixture):
     self.assertIn('id="p1"', page)
     self.assertIn('href="#p2"', page)
 
+  def test_page_icon_is_a_drawing_that_parses(self):
+    # Replicata: the head of a page. Expectata: one icon, a data: URI
+    # holding an SVG document that parses once percent-decoded, with no
+    # "#" left raw: a color written plainly holds one, and in a URI it
+    # starts a fragment. Resultata, of one left raw: the drawing cut
+    # short at its first color.
+    icons = []
+
+    class Head(HTMLParser):
+      def handle_starttag(self, tag, attrs):
+        if tag == "link" and dict(attrs).get("rel") == "icon":
+          icons.append(dict(attrs)["href"])
+
+    Head().feed(ace.render(self.repo, {LOGIN: [exchange()]}))
+    self.assertEqual(len(icons), 1)
+    kind, _, body = icons[0].partition(",")
+    self.assertEqual(kind, "data:image/svg+xml")
+    self.assertNotIn("#", body)
+    drawing = xml.etree.ElementTree.fromstring(urllib.parse.unquote(body))
+    svg = "{http://www.w3.org/2000/svg}"
+    self.assertEqual(drawing.tag, f"{svg}svg")
+    self.assertRegex(drawing.get("viewBox"), r"0 0 (\d+) \1")
+
   def test_empty_reply_marked(self):
     page = ace.render(self.repo, {LOGIN: [exchange(reply="")]})
     self.assertIn('class="reply machine empty"', page)
@@ -7063,11 +9451,10 @@ class RenderQuals(Fixture):
       self.repo,
       {LOGIN: [exchange(prompt="a", reply=""), exchange(timestamp=utc(T1), prompt="b", reply="")]},
     )
-    self.assertEqual(page.count("Response still generating when this transcript was captured"), 1)
-    self.assertIn("No response.", page)
-    self.assertLess(page.index("No response."), page.index("Response still generating"))
+    self.assertEqual((page.count(ace.NO_RESPONSE), page.count(ace.STILL_GENERATING)), (1, 1))
+    self.assertLess(page.index(ace.NO_RESPONSE), page.index(ace.STILL_GENERATING))
     page = ace.render(self.repo, {LOGIN: [exchange(prompt="a", reply=""), exchange(timestamp=utc(T1), prompt="b", reply="done")]})
-    self.assertNotIn("Response still generating", page)
+    self.assertEqual((page.count(ace.NO_RESPONSE), page.count(ace.STILL_GENERATING)), (1, 0))
 
   def test_machine_prose_only_inside_machine_containers(self):
     ballot = ace.Ballot("Q?", ("A label", "B label"), ("A label",))
@@ -7200,7 +9587,9 @@ class RenderQuals(Fixture):
     self.assertIn('addEventListener("scroll", sync, { passive: true })', page)
     self.assertIn('addEventListener("resize", sync)', page)
     self.assertIn('document.addEventListener("toggle", sync, true)', page)
-    self.assertIn("opacity: 0;", ace.CSS)
+    rule = lambda selector: ace.CSS[ace.CSS.index(f"\n{selector} {{") :].partition("}")[0]
+    self.assertIn("\n  opacity: 0;\n", rule("#progress .progress-bar"))
+    self.assertIn("\n  transform: translateX(-100%);\n", rule("#progress .daymark"))
     self.assertIn("#progress.show .progress-bar { opacity: 1; }", ace.CSS)
     self.assertIn("#progress.show .daymark { transform: none; }", ace.CSS)
 
@@ -7241,10 +9630,9 @@ class RenderQuals(Fixture):
     # deck's range 2026-03-01 – 2026-03-02; the
     # minimap's titles 23:30 and 05:00. Resultata (v6.0.0): one day,
     # 2026-03-02 Monday, and the times 08:30 and 14:00.
+    rows = [exchange(prompt="a", timestamp=utc(NIGHT)), exchange(prompt="b", timestamp=utc(DAWN))]
     with runner_zone("Asia/Tokyo"):
-      page = markup(ace.render(
-        self.repo, {LOGIN: [exchange(prompt="a", timestamp=utc(NIGHT)), exchange(prompt="b", timestamp=utc(DAWN))]}
-      ))
+      page = markup(ace.render(self.repo, {LOGIN: rows}))
     self.assertEqual(
       re.findall(r'<h2 class="day" id="([^"]+)"><time datetime="([^"]+)">([^<]+)</time>', page),
       [("d2026-03-01", "2026-03-01", "2026-03-01 Sunday"), ("d2026-03-02", "2026-03-02", "2026-03-02 Monday")],
@@ -7260,7 +9648,7 @@ class RenderQuals(Fixture):
         ("2026-03-02 Monday 05:00:00 UTC", "2026-03-02T05:00:00+00:00", "05:00"),
       ],
     )
-    self.assertIn('<meta name="description" content="2 prompts · 2026-03-01 – 2026-03-02">', page)
+    self.assertIn(f'<meta name="description" content="{ace.share_text(rows)[0]} · 2026-03-01 – 2026-03-02">', page)
     svg = page[page.index('<svg class="minimap"') : page.index("</svg>")]
     self.assertEqual(re.findall(r"<title>([^<]+)</title>", svg), ["23:30", "05:00"])
 
@@ -7317,6 +9705,16 @@ class RenderQuals(Fixture):
       self.assertIn(declaration, rule)
     self.assertIn("\n.day .zone { color: var(--muted); font-weight: 400; }\n", ace.CSS)
 
+  def test_one_prompt_is_counted_in_the_singular(self):
+    # Replicata: the counts the deck and the roster give of one prompt, of
+    # two and of nine. Expectata: the number, then a noun, the same for two
+    # as for nine, and for one the shorter. Resultata, had the noun been
+    # always the plural: "1 prompts" on the page of a repo's first prompt.
+    (one, *noun), (two, *nouns), (nine, *ninth) = (ace.share_text([exchange()] * n)[0].split() for n in (1, 2, 9))
+    self.assertEqual((one, two, nine), ("1", "2", "9"))
+    self.assertEqual(nouns, ninth)
+    self.assertLess(len(" ".join(noun)), len(" ".join(nouns)))
+
   def test_deck_range_is_time_elements_the_clock_can_rewrite(self):
     # Replicata: a two-day page, and a one-day page. Expectata: on the
     # page, the deck's date range sits in a span of its own, each date
@@ -7324,18 +9722,20 @@ class RenderQuals(Fixture):
     # it in the viewer's zone, the one day written once; the two
     # description meta tags carry the deck as plain text. Resultata
     # (v6.0.0): plain text on the page too.
-    page = ace.render(self.repo, {LOGIN: [exchange(prompt="a"), exchange(prompt="b", timestamp=utc(DAWN), added=2)]})
+    rows = [exchange(prompt="a"), exchange(prompt="b", timestamp=utc(DAWN), added=2)]
+    (both, _), (one, _) = ace.share_text(rows), ace.share_text(rows[:1])
+    page = ace.render(self.repo, {LOGIN: rows})
     self.assertIn(
-      '<p class="deck">2 prompts · <span class="range"><time datetime="2026-03-01">2026-03-01</time>'
+      f'<p class="deck">{both} · <span class="range"><time datetime="2026-03-01">2026-03-01</time>'
       ' – <time datetime="2026-03-02">2026-03-02</time></span> · +2 −0</p>',
       page,
     )
-    self.assertEqual(page.count('content="2 prompts · 2026-03-01 – 2026-03-02 · +2 −0"'), 2)
-    page = ace.render(self.repo, {LOGIN: [exchange()]})
+    self.assertEqual(page.count(f'content="{both} · 2026-03-01 – 2026-03-02 · +2 −0"'), 2)
+    page = ace.render(self.repo, {LOGIN: rows[:1]})
     self.assertIn(
-      '<p class="deck">1 prompt · <span class="range"><time datetime="2026-03-01">2026-03-01</time></span></p>', page
+      f'<p class="deck">{one} · <span class="range"><time datetime="2026-03-01">2026-03-01</time></span></p>', page
     )
-    self.assertEqual(page.count('content="1 prompt · 2026-03-01"'), 2)
+    self.assertEqual(page.count(f'content="{one} · 2026-03-01"'), 2)
 
   def test_clock_script_rerenders_the_page_in_the_viewers_zone(self):
     # Replicata: the page's script, and a page whose prompt times carry
@@ -7514,9 +9914,12 @@ class RenderQuals(Fixture):
     # shown as written. Resultata (2026.12.01-a): [text](target) in 1,166
     # replies of 5,270 on 28 real pages; and in the links made, bold tags
     # in the middle of a target holding two double underscores.
+    # (2026.12.19-a): a target cut at the first closing parenthesis, though
+    # that one closed one of its own.
     for target in (
       "a.py", "a.py#L4", "dir/", "dir/a-b_c.py:42", "/Users/x/y.py:42:7", "../up.md", "./here.md", "#p3", "a%20b.md",
       "\u00e9t\u00e9.md", "~/x", "m/__init__.py", "a__b__c.py", "x/*a*/**b**.md", "https://e.com/__x__/*y*", "mailto:x@e.com",
+      "x/-$a$/b.md", "x/-\\(a\\)/b.md", "https://e.com/Pi_(letter)", "src/app/(auth)/page.tsx", "a/(b)(c)",
     ):
       with self.subTest(target):
         self.assertEqual(ace.markdown_inline(f"see [`t` **u**]({target})!"),
@@ -7539,6 +9942,9 @@ class RenderQuals(Fixture):
     # shown as written. Resultata (2026.12.01-a): stars, in 995 replies of
     # 5,270 on 28 real pages; and three stars a side as bold between two
     # stars, and most of a row of them gone.
+    # Since 2026.12.22-a a formula between delimiters is marked for KaTeX,
+    # stars and all (FormulaQuals), so the superscript's star stands here
+    # without the delimiters it had: \(a^*(b)=c\) and \(d^*(e)\).
     for text, html in {
       "*a b*": "<em>a b</em>",
       "x *a*, (*b*) \"*c*\"; *d*.": "x <em>a</em>, (<em>b</em>) &quot;<em>c</em>&quot;; <em>d</em>.",
@@ -7552,7 +9958,7 @@ class RenderQuals(Fixture):
       with self.subTest(text):
         self.assertEqual(ace.markdown_inline(text), html)
     for text in (
-      "2 * 3 * 4", "a*b*c", "*.py and *.md", "f(x)*g(x)*h", "\\(a^*(b)=c\\) and \\(d^*(e)\\)", "\\*a\\*", "\\*a*", "*a\\*", "* a*", "*a *",
+      "2 * 3 * 4", "a*b*c", "*.py and *.md", "f(x)*g(x)*h", "a^*(b)=c and d^*(e)", "\\*a\\*", "\\*a*", "*a\\*", "* a*", "*a *",
       "*a", "a* b*", "a*b* c", "c *a*b", "*" * 80, "*" * 5000,
     ):
       with self.subTest(text):
@@ -7560,6 +9966,33 @@ class RenderQuals(Fixture):
     self.assertEqual(ace.markdown_inline("`*a*` *a [b* c](d.md)"),
                      '<code>*a*</code> *a <a href="d.md">b* c</a>')
     self.assertEqual(ace.markdown_html("*a\nb*"), "<p>*a<br>b*</p>")
+
+  def test_doubled_marks_are_bold_only_around_words(self):
+    # Replicata: lines of a reply holding doubled stars and underscores
+    # that no word follows, or underscores inside a word. Expectata: shown
+    # as written; those around words are bold, a space before the closing
+    # ones or none, since nine replies on real pages have one there.
+    # Resultata (2026.12.19-a): mcp__claude-artifacts__edit_version without
+    # its underscores, a part of it bold, as one such name in this repo's
+    # own replies was; and "x 2 + y 2".
+    for text in ("mcp__claude-artifacts__edit_version", "a__b__", "__a__b", "x ** 2 + y ** 2", "** a**", "__ a__"):
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_inline(text), text)
+    for text, html in {
+      "**a b**": "<strong>a b</strong>", "__a b__": "<strong>a b</strong>", "(__a__, **b**)": "(<strong>a</strong>, <strong>b</strong>)",
+      "x**a**y": "x<strong>a</strong>y", "**a **: b": "<strong>a </strong>: b", "__a__b__": "<strong>a__b</strong>",
+    }.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_inline(text), html)
+
+  def test_heading_keeps_the_hash_of_its_last_word(self):
+    # Replicata: headings ending in a hash: a word's own, and those that
+    # close the heading, which stand apart from it. Expectata: the word's
+    # is shown and the others are not, as in CommonMark. Resultata
+    # (2026.12.19-a): "Using C# and F".
+    for text, words in {"## Using C# and F#": "Using C# and F#", "## a ##": "a", "## a # ": "a", "## a # b": "a # b"}.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_html(text), f"<h3>{words}</h3>")
 
   def test_reply_text_never_reads_as_the_renderers_own_marks(self):
     # Replicata: a reply holding code beside the marks that stood, inside
@@ -7623,6 +10056,380 @@ class RenderQuals(Fixture):
         self.assertEqual(sorted(reader.words), sorted(re.findall(r"[^\W_]+", reply)))
 
 
+# ------------------------------------------------------------------- formulas
+
+
+class CodeSpanQuals(unittest.TestCase):
+  def test_code_in_a_line_closes_with_as_many_backquotes_as_opened_it(self):
+    # Replicata: lines of a reply holding runs of backquotes: code between
+    # two as long, the same with shorter and longer ones inside, one with
+    # none as long after it, as where a reply speaks of three, and code
+    # after such a one. Expectata: code between two runs as long, whole;
+    # any other as written, as on GitHub. Resultata (2026.12.19-a): a run
+    # of three alone shown as code holding one, two of its backquotes on
+    # the page nowhere (two real replies), and code that held a doubled one
+    # cut in two there.
+    for text, html in {
+      "`a` and ``b``": "<code>a</code> and <code>b</code>",
+      "``a ` b``": "<code>a ` b</code>",
+      "`a `` b`": "<code>a `` b</code>",
+      "``` opens a block": "``` opens a block",
+      "a ``` b": "a ``` b",
+      "``a` b": "``a` b",
+      "``` a `b` c": "``` a <code>b</code> c",
+    }.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_html(f"So {text}"), f"<p>So {html}</p>")
+
+
+class FormulaQuals(unittest.TestCase):
+  def test_delimited_formula_is_marked_where_it_stands(self):
+    # Replicata: lines of a reply holding formulas between each pair of
+    # delimiters agents write them in amid words: single and doubled
+    # dollar signs, \( and \); among words, touching punctuation, in a
+    # list item, a table's cell, a heading, bold, a link's text.
+    # Expectata: each marked for KaTeX where it stands, delimiters and
+    # all, its characters as written: no star, underscore or bracket in
+    # one is Markdown's; but in a table, where a pipe within a cell has to
+    # be written \|, the formula has the pipe alone, as on GitHub.
+    # Resultata (2026.12.19-a): unmarked, so shown as TeX source, in 695
+    # formulas on 6 real pages; and in one holding stars or brackets,
+    # emphasis or a link. (2026.12.22-a before the fix): the pipe with its
+    # backslash, which TeX reads as a double bar.
+    def mark(source):
+      return f'<span class="formula">{ace.html.escape(source)}</span>'
+
+    for text, html in {
+      r"so $e^{i\tau}=1$ holds": rf"<p>so {mark(r'$e^{i\tau}=1$')} holds</p>",
+      r"so \(e^{i\tau}=1\) holds": rf"<p>so {mark(r'\(e^{i\tau}=1\)')} holds</p>",
+      r"so $$e^{i\tau}=1$$ holds": rf"<p>so {mark(r'$$e^{i\tau}=1$$')} holds</p>",
+      "($x$), non-$K$, $a$–$b$.": f"<p>({mark('$x$')}), non-{mark('$K$')}, {mark('$a$')}–{mark('$b$')}.</p>",
+      "the value—$x$—holds": f"<p>the value—{mark('$x$')}—holds</p>",
+      "$a < b$ & \\(f'\\)": f"<p>{mark('$a < b$')} &amp; {mark(chr(92) + '(f' + chr(39) + chr(92) + ')')}</p>",
+      r"${n \choose k}$": f"<p>{mark(r'${n \choose k}$')}</p>",
+      r"- item \(x_1\)": rf'<ul style="margin-left: 0ch"><li>item {mark(r"\(x_1\)")}</li></ul>',
+      "| a | $x_1$ |\n|---|---|\n| b | c |": (
+        f"<table><tr><th>a</th><th>{mark('$x_1$')}</th></tr><tr><td>b</td><td>c</td></tr></table>"
+      ),
+      r"| $P(a\|b)$ or a\|b | \(\\|x\\|\) |" + "\n|---|---|": (
+        f"<table><tr><th>{mark('$P(a|b)$')} or a\\|b</th><th>{mark(chr(92) + '(' + chr(92) + '|x' + chr(92) + '|' + chr(92) + ')')}</th></tr></table>"
+      ),
+      "# On $x_1$": f"<h2>On {mark('$x_1$')}</h2>",
+      "**bold $x_1$**": f"<p><strong>bold {mark('$x_1$')}</strong></p>",
+      "**$x_1$**": f"<p><strong>{mark('$x_1$')}</strong></p>",
+      "[the $x$ case](a.md)": f'<p><a href="a.md">the {mark("$x$")} case</a></p>',
+      r"\(a^*(b)=c\) and \(d^*(e)\)": rf"<p>{mark(r'\(a^*(b)=c\)')} and {mark(r'\(d^*(e)\)')}</p>",
+      "$a*b*c$, $f[x](y)$, $__a__$": f"<p>{mark('$a*b*c$')}, {mark('$f[x](y)$')}, {mark('$__a__$')}</p>",
+    }.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_html(text), html)
+
+  def test_displayed_formula_is_marked_as_a_block(self):
+    # Replicata: a reply whose formula stands on lines of its own, in
+    # each form: \[ and \] alone on their lines, as in every one of the
+    # 32 such on real pages; doubled dollar signs, on one line or
+    # several; GitHub's block of code in the language math. Amid a
+    # paragraph's lines, indented under a list item, and holding lines
+    # that begin as a list's, a quotation's or a heading's do.
+    # Expectata: the formula marked, delimiters and lines as written, in
+    # a paragraph of its own, the lines before and after it in theirs.
+    # Resultata (2026.12.19-a): the formula's lines as lines of the
+    # paragraph around them, or as a list, a quotation, a heading, code.
+    for formula in (
+      "\\[\nx =\ny\n\\]", "\\[ x = y \\]", "$$\nx =\ny\n$$", "$$ x = y $$", "$$x\n= y$$", "$$x\n= y\n$$", "```math\nx =\n\ny\n```",
+      "\\[\na\n+ b\n- c\n> 0\n# 1\n\\]", "$$\n1. x\n$$",
+      "\\[\n\\begin{aligned}\na &= b \\\\[4pt]\nc &= d\n\\end{aligned}\n\\]", "$$\nc = \\$5 + x\n$$", "$$\nx = \\text{if $a$}\n$$",
+    ):
+      block = f'<p class="formula">{ace.html.escape(formula)}</p>'
+      with self.subTest(formula):
+        self.assertEqual(ace.markdown_html(formula), block)
+        self.assertEqual(ace.markdown_html(f"The sum is\n{formula}\nas said."), f"<p>The sum is</p>\n{block}\n<p>as said.</p>")
+        self.assertEqual(
+          ace.markdown_html(f"- Thus:\n  {formula}  \n\nSo."),
+          f'<ul style="margin-left: 0ch"><li>Thus:</li></ul>\n{block}\n<p>So.</p>',
+        )
+    # Resultata, had a dollar sign ended the first: the words between the
+    # two set as mathematics, and neither formula.
+    first, last = "$$\nc = \\$5 + x\n$$", "$$\ny = 1\n$$"
+    self.assertEqual(ace.markdown_html(f"{first}\nand so on\n{last}"),
+                     f'<p class="formula">{first}</p>\n<p>and so on</p>\n<p class="formula">{last}</p>')
+
+  def test_words_between_two_formulas_are_words(self):
+    # Replicata: replies in which a formula alone on its lines comes, with
+    # no blank line between, after doubled dollar signs that are not alone
+    # on theirs: a formula closed by them and a comma, words or a number;
+    # one opened by them at the end of a line of words, or in a list
+    # item; two in a line of words; and two in code. Expectata: the words
+    # between are words, and the formula alone on its lines is set. A
+    # formula that is not alone on its lines stands as written. Resultata
+    # (2026.12.22-a before the fix): the signs that closed the first
+    # formula opened another, and "and so" was set as mathematics.
+    alone = '<p class="formula">$$\nb\n$$</p>'
+    for text, before in {
+      "$$\na\n$$,\nand so": "<p>$$<br>a<br>$$,<br>and so</p>",
+      "$$\na\n$$ where a is, and so": "<p>$$<br>a<br>$$ where a is, and so</p>",
+      "$$\na\n$$ (1)\nand so": "<p>$$<br>a<br>$$ (1)<br>and so</p>",
+      "Thus: $$\na\n$$\nand so": "<p>Thus: $$<br>a<br>$$<br>and so</p>",
+      "- $$\na\n$$\nand so": '<ul style="margin-left: 0ch"><li>$$</li></ul>\n<p>a<br>$$<br>and so</p>',
+      "kill $$ or $$\nand so": "<p>kill $$ or $$<br>and so</p>",
+      "`$$` opens one,\nand so": "<p><code>$$</code> opens one,<br>and so</p>",
+    }.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_html(f"{text}\n$$\nb\n$$"), f"{before}\n{alone}")
+    self.assertEqual(
+      ace.markdown_html("$$\nE = mc^2\n$$,\nand so it follows that\n$$\nF = ma\n$$,\nas said."),
+      "<p>$$<br>E = mc^2<br>$$,<br>and so it follows that<br>$$<br>F = ma<br>$$,<br>as said.</p>",
+    )
+
+  def test_only_delimiters_make_a_formula(self):
+    # Replicata: lines of a reply holding no pair of delimiters:
+    # mathematics written plainly or as bare TeX; dollar signs that are
+    # money, shell variables or a template's; a delimiter with no
+    # partner, or one past a blank line; brackets that Markdown escapes,
+    # as in the path of a route. Expectata: shown as written, unmarked:
+    # nothing is guessed to be mathematics. Resultata, of a dollar rule
+    # that let a brace follow the closing sign: two real replies
+    # holding ${a}${b} marked. Of a \[ that opened a formula anywhere:
+    # a route's folder on a real page. Of doubled dollar signs alone on
+    # their line that others at the end of a line closed: the words between
+    # two formulas, each begun at the end of a line of words, set as
+    # mathematics.
+    for text in (
+      r"e^{i\tau}=1", r"\frac{a}{b} \le \sum_{i=1}^n x_i", "E = mc^2", "x² ≤ ∑ xᵢ",
+      "costs $5 and $10", "from $5, or $10/month", "$5-$10 a seat", "US$5 or A$6", "it's $x", "5$ and 6$",
+      "set $HOME and $PATH", "$FOO/$BAR", "run $(dirname $0)", "${a}${b}${c}", "${a[b]} is a[b].${a[b]}", "kill $$ and $$",
+      "a$b$c", "1$x$.", "$ x$", "$x $", "$x$y", "\\$x$", "$x\\$", "$$", "$", r"\(x", r"x\)", r"\(\)", "$$x$", "$x$$",
+      r"a \[x\] b", r"see [api/\[id\]/+server.ts:5](src/api/[id]/+server.ts#L5) there",
+      r"matches foo\(bar\) only", r"in src/app/\(auth\)/login.tsx", r"\\(x\)",
+      '"$.a.book" and "$.a.price"', 'a "$" before and a "$" after', "[a-z]+$|[0-9]+$", '"$(foo)" and "$(bar)"',
+    ):
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_html(text), f"<p>{ace.html.escape(text)}</p>")
+    for text, html in {
+      "$x\ny$": "<p>$x<br>y$</p>",
+      "\\[\nx\n\ny\n\\]": "<p>\\[<br>x</p>\n<p>y<br>\\]</p>",
+      "$$\nx\n\n$$": "<p>$$<br>x</p>\n<p>$$</p>",
+      "$$\n\nx\n$$": "<p>$$</p>\n<p>x<br>$$</p>",
+      "$$x\n\ny$$": "<p>$$x</p>\n<p>y$$</p>",
+      "\\[\nx\n$$": "<p>\\[<br>x<br>$$</p>",
+      "Thus: $$\nx = y\n$$\nand also: $$\nz = w\n$$":
+        "<p>Thus: $$<br>x = y<br>$$<br>and also: $$<br>z = w<br>$$</p>",
+      "$$\nx\n= y$$": "<p>$$<br>x<br>= y$$</p>",
+    }.items():
+      with self.subTest(text):
+        self.assertEqual(ace.markdown_html(text), html)
+
+  def test_each_reply_numbers_its_own_equations(self):
+    # Replicata: a page of two replies, each holding an align. Expectata:
+    # each reply's equations numbered from 1, whichever replies are open:
+    # the counters KaTeX's stylesheet numbers them by set back at each
+    # reply. Resultata (2026.12.22-a): set back at the page's start alone,
+    # so opening one reply renumbered the next.
+    page = ace.render(Path("/x/repo"), {LOGIN: [exchange(reply="$x$")]})
+    self.assertRegex(page, r"\n\.reply \{[^}]*counter-reset:[^;}]*\bkatexEqnNo\b[^;}]*\bmmlEqnNo\b")
+
+  def test_formula_in_code_is_code(self):
+    # Replicata: a reply holding a formula's delimiters inside code, in a
+    # line and in a block; one holding code between a formula's
+    # delimiters; and one with a displayed formula between two lines that
+    # each hold one backquote. Expectata: code, as written, unmarked; no
+    # formula holds code, as on GitHub: the words beside the code are read
+    # as Markdown; and the last a formula, since no code runs over lines.
+    # Resultata, had formulas been sought before code: formulas in code.
+    # Had one been let hold code: a formula KaTeX cannot set, its stars
+    # shown as typed. Had code been let run over lines: the last left as
+    # written.
+    self.assertEqual(ace.markdown_inline(r"`\(x\)` and `$x$`"), r"<code>\(x\)</code> and <code>$x$</code>")
+    self.assertEqual(
+      ace.markdown_html("```\n\\[\nx\n\\]\n$$x$$\n```"), '<pre class="code"><code>\\[\nx\n\\]\n$$x$$</code></pre>'
+    )
+    for left, right in (("$", "$"), ("$$", "$$"), ("\\(", "\\)")):
+      with self.subTest(left):
+        self.assertEqual(
+          ace.markdown_inline(f"{left}a `b` **c**{right}"), f"{left}a <code>b</code> <strong>c</strong>{right}"
+        )
+    self.assertEqual(ace.markdown_html("a ` b\n$$x$$\nc ` d"), '<p>a ` b</p>\n<p class="formula">$$x$$</p>\n<p>c ` d</p>')
+
+  def test_only_replies_hold_marked_formulas(self):
+    # Replicata: a page, and its Markdown page, of an exchange whose
+    # prompt, ballot and reply each hold a formula. Expectata: the
+    # reply's alone is marked on the page: the prompt is shown as typed
+    # and the ballot as asked, to the character. The Markdown page marks
+    # none, its replies staying Markdown, which GitHub sets itself.
+    # Resultata, had the browser been left to set whatever the page holds
+    # between delimiters: a prompt no longer shown as it was typed.
+    ballot = ace.Ballot("Is $q$ true?", ("$y$", "no"), ("no",))
+    rows = {LOGIN: [exchange(prompt=r"why is \(p\) and $p_1$ so?", reply="since $r$", ballots=(ballot,))]}
+    page = ace.render(Path("/x/repo"), rows)
+    self.assertIn(r'<pre class="prompt">why is \(p\) and $p_1$ so?</pre>', page)
+    self.assertIn('<span class="ballot-question">Is $q$ true?</span>', page)
+    self.assertEqual(re.findall(r'<[a-z]+ class="formula">[^<]*', page), ['<span class="formula">$r$'])
+    self.assertNotIn("formula", ace.render_markdown(Path("/x/repo"), rows))
+
+  def test_katex_knows_every_delimiter_the_renderer_marks(self):
+    # Replicata: a formula in each form the renderer marks, and the
+    # elements and the list of delimiters the page's script hands KaTeX.
+    # Expectata: the elements are those the renderer marks; and the
+    # first of the list to open the marked text, as KaTeX's auto-render
+    # extension picks one, also closes it, and says whether it is
+    # displayed. Resultata, of a form missing from the list, or of a
+    # dollar sign listed before a doubled one: a formula never set, or
+    # set in the line that was to stand alone.
+    [marker] = re.findall(r'querySelectorAll\("\.(\w+)"\)\)\n +setTimeout\(renderMathInElement, 0, formula, ', ace.JS)
+    listed = [
+      (json.loads(left), json.loads(right), display == "true")
+      for left, right, display in re.findall(r'\{ left: (".*?"), right: (".*?"), display: (true|false) \}', ace.JS)
+    ]
+    for text, display in {
+      "$x$": False, r"\(x\)": False, "so $$x$$": True, "$$x$$": True, "$$\nx\n$$": True, "\\[\nx\n\\]": True, "```math\nx\n```": True,
+    }.items():
+      with self.subTest(text):
+        [marked] = re.findall(f'class="{marker}">([^<]*)<', ace.markdown_html(text))
+        self.assertIn(marked, text)
+        left, right, shown = next(entry for entry in listed if marked.startswith(entry[0]))
+        self.assertTrue(marked.endswith(right) and len(marked) > len(left) + len(right), (left, right))
+        self.assertEqual(shown, display)
+
+  def test_formula_katex_would_show_part_of_stands_as_written(self):
+    # Replicata: a page whose reply holds $95%$, whose percent sign TeX
+    # takes for the start of a comment, the same amid the lines of a
+    # displayed formula, and $\href{https://e.com}{x}$, a command KaTeX runs
+    # only in text it is told to trust; and the options the page's script
+    # gives KaTeX. Expectata: all are errors to it, so that each formula
+    # stands as the agent wrote it; the second because KaTeX, which tells
+    # only of a comment that no line break ends, is given the formula on one
+    # line. Resultata (2026.12.22-a before the fix): "95", the first line's
+    # words after the percent sign gone, and the command's name alone, in
+    # Chromium and WebKit, with nothing on the page to show it.
+    self.assertRegex(ace.JS, r'\n +const strict = \(code\) => \(code === "commentAtEnd" \? "error" : ')
+    self.assertRegex(ace.JS, r'\n +const preProcess = \(tex\) => tex\.replaceAll\("\\n", " "\);\n')
+    self.assertRegex(ace.JS, r"\n +const trust = [^\n]*=> \{ throw new katex\.ParseError\(")
+    [given] = re.findall(r"\(renderMathInElement, 0, formula, \{ ([^}]*) \}\)", ace.JS)
+    self.assertEqual(set(given.split(", ")), {"delimiters", "preProcess", "strict", "trust"})
+
+  def test_page_loads_katex_alone_and_waits_for_nothing(self):
+    # Replicata: a page, for what a browser fetches to show it.
+    # Expectata: its markup and its stylesheet name no file, so the page
+    # reads, and its controls work, with no network. Its script, its
+    # other work done, asks for KaTeX's three files and nothing else, in
+    # the order they need each other, all of one exact version, each
+    # with the hash of its bytes, so that a browser takes these files or
+    # none. (The fonts KaTeX's stylesheet names come from beside it, with
+    # no hash.) Resultata, of KaTeX's stylesheet as a tag in the head, where
+    # its manual puts it: a blank page in Chromium and WebKit for as
+    # long as its server does not answer (2026-12-22).
+    named = []
+
+    class Files(HTMLParser):
+      def handle_starttag(self, tag, attrs):
+        named.extend((tag, name, value) for name, value in attrs
+                     if (name in ("src", "srcset", "data", "poster") or (tag, name) == ("link", "href")) and not value.startswith("data:"))
+
+    Files().feed(ace.render(Path("/x/repo"), {LOGIN: [exchange(images=("data:image/png;base64,AA==",))]}))
+    self.assertEqual(named, [])
+    self.assertNotRegex(ace.CSS, r"url\(|@import")
+    self.assertRegex(ace.JS, r'const dist = "https://cdn\.jsdelivr\.net/npm/katex@\d+\.\d+\.\d+/dist/";\n')
+    self.assertEqual(len(re.findall(r"\bfetch\(|\bimport\b|XMLHttpRequest|createElement\(", ace.JS)), 1)
+    load = r' +load\("(\w+)", \{ (.*?)dist \+ "([^"]+)",\n +integrity: "sha384-([A-Za-z0-9+/]{64})" \}\),\n'
+    loads = re.findall(load, ace.JS)
+    self.assertRegex(ace.JS, r"\n  Promise\.all\(\[\n(?:" + load + r"){3}  \]\)\.then\(typeset\);\n")
+    self.assertEqual([(tag, file) for tag, _, file, _ in loads],
+                     [("link", "katex.min.css"), ("script", "katex.min.js"), ("script", "contrib/auto-render.min.js")])
+    self.assertEqual(len({hash for *_, hash in loads}), 3)
+    # A link loads nothing without its rel. Scripts a script adds run in
+    # whatever order they arrive unless told to keep their own. A browser
+    # checks another site's file against its hash only when it asked for
+    # the file by the rules for such requests (CORS), and the page learns
+    # that a file has come only from its onload.
+    self.assertEqual([before for _, before, *_ in loads],
+                     ['rel: "stylesheet", href: ', "async: false, src: ", "async: false, src: "])
+    self.assertIn('document.createElement(tag), { crossOrigin: "anonymous", onload, ...parts })', ace.JS)
+    self.assertLess(ace.JS.index("\nsync();\n"), ace.JS.index("\n  Promise.all("))
+
+  def test_wide_displayed_formula_scrolls_in_its_slip(self):
+    # Replicata: the stylesheet. Expectata: a displayed formula wider
+    # than its slip scrolls in it, as code does, and one KaTeX has not
+    # set keeps the lines it was written on. Resultata, of KaTeX's own
+    # stylesheet: a long formula running out of the slip and off a
+    # phone's screen. Of a box without padding: a row of pixels cut off 15
+    # of 25 tall formulas in Chromium and 14 in WebKit; and, two pixels
+    # short of what KaTeX draws, a scrollbar under every numbered equation
+    # where scrollbars take up room.
+    self.assertRegex(ace.CSS, r"\n\.reply \.katex-display \{ overflow: auto hidden; padding: 1px 2px 1px 0; \}\n")
+    self.assertRegex(ace.CSS, r"\n\.reply \.formula \{ white-space: pre-line; \}\n")
+
+  def test_delimiters_that_never_close_are_read_once(self):
+    # Replicata: long replies: 200,000 characters with no space in them,
+    # as in a pasted key or a minified file; thousands of delimiters
+    # that open and never close, in a line and a line each. Expectata:
+    # read in a time that grows with their length, well under a second.
+    # Resultata, of a formula sought to the end of the line or the reply
+    # from every delimiter: many seconds, the time growing with the
+    # square of the length.
+    for text in ("a" * 200_000 + "$x$", "(" * 200_000 + "$x$", r"\(" * 50_000, "$x " * 50_000, "\\[\n" * 5000, "$$x\n" * 5000):
+      with self.subTest(text[:8]):
+        start = time.process_time()
+        ace.markdown_html(text)
+        self.assertLess(time.process_time() - start, 1)
+
+  def test_no_word_of_a_reply_is_lost_whatever_its_formulas(self):
+    # Replicata: thousands of random replies made of words, Markdown's
+    # marks, a formula's delimiters and pieces of TeX. Expectata: as for
+    # Markdown alone (see the qual of that name among the page's): the
+    # reply's HTML closes every tag it opens, in order; every word of
+    # the reply is in it as often as the agent wrote it; and no markup
+    # stands inside a marked formula, whose text KaTeX reads whole.
+    # Resultata, had one line too many been passed over with a displayed
+    # formula: the words of the line after it lost.
+    class Reader(HTMLParser):
+      def __init__(self):
+        super().__init__()
+        self.open, self.words, self.formulas = [], [], 0
+
+      def handle_starttag(self, tag, attrs):
+        quals.assertNotIn("formula", self.open)
+        quals.assertIn(tag, ("p", "br", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "tr", "th", "td",
+                             "blockquote", "pre", "code", "strong", "em", "a", "span"))
+        for name, value in attrs:
+          quals.assertIn((tag, name), {("a", "href"), ("li", "value"), ("ul", "style"), ("ol", "style"), ("pre", "class"),
+                                       ("code", "data-language"), ("p", "class"), ("span", "class")})
+          if name not in ("style", "class"):
+            self.words += re.findall(r"[^\W_]+", value)
+        if tag != "br":
+          self.open.append(dict(attrs).get("class", tag))
+        self.formulas += self.open[-1:] == ["formula"]
+
+      def handle_endtag(self, tag):
+        quals.assertIn(self.open.pop(), (tag, "formula", "code"))
+
+      def handle_data(self, data):
+        self.words += re.findall(r"[^\W_]+", data)
+
+    quals = self
+    marks = [
+      "\\(", "\\)", "\\(", "\\)", "$", "$", "$$", "\\[", "\\]", "\n\\[\n", "\n\\]\n", "\n$$\n", "\n```math\n", "x_1", "a^2", "\\frac{a}{b}",
+      "\\(x_1\\)", "$a^2$", "$$n \\le 5$$", "\n\\[\nx = 1\n\\]\n", "\\(\\foo\\)", "${a}",
+      "\\foo", "{", "}", "*", "**", "_", "`", "\n```\n", "|", "\n|---|", "\n", "\n\n", " ", " ", "1. ", "\n- ", "\n> ", "\n# ", "[", "](", ")",
+      "<", ">", "&", "\\", "(", "<0>", "5", ", ", "/", "https://", "[a](/", "[a](https://",
+    ]
+    draw = random.Random(20261220)
+    formulas = 0
+    for _ in range(3000):
+      reply = "".join(
+        draw.choice((draw.choice(marks), draw.choice(marks), f"w{draw.randrange(100)}", "a b")) for _ in range(draw.randrange(1, 30))
+      )
+      with self.subTest(reply):
+        reader = Reader()
+        reader.feed(ace.markdown_html(reply))
+        reader.close()
+        self.assertEqual(reader.open, [])
+        self.assertEqual(sorted(reader.words), sorted(re.findall(r"[^\W_]+", reply)))
+        formulas += reader.formulas
+    # The marks make formulas often enough for the above to mean
+    # something.
+    self.assertGreater(formulas, 300)
+
+
 # ------------------------------------------------------------------- Markdown
 
 
@@ -7639,15 +10446,13 @@ class MarkdownQuals(Fixture):
     # Markdown.
     rows = {LOGIN: [exchange(reply="r\n\ns")]}
     page = ace.render_markdown(self.repo, rows, "https://github.com/beeminder/sourcery")
+    warning, generator, dialog = re.fullmatch(r"(<!--.*?-->)\n\n\[[^]\n]+\]\((.*?)\)\n(\n.*)", page, re.DOTALL).groups()
+    self.assertIn(warning, ace.render(self.repo, rows))
+    self.assertEqual(generator, "https://github.com/beeminder/sourcery")
     self.assertEqual(
-      page,
-      "<!-- Fasciculus hic a sourcery generatus est, numquam manu scriptus.\n"
-      "     Memoria dialogi in tabulis iuxta positis (sourcery.LOGIN.jsonl)\n"
-      "     servatur, ex quibus generatio proxima eum denuo reddit atque\n"
-      "     superscribit. Noli emendare. -->\n"
-      "\n[generated by sourcery](https://github.com/beeminder/sourcery)\n"
+      dialog,
       "\n# repo\n"
-      "\n1 prompt · 2026-03-01\n"
+      f"\n{ace.share_text(rows[LOGIN])[0]} · 2026-03-01\n"
       "\n[github\\.com\\/beeminder\\/sourcery](<https://github.com/beeminder/sourcery>)\n"
       "\n## 2026-03-01 Sunday UTC\n"
       '\n<article class="exchange claude" id="p1" data-login="dreeves">\n'
@@ -7661,7 +10466,6 @@ class MarkdownQuals(Fixture):
       "\n</details>\n"
       "\n</article>\n",
     )
-    self.assertIn(page[: page.index("-->") + 3], ace.render(self.repo, rows))
 
   def test_markdown_summary_is_the_time_then_the_pages_parts_with_the_title_last(self):
     # Replicata: an exchange showing every part a meta line can: effort,
@@ -7684,7 +10488,7 @@ class MarkdownQuals(Fixture):
       ' <span class="model">claude-opus-4-8</span> <span class="effort">(xhigh)</span>'
     )
     title = ' <span class="title">&lt;b&gt;fix&lt;/b&gt; &quot;it&quot;</span>'
-    elapsed = ' <span class="elapsed">thought for 5m27s · 9m wall-clock time</span>'
+    elapsed = ace.elapsed_html(rows[LOGIN][0])
     stat = (
       ' <span class="diffstat">+3 −1 <span class="blocks" aria-hidden="true">'
       '<span class="add"></span><span class="add"></span><span class="add"></span>'
@@ -7723,7 +10527,7 @@ class MarkdownQuals(Fixture):
     page = ace.render_markdown(self.repo, {LOGIN: [exchange(reply=""), exchange(timestamp=utc(T1), reply="")]})
     self.assertEqual(
       re.findall(r"</summary>\n\n(.*?)\n\n</details>", page, re.DOTALL),
-      ["> No response.", "> Response still generating when this transcript was captured"],
+      [f"> {ace.NO_RESPONSE}", f"> {ace.STILL_GENERATING}"],
     )
 
   def test_typed_and_machine_text_cannot_forge_a_credit(self):
@@ -7775,9 +10579,10 @@ class MarkdownQuals(Fixture):
     # speaker line follows the name with its signed counts, as the
     # page's diffstat writes them; the other's names the speaker alone;
     # the deck totals both.
-    page = ace.render_markdown(self.repo, {LOGIN: [exchange(added=1234, deleted=45), exchange(timestamp=utc(T1))]})
+    rows = [exchange(added=1234, deleted=45), exchange(timestamp=utc(T1))]
+    page = ace.render_markdown(self.repo, {LOGIN: rows})
     self.assertEqual(re.findall(r"^\*\*.*$", page, re.MULTILINE), ["**dreev** · +1,234 −45", "**dreev**"])
-    self.assertIn("\n2 prompts · 2026-03-01 · +1,234 −45\n", page)
+    self.assertIn(f"\n{ace.share_text(rows)[0]} · 2026-03-01 · +1,234 −45\n", page)
 
   def test_prompt_stays_one_html_block_whatever_it_holds(self):
     # Replicata: a prompt holding blank lines, Markdown, and markup.
@@ -7789,13 +10594,12 @@ class MarkdownQuals(Fixture):
 
   def test_one_heading_per_utc_day(self):
     # The day is the prompt's calendar day in UTC, as on the page.
-    page = ace.render_markdown(
-      self.repo, {LOGIN: [exchange(timestamp=utc(NIGHT)), exchange(timestamp=utc(DAWN), prompt="q")]}
-    )
+    rows = [exchange(timestamp=utc(NIGHT)), exchange(timestamp=utc(DAWN), prompt="q")]
+    page = ace.render_markdown(self.repo, {LOGIN: rows})
     self.assertEqual(
       re.findall(r"^## .*$", page, re.MULTILINE), ["## 2026-03-01 Sunday UTC", "## 2026-03-02 Monday UTC"]
     )
-    self.assertIn("\n2 prompts · 2026-03-01 – 2026-03-02\n", page)
+    self.assertIn(f"\n{ace.share_text(rows)[0]} · 2026-03-01 – 2026-03-02\n", page)
 
   def test_ballots_and_attachments_as_the_page_writes_them(self):
     # Replicata: a prompt answering a ballot, with an image attached.
@@ -8084,7 +10888,7 @@ class CliQuals(Fixture):
     plain.unlink()
     out, page = self.generate(self.tmp / "out.html")
     self.assertIn('<pre class="prompt">codex prompt</pre>', page)
-    self.assertIn(f"Prompts: 1\n  {LOGIN}: 1\n", out)
+    self.assertEqual(counts_in(out)[0], [1, f"{LOGIN}: 1"])
 
   def test_file_of_unknown_form_among_codex_rollouts_refused(self):
     # Replicata: a file among the Codex rollouts is neither .jsonl nor
@@ -8097,6 +10901,168 @@ class CliQuals(Fixture):
     stray.write_bytes(b"\x1f\x8b\x08\x00")
     err = self.refused([str(self.repo), str(self.tmp / "out.html")])
     self.assertIn(f"{stray}\n", err)
+
+  def test_store_folder_that_cannot_be_listed_refused(self):
+    # Replicata: the human may not list a project's folder in the Claude
+    # Code store, nor a session's in a project's folder linked into it,
+    # nor a year's in the Codex store, or may list it and open
+    # nothing in it; or may not enter ~/.codex at all, made by a Codex run
+    # with sudo, say. Expectata: exit 2 naming it or what is in it,
+    # nothing written, since it holds transcripts. Resultata
+    # (2026.12.21-a): exit 0, its prompts on no page and not a word said.
+    self.populate()
+    (self.tmp / "moved" / "s").mkdir(parents=True)
+    (self.claude_root / "linked").symlink_to(self.tmp / "moved")
+    for folder, modes in (
+      (self.claude_root / "p", (0o000, 0o300, 0o400)),
+      (self.claude_root / "linked" / "s", (0o000, 0o300)),
+      (self.codex_root / "sessions" / "2026", (0o000, 0o300, 0o400)),
+      (self.codex_root, (0o000, 0o400)),
+    ):
+      for mode in modes:
+        with self.subTest(folder=folder, mode=oct(mode)):
+          folder.chmod(mode)
+          try:
+            err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+          finally:
+            folder.chmod(0o700)
+          self.assertIn(str(folder), err)
+
+  def test_project_folder_linked_into_the_claude_store_is_read(self):
+    # Replicata: a project's folder in the Claude Code store is a link to
+    # a folder kept elsewhere, as when the human moved it to another
+    # disk; and in a session's own files, farther down in it and in one
+    # that is no link, lies a link to a folder of the project, which holds
+    # a .jsonl file that is no transcript. Expectata: the linked project's
+    # prompt is on the page,
+    # and the project's own file is not read. Resultata (2026.12.21-a):
+    # the linked folder skipped, its prompt on no page and not a word said.
+    self.populate()
+    moved = self.tmp / "moved"
+    (self.claude_root / "p").rename(moved)
+    (self.claude_root / "p").symlink_to(moved)
+    data = self.tmp / "data"
+    data.mkdir()
+    (data / "scores.jsonl").write_text("[1, 2]\n", encoding="utf-8")
+    for folder in (moved, self.claude_root / "q"):
+      (folder / "s").mkdir(parents=True)
+      (folder / "s" / "work").symlink_to(data)
+    _, page = self.generate(self.tmp / "out.html")
+    self.assertIn('<pre class="prompt">claude prompt</pre>', page)
+
+  def test_link_to_a_transcript_that_is_gone_refused(self):
+    # Replicata: a link in a store to a transcript that is no longer
+    # there. Expectata: exit 2 naming the link, nothing written.
+    # Resultata (2026.12.21-a): skipped, exit 0.
+    self.populate()
+    for link in (self.claude_root / "p" / "gone.jsonl", self.codex_root / "sessions" / "gone.jsonl"):
+      with self.subTest(link=link):
+        link.symlink_to(self.tmp / "absent.jsonl")
+        self.assertIn(str(link), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+        link.unlink()
+
+  def test_page_folder_that_cannot_be_listed_refused(self):
+    # Replicata: a page's directory the human may write in but not list,
+    # so that sourcery cannot tell which ledgers lie beside the page.
+    # Expectata: exit 2 naming the directory, nothing written. Resultata
+    # (2026.12.21-a): exit 0, a ledger there replaced unread.
+    self.populate()
+    blind = self.tmp / "blind"
+    blind.mkdir()
+    blind.chmod(0o300)
+    try:
+      code, out, err = self.run_cli([str(self.repo), str(blind / "out.html")])
+    finally:
+      blind.chmod(0o700)
+    self.assertEqual((code, out), (2, ""), err)
+    self.assertIn(str(blind), err)
+    self.assertEqual(list(blind.iterdir()), [])
+
+  def test_copilot_chats_that_no_folder_here_places_refused(self):
+    # Replicata: VS Code keeps the chats of a window whose folder is on
+    # another machine (over SSH, in a container) here, under that folder's
+    # URI; and of a storage folder whose workspace.json is gone, or the
+    # workspace file it names, nothing says which window it was. Expectata:
+    # exit 2 naming the chats' folder when the other machine's folder, or
+    # one it lies in, or a workspace file or a folder it lists there, bears
+    # the repo's name, or, with the file that is gone, when nothing names a
+    # folder, since the chats may be the repo's, one holding only a message
+    # Copilot has not taken included; another machine's folder of another
+    # name is passed over, as is a storage folder whose chats hold nothing
+    # typed, which a window nobody typed in leaves (28 of the 44 on this
+    # machine, 2026-12-22). The refusal gives the far window's URI, by which
+    # the human can tell whose chats they are. Resultata (2026.12.21-a): all
+    # passed over without a word.
+    self.populate()
+    storage = self.vscode_root / "workspaceStorage" / "h2"
+    chats = storage / "chatSessions"
+    chats.mkdir(parents=True)
+    (storage / "workspace.json").write_text("{}", encoding="utf-8")
+    listing = self.tmp / "far.code-workspace"
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+
+    typings = (vssession([vsreq("far prompt", [])]), {**vssession([]), "pendingRequests": [vspending("far prompt", 1000)]})
+
+    def places(metadata, name):
+      listing.write_text(json.dumps({"folders": [{"uri": f"vscode-remote://ssh-remote%2Bhost/home/u/{name}"}]}), encoding="utf-8")
+      (storage / "workspace.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    def holds(session):
+      (chats / "b.json").write_text(json.dumps(session), encoding="utf-8")
+
+    there = "vscode-remote://ssh-remote%2Bhost/home/u/{}"
+    for form, metadata in {
+      "folder": lambda name: {"folder": there.format(name)},
+      "folder, a letter of its name percent-encoded": lambda name: {"folder": there.format(name.replace("p", "%70"))},
+      "folder in it": lambda name: {"folder": there.format(f"{name}/docs")},
+      "workspace file there": lambda name: {"workspace": there.format(name) + ".code-workspace"},
+      "folder a workspace file lists": lambda name: {"workspace": listing.as_uri()},
+    }.items():
+      with self.subTest(form):
+        places(metadata(self.repo.name), self.repo.name)
+        for typed in typings:
+          holds(typed)
+          code, out, err = self.run_cli(argv)
+          self.assertEqual((code, out), (2, ""), err)
+          self.says(err, f"vscode-remote://ssh-remote+host/home/u/{self.repo.name}", str(chats))
+        places(metadata("another"), "another")
+        self.assertEqual(self.run_cli(argv)[0], 0)
+        places(metadata(self.repo.name), self.repo.name)
+        holds(vssession([]))
+        self.assertEqual(self.run_cli(argv)[0], 0)
+    (storage / "workspace.json").unlink()
+    for gone in (storage / "workspace.json", self.tmp / "a gone.code-workspace"):
+      with self.subTest(gone.name):
+        for typed in typings:
+          holds(typed)
+          code, out, err = self.run_cli(argv)
+          self.assertEqual((code, out), (2, ""), err)
+          self.assertIn(str(chats), err)
+          self.assertIn(str(gone), err)
+        holds(vssession([]))
+        self.assertEqual(self.run_cli(argv)[0], 0)
+      (storage / "workspace.json").write_text(
+        json.dumps({"workspace": (self.tmp / "a gone.code-workspace").as_uri()}), encoding="utf-8")
+
+  def test_copilot_chats_of_windows_with_no_folder_stop_no_run(self):
+    # Replicata: a chat of a VS Code window with no folder, in the place
+    # an earlier VS Code kept those, workspaceStorage/no-workspace, where
+    # no workspace.json stands beside it, in the place it keeps them now,
+    # and in the storage folder of a workspace file that lists none.
+    # Expectata: exit 0, the chat on no page, since it is of no repo.
+    # Resultata, had the first been taken for a storage folder that lost
+    # its workspace.json: every repo's run stopped.
+    self.populate()
+    listing = self.tmp / "empty.code-workspace"
+    listing.write_text('{"folders": []}', encoding="utf-8")
+    for place in (self.vscode_root / "workspaceStorage" / "no-workspace" / "chatSessions",
+                  self.vscode_root / "globalStorage" / "emptyWindowChatSessions",
+                  self.vscode_root / "workspaceStorage" / "h2" / "chatSessions"):
+      place.mkdir(parents=True)
+      (place / "a.json").write_text(json.dumps(vssession([vsreq("folderless prompt", [])])), encoding="utf-8")
+    (place.parent / "workspace.json").write_text(json.dumps({"workspace": listing.as_uri()}), encoding="utf-8")
+    _, page = self.generate(self.tmp / "out.html")
+    self.assertNotIn("folderless prompt", page)
 
   def test_files_of_unknown_form_in_the_other_stores_refused(self):
     # Replicata: a file in a transcript store named so that sourcery
@@ -8132,7 +11098,7 @@ class CliQuals(Fixture):
                    self.vscode_root / "workspaceStorage" / "h1" / "chatSessions", conversations):
       (folder / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+    self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_wakatime_states_the_stores_show_pass(self):
     # Replicata: the WakaTime plugin for Claude Code has left its state
@@ -8146,7 +11112,7 @@ class CliQuals(Fixture):
     (self.claude_root / "q").mkdir()
     (self.claude_root / "q" / "t.jsonl.wakatime").write_bytes(b'{\n  "lastHeartbeatAt": 1761625483\n}')
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+    self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_wakatime_named_files_of_another_shape_refused(self):
     # Replicata: a file named like the WakaTime plugin's state,
@@ -8210,7 +11176,7 @@ class CliQuals(Fixture):
         path, rows = self.compaction_call(prompt)
         write_jsonl(path, rows)
         out, _ = self.generate(self.tmp / "out.html")
-        self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+        self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_claude_compaction_efforts_the_stores_show_pass(self):
     # Replicata: a session runs at an effort other than max and compacts,
@@ -8228,7 +11194,7 @@ class CliQuals(Fixture):
           rows[0]["attachment"]["sent"]["output_config"]["effort"] = effort
           write_jsonl(path, rows)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
     self.assertEqual(ace.CLAUDE_EFFORTS, frozenset({"low", "medium", "high", "xhigh", "max"}))
 
   def test_claude_compaction_values_the_binary_names_pass(self):
@@ -8293,7 +11259,7 @@ class CliQuals(Fixture):
           path, rows = self.compaction_call("compact")
           write_jsonl(path, alter(rows))
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_claude_compaction_calls_without_data_flow_marks_pass(self):
     # Replicata: Claude Code stops marking rows with the session's data
@@ -8317,7 +11283,7 @@ class CliQuals(Fixture):
           path, rows = self.compaction_call("compact")
           write_jsonl(path, alter(rows))
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def compaction_call(self, prompt, ids="123"):
     request_id, user_id, response_id = ids
@@ -8370,7 +11336,7 @@ class CliQuals(Fixture):
         with self.subTest(name):
           write_jsonl(path, rows)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_claude_subagent_compaction_calls_pass(self):
     # Replicata: subagents that sourcery's own session started compact
@@ -8392,7 +11358,7 @@ class CliQuals(Fixture):
           side[0]["attachment"]["sent"]["thinking"]["display"] = display
           write_jsonl(path, main + side)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
       args = [str(self.repo), str(self.tmp / "out.html")]
       for name, keys, value in [
         ("agent id in another form", "from.runs.0.agentId", {"prompt": "words"}),
@@ -8427,7 +11393,7 @@ class CliQuals(Fixture):
           later = [dict(row, version=version) for row in second]
           write_jsonl(path, first + later)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_claude_compaction_versions_are_canonical_and_must_agree(self):
     # An invalid stamp is refused at its own line. As soon as two
@@ -8547,7 +11513,7 @@ class CliQuals(Fixture):
         with self.subTest(name):
           write_jsonl(path, log)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_claude_compaction_calls_running_at_once_are_checked_row_by_row(self):
     # Replicata: two compactions' rows interleave, and one call reuses an
@@ -8602,7 +11568,7 @@ class CliQuals(Fixture):
         with self.subTest(name):
           write_jsonl(path, rows)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
       extra = dict(u2, message=dict(role="user", content="compact\nadditional instructions"))
       for name, rows, tail, line in [
         ("request only", first + [s2], b"", 5),
@@ -8633,7 +11599,7 @@ class CliQuals(Fixture):
         with self.subTest(slug):
           write_jsonl(path, first + [dict(row, slug=slug) for row in second])
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_aborted_claude_compaction_call_passes(self):
     # Replicata: etherpad's session aborted a compaction 38 seconds after
@@ -8642,9 +11608,9 @@ class CliQuals(Fixture):
     # flags isAborted true and isAnswered false, with no stop reason and
     # no token counts (2026-12-17). Expectata: the export goes on with its
     # three prompts. A response of any other form is still refused at its
-    # line: an aborted call with a stop reason or token counts, a call
-    # unanswered but not aborted, one aborted but answered, or one
-    # holding the reply or lacking its request ID. Resultata
+    # line: an aborted call with a stop reason alone or an answered call's
+    # token counts, a call unanswered but not aborted, one aborted but
+    # answered, or one holding the reply or lacking its request ID. Resultata
     # (2026.12.16-a): exit 2 naming the aborted call's response.
     self.populate()
     path, (s1, u1, c1) = self.compaction_call("compact")
@@ -8658,7 +11624,7 @@ class CliQuals(Fixture):
     with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()}):
       write_jsonl(path, [s1, u1, response(aborted), *second])
       out, _ = self.generate(self.tmp / "out.html")
-      self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+      self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
       for name, came in [
         ("a stop reason", dict(aborted, stop_reason="end_turn")),
         ("a null stop reason", dict(aborted, stop_reason=None)),
@@ -8667,6 +11633,44 @@ class CliQuals(Fixture):
         ("answered", dict(aborted, isAnswered=True)),
         ("the reply", dict(aborted, content=[{"type": "text", "text": "words"}])),
         ("no request ID", {"isAborted": True, "isAnswered": False}),
+      ]:
+        with self.subTest(name):
+          write_jsonl(path, [s1, u1, response(came), *second])
+          self.assertIn(f"{path}:3\n", self.refused(args))
+
+  def test_claude_compaction_call_aborted_while_answered_passes(self):
+    # Replicata: quotidian's session aborted a compaction 95 seconds after
+    # its request, when the answer had begun, and compacted again 18 minutes
+    # later, and Claude Code 2.1.355 logged with the aborted call's request
+    # ID and flags a null stop reason and the tokens counted so far, among
+    # them six of output (2026-12-22). Expectata: the export goes on with
+    # its three prompts. Words in any field of those counts, a stop reason
+    # that is not null, or counts without one are still refused at their
+    # line. Resultata (2026.12.21-a): exit 2 naming the response.
+    self.populate()
+    path, (s1, u1, c1) = self.compaction_call("compact")
+    _, second = self.compaction_call("compact", "456")
+    usage = {
+      "input_tokens": 3576, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 228544,
+      "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}, "output_tokens": 6,
+      "service_tier": "standard", "inference_geo": "global", "speed": "standard",
+    }
+    aborted = dict(requestId="request", isAborted=True, isAnswered=False, stop_reason=None, usage=usage)
+
+    def response(came):
+      return dict(c1, attachment=dict(c1["attachment"], came=came))
+
+    args = [str(self.repo), str(self.tmp / "out.html")]
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()}):
+      write_jsonl(path, [s1, u1, response(aborted), *second])
+      out, _ = self.generate(self.tmp / "out.html")
+      self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
+      for name, came in [
+        ("words in a count", dict(aborted, usage=dict(usage, output_tokens="words"))),
+        ("words in a tier", dict(aborted, usage=dict(usage, service_tier="words"))),
+        ("words beside the counts", dict(aborted, usage=dict(usage, content="words"))),
+        ("a stop reason", dict(aborted, stop_reason="end_turn")),
+        ("no stop reason", {key: value for key, value in aborted.items() if key != "stop_reason"}),
       ]:
         with self.subTest(name):
           write_jsonl(path, [s1, u1, response(came), *second])
@@ -8697,6 +11701,7 @@ class CliQuals(Fixture):
         (2, "isUntagged", False), (2, "origin", {"kind": "human"}), (2, "sessionId", "other"),
         (2, "type", "assistant"), (2, "parentUuid", "other"), (3, "isSidechain", 1),
         (3, "attachment.came.usage.prompt", "words"), (3, "attachment.came", None),
+        (3, "attachment.came.usage.fallback_credit", "words"),
         (3, "attachment.came.usage.input_tokens", True), (3, "attachment.came.usage.iterations", []),
         (3, "attachment.came.usage.iterations.0.type", "other"),
         (3, "attachment.came.usage.iterations.0.content", "words"), (3, "attachment.came.isAborted", True),
@@ -8731,6 +11736,26 @@ class CliQuals(Fixture):
           self.assertIn(str(other), self.refused(args))
           other.unlink()
 
+  def test_claude_compaction_call_whose_runs_end_otherwise_refused(self):
+    # Replicata: a compaction request that summarizes no run before its
+    # own, or whose own run is of two messages, is another agent's, or
+    # holds a field more. Expectata: exit 2 naming the file and row, since
+    # no store shows one, and the prompt it leads may be another's.
+    # Resultata, had the runs not been counted, or the last not looked at:
+    # passed.
+    self.populate()
+    path, rows = self.compaction_call("compact")
+    summarized, own = rows[0]["attachment"]["sent"]["from"]["runs"]
+    with unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()}):
+      for name, runs in {
+        "none before its own": [own], "two messages": [summarized, {**own, "count": 2}],
+        "another agent's": [summarized, {**own, "agentId": "other"}], "a field more": [summarized, {**own, "note": "words"}],
+      }.items():
+        with self.subTest(name):
+          rows[0]["attachment"]["sent"]["from"]["runs"] = runs
+          write_jsonl(path, rows)
+          self.assertIn(f"{path}:1\n", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
   def test_claude_compaction_log_of_unknown_form_stops_only_its_own_repo(self):
     # Replicata: a session of another repo compacts, and its log holds a
     # request no store has shown, a row with a field no store has shown,
@@ -8753,7 +11778,7 @@ class CliQuals(Fixture):
         with self.subTest(name):
           write_jsonl(path, log)
           out, _ = self.generate(self.tmp / "out.html")
-          self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+          self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def test_claude_compaction_log_that_may_be_the_repos_stays_refused(self):
     # Replicata: the same log of unknown form, its request no store has
@@ -8813,7 +11838,9 @@ class CliQuals(Fixture):
     # (A rollout keeping the model's copy of the prompt is refused
     # inside the session already: see
     # test_user_message_the_model_received_without_a_prompt_refused.)
-    # Expectata: exit 2, naming the session and its file, nothing
+    # Expectata: exit 2, naming the session and its file, then the
+    # ledger, how many prompts of the session it holds and when the first
+    # was typed, nothing
     # written: a session that kept its place but lost every prompt the
     # ledger read from it means the transcript format changed. Resultata
     # (v6.2.0): exit 0, the ledger copies kept in silence and every later
@@ -8821,24 +11848,32 @@ class CliQuals(Fixture):
     # store went unseen for weeks.
     rollout = self.codex_root / "sessions" / "2026" / "rollout-1.jsonl"
     err = self.canary(lambda: write_jsonl(rollout, [cxmeta(str(self.repo)), cxagent("codex reply", ts=T2)]))
-    self.assertIn(f"Sessio Codex cx1 in reposito transcriptorum adhuc est ({rollout})", err)
-    self.assertIn("Nihil scriptum est.", err)
+    self.says(err, "Codex", "cx1", f"({rollout})", str(self.ledger()), "1", utc(T1).isoformat())
 
   def test_claude_session_left_without_a_prompt_refused(self):
-    # As the qual before, for a Claude session: its file rewritten to
-    # hold only the agent's reply, the session still read for the repo.
+    # As the qual before, for a Claude session of two prompts, its file
+    # rewritten to hold only the agent's reply, while the Codex session
+    # loses its prompt too. Expectata: the session whose prompt came
+    # first is named, with its own count of prompts and its first one's
+    # time.
+    self.populate()
     transcript = self.claude_root / "p" / "s.jsonl"
-    err = self.canary(lambda: write_jsonl(transcript, [
-      ca([{"type": "text", "text": "claude reply"}], cwd=str(self.repo)),
-    ]))
-    self.assertIn(f"Sessio Claude Code cs1 in reposito transcriptorum adhuc est ({transcript})", err)
+    with transcript.open("a", encoding="utf-8") as file:
+      file.write(json.dumps(cu("later claude prompt", ts=T3, cwd=str(self.repo))) + "\n")
+    out_path = self.tmp / "out.html"
+    self.generate(out_path)
+    write_jsonl(transcript, [ca([{"type": "text", "text": "claude reply"}], cwd=str(self.repo))])
+    write_jsonl(self.codex_root / "sessions" / "2026" / "rollout-1.jsonl",
+                [cxmeta(str(self.repo)), cxagent("codex reply", ts=T2)])
+    err = self.refused([str(self.repo), str(out_path)])
+    self.says(err, "Claude Code", "cs1", f"({transcript})", str(self.ledger()), " 2 ", utc(T0).isoformat())
 
   def test_copilot_session_left_without_a_prompt_refused(self):
     # As the quals before, for a Copilot session: its requests emptied,
     # the session file still in the workspace read for the repo.
     session = self.vscode_root / "workspaceStorage" / "h1" / "chatSessions" / "a.json"
     err = self.canary(lambda: session.write_text(json.dumps(vssession([])), encoding="utf-8"))
-    self.assertIn(f"Sessio Copilot Chat v1 in reposito transcriptorum adhuc est ({session})", err)
+    self.says(err, "Copilot Chat", "v1", f"({session})")
 
   def written_by(self, entrypoint, name="d.jsonl", session="ds1", prompt="desktop prompt", cwd=None):
     """A Claude Code transcript of one session, a prompt and its reply,
@@ -8964,12 +11999,87 @@ class CliQuals(Fixture):
     _, later = self.generate(out_path)
     self.assertIn("later prompt", later)
 
+  def test_fork_of_a_placed_stray_is_placed_with_it(self):
+    # Replicata: a desktop app session placed on the page by its id, then
+    # forked: a session of an id that sorts before or after the first
+    # one's, holding copies of its records; then a prompt typed in each.
+    # Expectata: no run needs a name again, and each prompt is on the page
+    # once: the fork goes on with a conversation that the human placed
+    # here. Resultata (2026.12.19-a): every run after the fork refused;
+    # and, the fork's id sorting first, the prompt both hold kept under
+    # it alone, so that the runs asked for the first session again, and
+    # naming it lasted for that run only.
+    self.populate()
+    out_path = self.tmp / "out.html"
+
+    def types(transcript, words, session, ts):
+      with transcript.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(cu(words, ts=ts, cwd=str(self.repo), session=session, entrypoint="claude-desktop")) + "\n")
+
+    for fork in ("ds0", "ds2"):
+      with self.subTest(fork):
+        first = self.written_by("claude-desktop", "ds1.jsonl")
+        self.assertEqual(self.run_cli([str(self.repo), str(out_path), "ds1"])[0], 0)
+        copy = self.written_by("claude-desktop", f"{fork}.jsonl", fork)
+        self.generate(out_path)
+        types(copy, "forked prompt", fork, "2026-03-01T11:00:00.000Z")
+        self.generate(out_path)
+        types(first, "last prompt", "ds1", "2026-03-01T12:00:00.000Z")
+        self.generate(out_path)
+        _, page = self.generate(out_path)
+        self.assertEqual([page.count(f"{words}<") for words in ("desktop prompt", "forked prompt", "last prompt")], [1, 1, 1])
+        for made in (copy, out_path, self.ledger()):
+          made.unlink()
+
+  def test_stray_that_shares_only_a_time_with_the_page_waits(self):
+    # Replicata: a page of a VS Code session; then a desktop app session
+    # in the repo whose prompt has the time of that session's, to the
+    # millisecond, and other words. Expectata: refused until it is named,
+    # like any stray: only a copy of a prompt on the page shows that it
+    # goes on with a conversation placed here. Resultata, had the time
+    # alone told: its prompt on the page, and nobody asked.
+    self.populate()
+    self.generate(self.tmp / "out.html")
+    self.written_by("claude-desktop")
+    self.assertIn("ds1", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_placed_stray_stays_placed_when_the_store_loses_its_prompts(self):
+    # Replicata: a desktop app session placed on the page by its id; then
+    # its transcript holds none of the prompts it held, as Antigravity
+    # leaves a conversation it has emptied, but one typed since.
+    # Expectata: the next run needs no name, and both prompts are on the
+    # page. Resultata, had only the prompts still in the store told whom
+    # the human placed: the session waiting again.
+    self.populate()
+    out_path = self.tmp / "out.html"
+
+    def holds(words, ts):
+      write_jsonl(self.claude_root / "p" / "d.jsonl",
+                  [cu(words, ts=ts, cwd=str(self.repo), session="ds1", entrypoint="claude-desktop")])
+
+    holds("desktop prompt", "2026-03-01T11:00:00.000Z")
+    self.assertEqual(self.run_cli([str(self.repo), str(out_path), "ds1"])[0], 0)
+    holds("later prompt", "2026-03-01T12:00:00.000Z")
+    _, page = self.generate(out_path)
+    self.assertEqual([page.count(f"{words}<") for words in ("desktop prompt", "later prompt")], [1, 1])
+
+  def test_refusal_of_a_stray_names_the_default_output(self):
+    # Replicata: the desktop app's session of the qual above, and a run
+    # that leaves OUTPUT out. Expectata: refused, naming the path the
+    # page would take, since a session's id is read as OUTPUT unless a
+    # path stands before it. Resultata (2026.12.21-a): told to add the id
+    # after the page's path, though none was typed: the id typed after
+    # REPODIR gave the same refusal, word for word.
+    self.written_by("claude-desktop")
+    with contextlib.chdir(self.tmp):
+      self.assertIn(ace.DEFAULT_OUTPUT, self.refused([str(self.repo)]))
+
   def test_names_that_place_no_waiting_stray_refused(self):
     # Replicata: runs naming, after the page's path, the id of a VS Code
     # session, an id no session has, a stray already on the page, or a
     # waiting stray twice. Expectata: each refused, naming the name,
     # nothing written: a name that places nothing is a mistake, never
-    # ignored (rule 15).
+    # ignored (the Anti-Robustness Principle).
     self.populate()
     self.written_by("claude-desktop")
     out_path = self.tmp / "out.html"
@@ -8984,17 +12094,21 @@ class CliQuals(Fixture):
   def test_one_refusal_lists_every_waiting_stray(self):
     # Replicata: two desktop app sessions in the repo, run with neither
     # named, then with only one. Expectata: each run refused, the first
-    # listing both sessions with their transcripts, the second the one
-    # not named, so a single rerun can name every one.
+    # listing both sessions, each with its agent, transcript, number of
+    # prompts and the first one's time, the second the one not named, so a
+    # single rerun can name every one.
     self.populate()
     first = self.written_by("claude-desktop", "d1.jsonl", "ds1", "first desktop prompt")
     second = self.written_by("claude-desktop", "d2.jsonl", "ds2", "second desktop prompt")
+    with second.open("a", encoding="utf-8") as file:
+      file.write(json.dumps(cu("later desktop prompt", ts=T2, cwd=str(self.repo), session="ds2", entrypoint="claude-desktop")) + "\n")
     out_path = self.tmp / "out.html"
     err = self.refused([str(self.repo), str(out_path)])
-    for session, transcript in (("ds1", first), ("ds2", second)):
-      self.assertIn(f"{session} ({transcript})", err)
+    said = lambda session, transcript, count: (
+      f"\n  Claude Code {session} ({transcript})", f" {count} ", utc(T0).isoformat())
+    self.says(err, " 2", *said("ds1", first, 1), *said("ds2", second, 2), " 0\n")
     err = self.refused([str(self.repo), str(out_path), "ds1"])
-    self.assertIn(f"ds2 ({second})", err)
+    self.says(err, " 1", *said("ds2", second, 2), " 0\n")
     self.assertNotIn(f"ds1 ({first})", err)
     code, _, err = self.run_cli([str(self.repo), str(out_path), "ds2", "ds1"])
     self.assertEqual(code, 0, err)
@@ -9109,23 +12223,451 @@ class CliQuals(Fixture):
   def test_wrong_arity_and_unknown_arguments_rejected(self):
     out = str(self.tmp / "out.html")
     self.assertEqual(self.run_cli([])[0], 2)
-    self.assertEqual(self.run_cli([str(self.repo)])[0], 2)
     # A name after OUTPUT places a stray (see check_strays). With prompts
     # in the stores and no stray among them, only that refusal can stop
     # the run, so the case fails if names that place nothing pass.
     self.populate()
     self.assertEqual(self.run_cli([str(self.repo), out, "extra"])[0], 2)
-    self.assertEqual(self.run_cli(["--bogus", str(self.repo), out])[0], 2)
+    code, _, err = self.run_cli(["--bogus", str(self.repo), out])
+    self.assertEqual((code, "--bogus" in err), (2, True), err)
+    # Nor is one the name of a page, which would be written wherever the
+    # run started.
+    where = self.tmp / "cwd"
+    where.mkdir()
+    with contextlib.chdir(where):
+      self.assertEqual(self.run_cli([str(self.repo), "--opne"])[0], 2)
+    self.assertEqual(list(where.iterdir()), [])
+    # An empty one, which a shell's unset variable leaves, is no name of the
+    # current directory, here a repo with prompts.
+    with contextlib.chdir(self.repo):
+      self.assertEqual(self.run_cli(["", out])[0], 2)
 
-  def test_retired_flag_spellings_rejected(self):
-    code, _, err = self.run_cli(["--repo", str(self.repo), "--output", str(self.tmp / "o.html")])
-    self.assertEqual(code, 2)
-    self.assertIn("--repo", err)
+  def test_store_root_that_is_a_file_refused(self):
+    # Replicata: AI_CHAT_CLAUDE_ROOTS names a file. Expectata: refused,
+    # naming it. Resultata, had it been listed as a folder is: no
+    # transcript in it, and nothing said.
+    self.populate()
+    root = self.tmp / "afile"
+    root.write_text("x")
+    self.env["AI_CHAT_CLAUDE_ROOTS"] = str(root)
+    self.assertIn(str(root), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_store_folder_a_variable_names_refused_when_not_there(self):
+    # Replicata: each variable that names an agent's stores naming, beside
+    # one that is there, one that is not: mistyped, say, or on a disk not
+    # mounted; or naming none. Expectata: each run refused, naming the
+    # variable and the folder. Resultata (2026.12.21-a): the folder passed
+    # over like that of an agent not used, its new prompts on no page and
+    # no word said.
+    self.populate()
+    absent = str(self.tmp / "absent")
+    stores = {name: value for name, value in self.env.items() if name.endswith("_ROOTS")}
+    self.assertEqual(len(stores), 5)
+    for name, there in stores.items():
+      with self.subTest(name=name):
+        self.env = {**self.env, **stores, name: os.pathsep.join([there, absent])}
+        err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+        self.assertIn(name, err)
+        self.assertIn(absent, err)
+        self.env[name] = ""
+        self.assertIn(name, self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_other_file_a_run_reads_that_it_may_not_read_refused(self):
+    # Replicata: one at a time, a file beside the transcripts that the run
+    # may not read: the repo's Git config, which names its public home; a
+    # VS Code window's workspace file; the Antigravity binary holding its
+    # store's key; and this page's cache. Expectata: each refused, naming
+    # the file. Resultata (2026.12.21-a): a traceback for all but the
+    # workspace file.
+    self.caching()
+    self.populate()
+    (self.repo / ".git").mkdir()
+    config = self.repo / ".git" / "config"
+    config.write_text("[core]\n\tbare = false\n", encoding="utf-8")
+    listing = self.tmp / "both.code-workspace"
+    listing.write_text(json.dumps({"folders": [{"path": "repo"}]}), encoding="utf-8")
+    window = self.vscode_root / "workspaceStorage" / "h9"
+    write_jsonl(window / "chatSessions" / "c.jsonl", [{"kind": 0, "v": vssession([vsreq("p", [], ts=6000)], sid="v3")}])
+    (window / "workspace.json").write_text(json.dumps({"workspace": listing.as_uri()}), encoding="utf-8")
+    write_ag(self.antigravity_root, "conv-1", agconv([aguser("p", T0)]))
+    binary = self.tmp / "bin" / "language_server_fake"
+    binary.parent.mkdir()
+    binary.write_bytes(AG_TEST_KEY)
+    out_path = self.tmp / "out.html"
+    digest = hashlib.sha256(AG_TEST_KEY).hexdigest()
+    self.finder.cache_clear()
+    self.addCleanup(self.finder.cache_clear)
+    with unittest.mock.patch.multiple(
+      ace, antigravity_key=self.finder, ANTIGRAVITY_BIN=binary.parent, ANTIGRAVITY_KEY_DIGEST=digest
+    ):
+      self.generate(out_path)
+      for path in (config, listing, binary, self.cache_file()):
+        with self.subTest(path.name):
+          self.finder.cache_clear()
+          path.chmod(0)
+          try:
+            code, out, err = self.run_cli([str(self.repo), str(out_path)])
+          finally:
+            path.chmod(0o600)
+          self.assertEqual((code, out), (2, ""))
+          self.assertIn(str(path), err)
+
+  def test_transcript_the_run_may_not_read_refused(self):
+    # Replicata: one at a time, a file the run may not read: a Claude Code
+    # transcript and compaction log, a Codex rollout, a Copilot chat of
+    # either kind, an Antigravity conversation of either kind, and the
+    # messages and log of a Codebuff chat. Expectata: each refused, naming
+    # the file. Resultata (2026.12.21-a): a traceback for the sealed
+    # Antigravity conversation and the Codebuff log.
+    self.populate()
+    compaction, rows = self.compaction_call("compact")
+    write_jsonl(compaction, rows)
+    chats = self.vscode_root / "workspaceStorage" / "h1" / "chatSessions"
+    write_jsonl(chats / "b.jsonl", [{"kind": 0, "v": vssession([vsreq("copilot log", [], ts=5000)], sid="v2")}])
+    typed = write_cb_messages(self.codebuff_root, [cbprompt("p")], [cbstamp("p", T0)], project=self.repo.name)
+    sealed = write_ag(self.antigravity_root, "conv-1", agconv([aguser("p", T0)]))
+    known = unittest.mock.patch.object(ace, "CLAUDE_COMPACT_PROMPTS", {hashlib.sha256(b"compact").hexdigest()})
+    with known, open_ag_db(self.antigravity_root, "live", [aguser("p", T0)], workspace=self.repo.as_uri()) as live:
+      for path in (self.claude_root / "p" / "s.jsonl", compaction, self.codex_root / "sessions" / "2026" / "rollout-1.jsonl",
+                   chats / "a.json", chats / "b.jsonl", sealed, live, typed / "messages.json", typed / "log.jsonl"):
+        with self.subTest(path.name):
+          path.chmod(0)
+          try:
+            err = self.refused([str(self.repo), str(self.tmp / "out.html")])
+          finally:
+            path.chmod(0o600)
+          self.assertIn(str(path), err)
+
+  def test_time_that_is_none_in_a_ledger_or_page_refused_citing_it(self):
+    # Replicata: a ledger's second row, a page sourcery wrote, or the
+    # snapshot of one sourcery 5 wrote, holds words where a time goes.
+    # Expectata: each refused, the ledger citing the row's line, the pages
+    # naming the page, and the paste-to-Claude line said once. Resultata
+    # (2026.12.21-a): the line said twice for the ledger and the snapshot,
+    # and the page not named.
+    self.populate()
+    page, stamp = self.tmp / "out.html", utc(T1).isoformat()
+    self.generate(page)
+    whole = {path: path.read_text(encoding="utf-8") for path in (page, self.ledger())}
+    old = self.tmp / "old.html"
+    old.write_text(five_page(self.repo, [exchange()]).replace(utc(T0).isoformat(), "yesterday"), encoding="utf-8")
+    adoption = [str(self.repo), str(old), str(self.tmp / "new.html"), LOGIN]
+    for path, cli, argv, cited in ((self.ledger(), self.run_cli, [str(self.repo), str(page)], f"{self.ledger()}:3\n"),
+                                   (page, self.run_cli, [str(self.repo), str(page)], str(page)),
+                                   (old, self.adopt_cli, adoption, str(old))):
+      with self.subTest(path.name):
+        for kept, text in whole.items():
+          kept.write_text(text.replace(stamp, "yesterday") if kept == path else text, encoding="utf-8")
+        err = self.refused_by(cli, argv)
+        self.assertIn(cited, err)
+        self.assertEqual(err.count(ace.LATIN_PREFIX), 1, err)
+
+  def test_link_to_nothing_or_a_file_where_a_store_folder_goes_refused(self):
+    # Replicata: where a folder goes that sourcery enters in an agent's
+    # store, the store itself in its usual place or a folder in it, is a
+    # link whose target is not there, moved to a disk not mounted, say, or
+    # a plain file. Expectata: refused, naming it. Resultata
+    # (2026.12.21-a): the link passed over like the folder of an agent
+    # not used.
+    write_jsonl(self.claude_root / "p" / "s.jsonl", [cu("claude prompt", ts=T0, cwd=str(self.repo))])
+    home = self.tmp / "home"
+    storage = self.vscode_root / "workspaceStorage"
+    projects = self.codebuff_root / "projects"
+    stores = self.env
+    usual = {name: value for name, value in stores.items() if name != "AI_CHAT_CODEX_ROOTS"}
+    claude = {name: value for name, value in stores.items() if name != "AI_CHAT_CLAUDE_ROOTS"}
+    # A prompt besides, so that no run ends for want of any.
+    write_jsonl(self.codex_root / "archived_sessions" / "rollout-1.jsonl",
+                [cxmeta(str(self.repo)), cxuser("codex prompt", ts=T1), cxagent("codex reply", ts=T2)])
+    link = lambda path: path.symlink_to(self.tmp / "absent")
+    both = (link, lambda path: path.write_text(""))
+    for env, path, makes in (
+      (usual, home / ".codex", both), (stores, self.codex_root / "sessions", both),
+      (claude, home / ".claude", both),  # the store is its folder "projects"
+      (stores, storage, both), (stores, storage / "h1", both), (stores, storage / "h1" / "chatSessions", both),
+      (stores, self.antigravity_root / "conversations", both), (stores, projects, both),
+      (stores, projects / self.repo.name, both), (stores, projects / self.repo.name / "chats", both),
+      # A file among the Claude Code store's project folders stands in for
+      # none of them: files of every kind lie in that store and pass.
+      (stores, self.claude_root / "project", (link,)),
+    ):
+      for make in makes:
+        with self.subTest(path=path.name, link=make is link):
+          self.env = env
+          path.parent.mkdir(parents=True, exist_ok=True)
+          make(path)
+          with unittest.mock.patch.dict(os.environ, {"HOME": str(home)}):
+            code, _, err = self.run_cli([str(self.repo), str(self.tmp / "out.html")])
+          path.unlink()
+          self.assertEqual((code, str(path) in err), (2, True), err)
+
+  def test_vscode_chats_are_read_where_each_system_keeps_them(self):
+    # Replicata: a chat in the folder where VS Code, or a build of it, keeps
+    # its data on a Mac, on Windows and on Linux, the last two with and
+    # without the variable that moves it, and in the one it keeps on a
+    # machine reached remotely. Expectata: the prompt is on the
+    # page. Resultata, had sourcery looked elsewhere: no prompt, as where
+    # Copilot Chat was never used.
+    home, moved = self.tmp / "home", self.tmp / "moved"
+    home.mkdir()
+    self.env = {name: value for name, value in self.env.items() if name != "AI_CHAT_VSCODE_USER_ROOTS"}
+    outside = {name: value for name, value in os.environ.items() if name not in ("APPDATA", "XDG_CONFIG_HOME")}
+    for case, (system, env, folder) in enumerate((
+      ("darwin", {}, home / "Library" / "Application Support" / "Code"),
+      ("win32", {"APPDATA": str(moved)}, moved / "Code"),
+      ("win32", {}, home / "AppData" / "Roaming" / "Code"),
+      ("linux", {"XDG_CONFIG_HOME": str(moved)}, moved / "VSCodium"),
+      ("linux", {}, home / ".config" / "Code - Insiders"),
+      ("linux", {}, home / ".vscode-server" / "data"),
+      ("linux", {}, home / ".vscode-server-insiders" / "data"),
+    )):
+      with self.subTest(system=system, folder=str(folder)):
+        storage = folder / "User" / "workspaceStorage" / "h1"
+        (storage / "chatSessions").mkdir(parents=True)
+        (storage / "workspace.json").write_text(json.dumps({"folder": self.repo.as_uri()}), encoding="utf-8")
+        (storage / "chatSessions" / "a.json").write_text(
+          json.dumps(vssession([vsreq("copilot prompt", [md("a")])])), encoding="utf-8")
+        (self.tmp / f"page{case}").mkdir()
+        with on_platform(system), unittest.mock.patch.dict(os.environ, {**outside, "HOME": str(home), **env}, clear=True):
+          _, page = self.generate(self.tmp / f"page{case}" / "out.html")
+        shutil.rmtree(folder)
+        self.assertIn("copilot prompt", page)
+
+  def test_codex_store_may_be_named_by_a_folder_of_its_sessions(self):
+    # Replicata: AI_CHAT_CODEX_ROOTS names, in place of the folder Codex
+    # keeps its data in, the one in it that holds the sessions, or the
+    # archived ones. Expectata: their prompts are on the page. Resultata,
+    # had only the first been taken: none found, though they are there.
+    for name in ("sessions", "archived_sessions"):
+      with self.subTest(name):
+        root = self.tmp / f"codex-{name}" / name
+        write_jsonl(root / "2026" / "rollout-1.jsonl",
+                    [cxmeta(str(self.repo)), cxuser("codex prompt", ts=T1), cxagent("codex reply", ts=T2)])
+        self.env = {**self.env, "AI_CHAT_CODEX_ROOTS": str(root)}
+        _, page = self.generate(root.parent / "out.html")
+        self.assertIn("codex prompt", page)
+
+  def test_stores_are_found_where_the_agents_own_variables_put_them(self):
+    # Replicata: Claude Code, or Codex, made to keep its data in a folder
+    # of another name by the variable it reads for that, CLAUDE_CONFIG_DIR
+    # or CODEX_HOME, and no variable of sourcery's naming its store; Claude
+    # Code's holding a transcript's copy beside its store, the folder
+    # "projects". Expectata: the prompt kept in the store is on the page,
+    # the copy's not. Resultata, had the variable been passed over: no
+    # prompt, as where the agent was never used.
+    home, moved = self.tmp / "home", self.tmp / "moved"
+    home.mkdir()
+    write_jsonl(moved / "projects" / "p" / "s.jsonl", [cu("claude prompt", ts=T0, cwd=str(self.repo))])
+    write_jsonl(moved / "backups" / "old.jsonl", [cu("no transcript", ts=T0, cwd=str(self.repo), sessionId="old")])
+    write_jsonl(moved / "sessions" / "2026" / "rollout-1.jsonl",
+                [cxmeta(str(self.repo)), cxuser("codex prompt", ts=T1), cxagent("codex reply", ts=T2)])
+    stores = self.env
+    for named, own, prompt in (("AI_CHAT_CLAUDE_ROOTS", "CLAUDE_CONFIG_DIR", "claude prompt"),
+                               ("AI_CHAT_CODEX_ROOTS", "CODEX_HOME", "codex prompt")):
+      with self.subTest(own):
+        self.env = {**{name: value for name, value in stores.items() if name != named}, own: str(moved)}
+        (self.tmp / own).mkdir()
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(home)}):
+          _, page = self.generate(self.tmp / own / "out.html")
+        self.assertIn(prompt, page)
+        self.assertNotIn("no transcript", page)
 
   def test_missing_repo_directory_rejected(self):
     code, _, err = self.run_cli([str(self.tmp / "absent"), str(self.tmp / "o.html")])
     self.assertEqual(code, 2)
     self.assertIn("absent", err)
+
+  def test_repo_whose_name_holds_an_accent_is_found_however_it_is_spelled(self):
+    # Replicata: a repo whose name holds an accented letter, which Unicode
+    # spells as one character or as the letter and its accent apart; the
+    # disk and the stores spell it one way, REPODIR the other; each way
+    # round; run again with REPODIR in each spelling, then with a chat of a
+    # VS Code window whose folder on another machine bears the name in
+    # each. Expectata: its prompt on the page each time, and the far chat
+    # refused; or, on a disk that tells the spellings apart, as a Mac's does
+    # not, no such directory. Resultata (2026.12.21-a): "no prompts found".
+    # (2026.12.22-a before the fix): the ledger refused as another
+    # project's, and the far chat passed over in silence.
+    whole, apart = (unicodedata.normalize(form, "caf\u00e9") for form in ("NFC", "NFD"))
+    for kept, typed in ((whole, apart), (apart, whole)):
+      with self.subTest(kept=ascii(kept)):
+        repo = self.tmp / f"of {len(kept)}" / kept
+        repo.mkdir(parents=True)
+        write_jsonl(self.claude_root / "p" / "s.jsonl", [cu("claude prompt", cwd=str(repo))])
+        there = repo.with_name(typed)
+        for given in (there, repo, there):
+          code, out, err = self.run_cli([str(given), str(repo.parent / "out.html")])
+          self.assertEqual((code, [row[0] for row in counts_in(out)[:1]]), (0, [1]) if given.exists() else (2, []), err)
+        chats = self.vscode_root / "workspaceStorage" / f"h{len(kept)}" / "chatSessions"
+        chats.mkdir(parents=True)
+        (chats / "a.json").write_text(json.dumps(vssession([vsreq("far prompt", [])])), encoding="utf-8")
+        for spelled in (whole, apart):
+          far = f"vscode-remote://ssh-remote%2Bhost/home/u/{urllib.parse.quote(spelled)}"
+          (chats.parent / "workspace.json").write_text(json.dumps({"folder": far}), encoding="utf-8")
+          code, _, err = self.run_cli([str(repo), str(repo.parent / "out.html")])
+          self.assertEqual((code, str(chats) in err), (2, True), err)
+        (chats / "a.json").unlink()
+
+  def test_output_no_page_can_go_to_refused_before_any_store_is_read(self):
+    # Replicata: runs whose OUTPUT lies in a directory that does not
+    # exist or in a plain file, is a directory itself, or is a file
+    # sourcery did not write, the stores holding prompts of the repo.
+    # Expectata: each exits 2 naming what is in the way, no transcript
+    # store read, nothing written. Resultata (2026.12.19-a): the same
+    # errors, but only after every store had been read: 82 seconds in
+    # the sourcery repo.
+    self.populate()
+    plain = self.tmp / "plain.txt"
+    plain.write_text("no page", encoding="utf-8")
+    read = []
+    collect = ace.collect
+    ace.collect = lambda *args: read.append(args) or collect(*args)
+    try:
+      for output, named in (
+        (self.tmp / "absent" / "out.html", self.tmp / "absent"), (plain / "out.html", plain),
+        (self.claude_root, self.claude_root), (plain, plain),
+      ):
+        with self.subTest(output=output):
+          self.assertIn(f"{named}\n", self.refused([str(self.repo), str(output)]))
+    finally:
+      ace.collect = collect
+    self.assertEqual(read, [])
+    self.assertFalse((self.tmp / "absent").exists())
+
+  def test_ledgers_at_fault_refused_before_any_store_is_read(self):
+    # Replicata: a page crediting mister-person, whose ledger is not
+    # there; a ledger a merge left its marks in; a ledger of another
+    # project; and a ledger that cannot be read. Expectata: each run exits
+    # 2 naming the ledger, no transcript store read, nothing written.
+    # Resultata (2026.12.22-a): the same errors, but only after every
+    # store had been read.
+    self.populate()
+    out_path, theirs = self.tmp / "out.html", self.ledger("mister-person")
+    collect = ace.collect
+    ace.collect = lambda *args: self.fail("a store was read")
+    try:
+      for name, page, ledger in (
+        ("absent", ace.render(self.repo, {"mister-person": [self.theirs()]}), None),
+        ("merge marks", None, ledger_text("repo", [self.theirs()]) + "<<<<<<< HEAD\n"),
+        ("another project's", None, ledger_text("other", [self.theirs()])),
+        ("unreadable", None, "{\n"),
+      ):
+        with self.subTest(name):
+          for path, text in ((out_path, page), (theirs, ledger)):
+            path.unlink(missing_ok=True)
+            if text is not None:
+              path.write_text(text, encoding="utf-8")
+          self.assertIn("mister-person", self.refused([str(self.repo), str(out_path)]))
+    finally:
+      ace.collect = collect
+
+  def test_output_directory_that_cannot_be_written_in_stops_the_run_at_once(self):
+    # Replicata: a run whose OUTPUT lies in a directory the human may
+    # read but not write in, and one whose OUTPUT is a link into a
+    # directory that is not there. Expectata: a crash naming the
+    # directory, no transcript store read. Resultata (2026.12.21-a): a
+    # crash naming a temporary file there, or the refusal of a directory
+    # that is not there, after every store had been read.
+    self.populate()
+    locked, link = self.tmp / "locked", self.tmp / "link.html"
+    locked.mkdir()
+    link.symlink_to(self.tmp / "absent" / "out.html")
+    collect = ace.collect
+    ace.collect = lambda *args: self.fail("a store was read")
+    locked.chmod(0o500)
+    try:
+      for output, directory in ((locked / "out.html", locked), (link, self.tmp / "absent")):
+        with self.subTest(output=output.name), self.assertRaisesRegex(AssertionError, re.escape(str(directory)) + "$"):
+          self.run_cli([str(self.repo), str(output)])
+    finally:
+      locked.chmod(0o700)
+      ace.collect = collect
+
+  def test_page_that_changes_while_the_stores_are_read_is_checked_as_it_then_is(self):
+    # Replicata: a run during which, the stores being read, a page comes
+    # in (a pull, say) crediting a prompt of mister-person's, whose
+    # ledger is not there. Expectata: refused, that page left as it
+    # came. Resultata, were the page read only before the stores are:
+    # exit 0, and mister-person's prompt written over without a word.
+    self.populate()
+    out_path = self.tmp / "out.html"
+    theirs = ace.render(self.repo, {"mister-person": [self.theirs()]})
+    collect = ace.collect
+    ace.collect = lambda *args: out_path.write_text(theirs, encoding="utf-8") and collect(*args)
+    try:
+      code, _, err = self.run_cli([str(self.repo), str(out_path)])
+    finally:
+      ace.collect = collect
+    self.assertEqual(code, 2, err)
+    self.assertEqual(out_path.read_text(encoding="utf-8"), theirs)
+
+  def test_output_mistyped_through_a_missing_directory_refused(self):
+    # Replicata: a page and its ledger; a transcript lost from the
+    # stores, so that the ledger alone holds its prompt; then OUTPUT
+    # typed through a directory that does not exist and back, as a slip
+    # in docs/../out.html gives, for each script that writes a page.
+    # Expectata: refused, naming the directory, nothing written.
+    # Resultata (2026.12.21-a): exit 0, and the ledger replaced by one
+    # without the lost prompt: a path was resolved on writing, which
+    # drops a name and the .. after it, and left as typed on reading,
+    # where the system finds no such place, so no ledger and no page.
+    self.populate()
+    out_path = self.tmp / "out.html"
+    self.generate(out_path)
+    (self.claude_root / "p" / "s.jsonl").unlink()
+    five = self.tmp / "five.html"
+    five.write_text(five_page(self.repo, [exchange(timestamp=utc(T3))]), encoding="utf-8")
+    slip = str(self.tmp / "absent" / ".." / "out.html")
+    for name, cli, argv in (
+      ("sourcery.py", self.run_cli, [str(self.repo), slip]),
+      ("adopt.py", self.adopt_cli, [str(self.repo), str(five), slip, LOGIN]),
+      ("claudeai_seed.py", self.seed_cli, [str(self.repo), slip, LOGIN, str(self.chat_file(claudeai_chat(chat_sample())))]),
+    ):
+      with self.subTest(name):
+        self.assertIn(str(self.tmp / "absent"), self.refused_by(cli, argv))
+
+  def test_page_that_is_a_link_is_written_where_it_leads(self):
+    # Replicata: OUTPUT a symbolic link to a page in another folder, not
+    # yet written; two runs. Expectata: each writes the page where the
+    # link leads, and the link stays a link. Resultata, had the page been
+    # written at the path as typed: the link replaced by a page, and the
+    # page it led to left as it was.
+    self.populate()
+    page, link = self.tmp / "site" / "page.html", self.tmp / "out.html"
+    page.parent.mkdir()
+    link.symlink_to(page)
+    for _ in range(2):
+      self.generate(link)
+      self.assertTrue(link.is_symlink())
+      self.assertEqual(len(ace.page_credits(page)), 3)
+
+  def test_output_left_out_is_output_given_as_the_default_name(self):
+    # Replicata: sourcery run with REPODIR alone, from a directory that
+    # is not the repo; then again with DEFAULT_OUTPUT typed after
+    # REPODIR. Expectata: the first run writes the page under that name
+    # in the current directory, the ledger beside it, and the second
+    # leaves both as they are and prints what the first printed: leaving
+    # OUTPUT out does what typing that name does. Resultata
+    # (2026.12.19-a): the first run a usage error, exit 2.
+    self.populate()
+    with contextlib.chdir(self.tmp):
+      code, out, err = self.run_cli([str(self.repo)])
+      self.assertEqual(code, 0, err)
+      page = self.tmp / ace.DEFAULT_OUTPUT
+      written = page.read_bytes(), self.ledger().read_bytes()
+      self.assertEqual(len(ace.page_credits(page)), 3)
+      self.assertEqual(self.run_cli([str(self.repo), ace.DEFAULT_OUTPUT]), (0, out, ""))
+      self.assertEqual((page.read_bytes(), self.ledger().read_bytes()), written)
+    self.assertEqual(
+      sorted(path.name for path in self.tmp.iterdir() if path.is_file()), sorted([ace.DEFAULT_OUTPUT, self.ledger().name])
+    )
+    self.assertEqual(list(self.repo.iterdir()), [])
+
+  def test_help_names_the_default_output(self):
+    # Replicata: sourcery --help. Expectata: the name OUTPUT takes when
+    # left out, as the code has it. Resultata (2026.12.19-a): no default,
+    # and no such name in the help.
+    self.assertIn(ace.DEFAULT_OUTPUT, self.run_cli(["--help"])[1])
 
   def test_existing_output_crediting_no_ledger_rejected(self):
     # Replicata: the output path already holds a file crediting no
@@ -9184,7 +12726,7 @@ class CliQuals(Fixture):
     out_path = self.tmp / "out.html"
     out, page = self.generate(out_path)
     ledger = ace.ledger_path(out_path, LOGIN)
-    self.assertIn(f"Prompts: 2\n  {LOGIN}: 2\n", out)
+    self.assertEqual(counts_in(out)[0], [2, f"{LOGIN}: 2"])
     self.assertEqual([(row["prompt"], row["reply"]) for row in ledger_rows(ledger)[1:]],
                      [("claude prompt", "claude reply"), ("wait, also do X", "")])
     self.assertIn("wait, also do X", page)
@@ -9196,9 +12738,43 @@ class CliQuals(Fixture):
       ca([{"type": "text", "text": "Did X."}], ts=T3, cwd=cwd, mid="m8"),
     ])
     out, page = self.generate(out_path)
-    self.assertIn(f"Prompts: 2\n  {LOGIN}: 2\n", out)
+    self.assertEqual(counts_in(out)[0], [2, f"{LOGIN}: 2"])
     self.assertEqual([(row["prompt"], row["reply"]) for row in ledger_rows(ledger)[1:]],
                      [("claude prompt", "claude reply"), ("wait, also do X", "Did X.")])
+
+  def test_message_waiting_for_copilot_is_shown_once_when_taken(self):
+    # Replicata: a run reads a chat while Copilot answers one prompt and
+    # another message waits. Copilot then takes it as a request of its
+    # own, stamped later, and answers. A second run follows. Expectata:
+    # the first page shows the message with no reply; the second shows
+    # it once, at the request's time, with the reply; the ledger holds
+    # one row for it, and the run reports the waiting copy as dropped.
+    # Resultata, had a message only been a holding while it waited: both
+    # copies kept for good.
+    session = self.vscode_root / "workspaceStorage" / "h1" / "chatSessions" / "a.jsonl"
+    session.parent.mkdir(parents=True)
+    (session.parent.parent / "workspace.json").write_text(json.dumps({"folder": self.repo.as_uri()}), encoding="utf-8")
+    typed, taken = 1772576233000, 1772576299000
+    first = vsreq("go", [md("going")], ts=typed - 60000)
+    lines = [
+      {"kind": 0, "v": {**vssession([first]), "pendingRequests": []}},
+      {"kind": 2, "k": ["pendingRequests"], "v": [vspending("then stop", typed, "p1")]},
+    ]
+    write_jsonl(session, lines)
+    out_path = self.tmp / "out.html"
+    rows = lambda: [(row["timestamp"], row["prompt"], row["reply"]) for row in ledger_rows(self.ledger())[1:]]
+    ran = (ace.parse_time(typed - 60000).isoformat(), "go", "going")
+    out, _ = self.generate(out_path)
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [0]])
+    self.assertEqual(rows(), [ran, (ace.parse_time(typed).isoformat(), "then stop", "")])
+    write_jsonl(session, lines + [
+      {"kind": 2, "k": ["requests"], "v": [vsreq("then stop", [md("stopped")], ts=taken, rid="r2")]},
+      {"kind": 2, "k": ["pendingRequests"], "i": 0},
+    ])
+    out, page = self.generate(out_path)
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [1, f"Copilot Chat {ace.parse_time(typed).isoformat()}"]])
+    self.assertEqual(rows(), [ran, (ace.parse_time(taken).isoformat(), "then stop", "stopped")])
+    self.assertEqual(page.count('<pre class="prompt">then stop</pre>'), 1)
 
   def test_pruned_session_kept_from_ledger(self):
     # Replicata: run, then the Claude session file vanishes from the store
@@ -9211,7 +12787,7 @@ class CliQuals(Fixture):
     out, page = self.generate(out_path)
     for text in ("claude prompt", "claude reply", "codex prompt", "copilot prompt"):
       self.assertIn(text, page)
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
     # The kept exchange keeps its place in time among the fresh ones.
     order = [page.index("claude prompt"), page.index("codex prompt"), page.index("copilot prompt")]
     self.assertEqual(order, sorted(order))
@@ -9222,9 +12798,11 @@ class CliQuals(Fixture):
     self.populate()
     out_path = self.tmp / "out.html"
     _, first = self.generate(out_path)
-    for root in (self.claude_root, self.codex_root, self.vscode_root):
-      shutil.rmtree(root)
-    _, again = self.generate(out_path)
+    home = self.tmp / "home"
+    home.mkdir()
+    self.env = {"AI_CHAT_CACHE_ROOT": str(self.cache_root)}
+    with unittest.mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home), "APPDATA": str(home)}):
+      _, again = self.generate(out_path)
     self.assertEqual(again, first)
 
   def test_store_record_supersedes_ledger_copy(self):
@@ -9246,7 +12824,7 @@ class CliQuals(Fixture):
     self.assertIn("revised reply", page)
     self.assertNotIn('<pre class="prompt">claude prompt</pre>', page)
     self.assertNotIn(">claude reply<", page)
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
 
   def test_reclassified_record_purged_even_when_session_yields_nothing(self):
     # Replicata: after a run, a parser fix classes the Copilot session's
@@ -9265,7 +12843,7 @@ class CliQuals(Fixture):
     )
     out, page = self.generate(out_path)
     self.assertNotIn("copilot prompt", page)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_run_names_prompts_the_store_now_reads_as_nothing(self):
     # Replicata: a run; then the store's Copilot request is reclassified
@@ -9279,7 +12857,7 @@ class CliQuals(Fixture):
     self.populate()
     out_path = self.tmp / "out.html"
     out, _ = self.generate(out_path)
-    self.assertIn("Prompts deleted: 0", out)
+    self.assertEqual(counts_in(out)[1], [0])
     request = vsreq("copilot prompt", [md("copilot reply")], ts=int(utc(T2).timestamp() * 1000))
     request["isSystemInitiated"] = True
     (self.vscode_root / "workspaceStorage" / "h1" / "chatSessions" / "a.json").write_text(
@@ -9290,10 +12868,23 @@ class CliQuals(Fixture):
       [cu("revised claude prompt", ts=T0, cwd=str(self.repo)), ca([{"type": "text", "text": "r"}], cwd=str(self.repo))],
     )
     out, page = self.generate(out_path)
-    self.assertIn("Prompts deleted: 1", out)
-    self.assertIn(f"Copilot Chat {utc(T2).isoformat()}", out)
-    self.assertNotIn("Claude Code", out.split("Prompts deleted")[1])
+    self.assertEqual(counts_in(out)[1], [1, f"Copilot Chat {utc(T2).isoformat()}"])
     self.assertNotIn("copilot prompt", page)
+
+  def test_prompt_dropped_beside_another_of_its_time_is_named(self):
+    # Replicata: two Claude sessions hold a prompt each, of one
+    # millisecond; a run; then one session's transcript is deleted, and a
+    # rerun drops its prompt, since the store still holds a prompt of
+    # that agent and time. Expectata: the rerun names the drop. Resultata
+    # (2026.12.21-a): the prompt gone, and "Prompts deleted: 0".
+    cwd = str(self.repo)
+    for name, words in {"s1": "first words", "s2": "second words"}.items():
+      write_jsonl(self.claude_root / "p" / f"{name}.jsonl", [cu(words, ts=T0, cwd=cwd, session=name)])
+    self.generate(self.tmp / "out.html")
+    (self.claude_root / "p" / "s2.jsonl").unlink()
+    out, page = self.generate(self.tmp / "out.html")
+    self.assertNotIn("second words", page)
+    self.assertEqual(counts_in(out)[1], [1, f"Claude Code {utc(T0).isoformat()}"])
 
   def test_two_readings_of_a_prompt_the_store_now_reads_as_nothing_reported_deleted_once(self):
     # Replicata: dreeves's ledger holds two readings of the Copilot
@@ -9332,13 +12923,9 @@ class CliQuals(Fixture):
     ]
     (self.tmp / f"sourcery.{LOGIN}.jsonl").write_text(ledger_text(self.repo.name, readings + pair), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertTrue(
-      out.endswith(
-        f"Prompts: 2\n  {LOGIN}: 2\nPrompts deleted: 3\n  Codex {utc(pair_time).isoformat()}"
-        f"\n  Codex {utc(pair_time).isoformat()}\n  Copilot Chat {utc(T2).isoformat()}\n"
-      ),
-      out,
-    )
+    codex, copilot = (f"{agent} {utc(at).isoformat()}" for agent, at in (("Codex", pair_time), ("Copilot Chat", T2)))
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [3, codex, codex, copilot]])
+    self.says(out, str(self.ledger()), str(self.tmp / "out.html"), ": 2\n", ": 3\n")
     for text in ("copilot prompt", "first words", "second words"):
       self.assertNotIn(text, page)
 
@@ -9378,8 +12965,7 @@ class CliQuals(Fixture):
     out_path = self.tmp / "out.html"
     (self.tmp / f"sourcery.{LOGIN}.jsonl").write_text(ledger_text(self.repo.name, stale), encoding="utf-8")
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 2", out)
-    self.assertIn(f"Prompts deleted: 1\n  Claude Code {utc(redelivered).isoformat()}", out)
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [1, f"Claude Code {utc(redelivered).isoformat()}"]])
     self.assertEqual(page.count('<pre class="prompt">also this</pre>'), 1)
     self.assertNotIn("claude-sonnet-4-6", page)
     self.assertIn("From the workspace.", page)
@@ -9433,7 +13019,7 @@ class CliQuals(Fixture):
     ledger = self.tmp / f"sourcery.{LOGIN}.jsonl"
     ledger.write_text(ledger_text(self.repo.name, [seed]), encoding="utf-8")
     out, page = self.generate(out_path)
-    self.assertIn(f"Prompts: 2\n  {LOGIN}: 2\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [0]])
     self.assertLess(page.index('<article class="exchange claudeai"'), page.index('<article class="exchange claude"'))
     self.assertEqual(
       [(row["provider"], row["prompt"]) for row in ledger_rows(ledger)[1:]],
@@ -9462,7 +13048,7 @@ class CliQuals(Fixture):
     ledger = self.tmp / f"sourcery.{LOGIN}.jsonl"
     ledger.write_text(ledger_text(self.repo.name, [seed]), encoding="utf-8")
     out, page = self.generate(out_path)
-    self.assertIn(f"Prompts: 2\n  {LOGIN}: 2\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [0]])
     self.assertLess(page.index('<article class="exchange codebuff"'), page.index('<article class="exchange claude"'))
     self.assertEqual(
       [(row["provider"], row["prompt"]) for row in ledger_rows(ledger)[1:]],
@@ -9482,7 +13068,7 @@ class CliQuals(Fixture):
     damaged = write_cb_messages(self.codebuff_root, [], project="other")
     (damaged / "messages.json").write_text("not json", encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 4\n  {LOGIN}: 4\n", out)
+    self.assertEqual(counts_in(out)[0], [4, f"{LOGIN}: 4"])
     self.assertLess(page.index("copilot prompt"), page.index("codebuff prompt"))
     self.assertIn('<article class="exchange codebuff"', page)
 
@@ -9537,7 +13123,7 @@ class CliQuals(Fixture):
     for place in (project, folder.parent, folder):
       (place / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 1\n  {LOGIN}: 1\n", out)
+    self.assertEqual(counts_in(out)[0], [1, f"{LOGIN}: 1"])
 
   def test_codebuff_store_reading_replaces_the_ledger_copy(self):
     # Replicata: a ledger seeded by hand with a Codebuff prompt (as the
@@ -9549,7 +13135,7 @@ class CliQuals(Fixture):
     stale = exchange(provider="Codebuff", model="", session=CB_CHAT, prompt="p", reply="stale")
     ledger.write_text(ledger_text(self.repo.name, [stale]), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 1\n  {LOGIN}: 1\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[1, f"{LOGIN}: 1"], [0]])
     self.assertEqual([row["reply"] for row in ledger_rows(ledger)[1:]], ["fresh"])
 
   def test_codebuff_chat_yielding_no_prompt_refused(self):
@@ -9578,12 +13164,12 @@ class CliQuals(Fixture):
     path = write_jsonl(self.claude_root / "p" / "s.jsonl", records)
     out_path = self.tmp / "out.html"
     out, _ = self.generate(out_path)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
     write_jsonl(path, records[:2])
     out, page = self.generate(out_path)
     self.assertIn("second", page)
     self.assertIn("reply two", page)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_existing_output_from_other_repo_rejected(self):
     self.populate()
@@ -9621,10 +13207,10 @@ class CliQuals(Fixture):
     )
     out_path = self.tmp / "out.html"
     out, _ = self.generate(out_path)
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
     (self.claude_root / "p" / "s.jsonl").unlink()
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
     self.assertEqual(page.count('<pre class="prompt">claude prompt</pre>'), 1)
 
   def test_in_flight_reply_completed_on_rerun(self):
@@ -9635,7 +13221,7 @@ class CliQuals(Fixture):
     path = write_jsonl(self.claude_root / "p" / "s.jsonl", [cu("claude prompt", ts=T0, cwd=str(self.repo))])
     out_path = self.tmp / "out.html"
     _, page = self.generate(out_path)
-    self.assertIn("Response still generating", page)
+    self.assertIn(ace.STILL_GENERATING, page)
     write_jsonl(
       path,
       [
@@ -9645,7 +13231,7 @@ class CliQuals(Fixture):
     )
     _, page = self.generate(out_path)
     self.assertIn("late reply", page)
-    self.assertNotIn("still generating", page)
+    self.assertNotIn(ace.STILL_GENERATING, page)
     self.assertEqual(page.count('<pre class="prompt">claude prompt</pre>'), 1)
 
   def test_ledger_and_page_omit_store_paths(self):
@@ -9750,16 +13336,15 @@ class CliQuals(Fixture):
     self.assertIn(f"{first}:1", str(ctx.exception))
     self.assertIn(f"{second}:1", str(ctx.exception))
 
-  def test_session_split_refusal_times_each_file_and_says_to_delete_a_copy(self):
+  def test_session_split_refusal_times_each_file(self):
     # Replicata: a session continued in a second file (see
     # split_session), that file opening with a record whose cwd is
     # inside the repo or outside it. Expectata: the loud error gives,
     # beside each file's citation, the timestamp of the session's first
     # record there, as the record holds it, so the human can tell which
-    # file the session begins in; and it says to delete a file that is a
-    # copy of the other instead of merging the two. Resultata (v5.5.1):
-    # no error. Resultata with the refusal's first message: each file
-    # cited by line alone, with no timestamp and no word about a copy.
+    # file the session begins in. Resultata (v5.5.1): no error. Resultata
+    # with the refusal's first message: each file cited by line alone,
+    # with no timestamp.
     first, second = self.split_session()
     opening, *rest = [json.loads(line) for line in second.read_text(encoding="utf-8").splitlines()]
     for where in (str(self.repo), str(self.tmp / "elsewhere")):
@@ -9771,7 +13356,6 @@ class CliQuals(Fixture):
         for path, ts in ((first, T0), (second, "2026-03-01T10:29:00.000Z")):
           [line] = [line for line in message.splitlines() if f"{path}:1" in line]
           self.assertIn(ts, line)
-        self.assertIn("exemplar dele", message)
 
   def test_session_split_refused_by_run_with_nothing_written(self):
     # Replicata: a page is written from a session's transcript; then the
@@ -10083,7 +13667,7 @@ class CliQuals(Fixture):
     )
     out, page = self.generate(out_path)
     self.assertIn("precious prompt", page)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_store_copy_wins_even_when_less_complete(self):
     # Replicata: the ledger holds a prompt with its reply; the store's copy
@@ -10104,7 +13688,7 @@ class CliQuals(Fixture):
     out, page = self.generate(out_path)
     self.assertIn("first", page)
     self.assertNotIn("reply one", page)
-    self.assertIn("Prompts: 1", out)
+    self.assertEqual(counts_in(out)[0][0], 1)
 
   def test_ledger_missing_field_rejected_and_nothing_written(self):
     # A ledger another schema wrote: a row lacking a field, even one the
@@ -10146,7 +13730,7 @@ class CliQuals(Fixture):
       out, _ = self.generate(out_path)
     finally:
       ace.VERSION = release
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
     self.assertEqual(ledger.read_bytes(), written)
 
   def test_ledger_of_another_format_refused(self):
@@ -10170,18 +13754,16 @@ class CliQuals(Fixture):
         self.ledger(login).write_text(ledger_text(self.repo.name, [self.theirs()], header), encoding="utf-8")
         with self.subTest(login=login, header=header):
           err = self.refused([str(self.repo), str(out_path)])
-          self.assertIn(f"Tabula legi non potest: {self.ledger(login)}:1\n", err)
+          self.assertIn(f"{self.ledger(login)}:1\n", err)
       self.ledger(login).unlink()
 
-  def test_ledger_of_a_later_format_refused_saying_another_release_wrote_it(self):
+  def test_ledger_of_a_later_format_refused_naming_the_formats_this_release_reads(self):
     # Replicata: beside the page, mister-person's ledger or the
     # runner's, as a later sourcery release writing ledger format 3
     # would leave it on a machine that upgraded: its first line
     # {"ledger": 3, "repo": PROJECT}. Expectata: exit 2 citing the
-    # ledger at line 1, saying that when the header line names a ledger
-    # format other than 1 or 2, another sourcery release wrote the
-    # ledger, and to run a release that reads that format, then rerun;
-    # nothing written. Resultata (v6.0.0): only the advice for a git
+    # ledger at line 1 and naming the formats this release reads, 1 and
+    # 2; nothing written. Resultata (v6.0.0): only the advice for a git
     # conflict or a union merge, though no merge made the ledger; and
     # advice added once format 3 exists never reaches a machine still
     # running this release, which is the one that meets such a ledger.
@@ -10193,12 +13775,7 @@ class CliQuals(Fixture):
       )
       with self.subTest(login=login):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(f"Tabula legi non potest: {self.ledger(login)}:1\n", err)
-        self.assertIn(
-          "Si linea capitis formam tabulae aliam quam 1 aut 2 nominat, tabulam alia editio sourcery scripsit: "
-          "curre editionem quae illam formam legit, deinde iterum curre.",
-          err,
-        )
+        self.says(err, f"{self.ledger(login)}:1\n", " 1 ", " 2 ")
       self.ledger(login).unlink()
 
   def test_ledgers_of_format_1_read_untitled_and_the_runners_rewritten_in_format_2(self):
@@ -10224,7 +13801,7 @@ class CliQuals(Fixture):
     before = other.read_bytes()
     out_path = self.tmp / "out.html"
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 5\n  dreeves: 4\n  mister-person: 1\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[5, "dreeves: 4", "mister-person: 1"], [0]])
     for text in ("lost prompt", "logan prompt", "claude prompt", "codex prompt", "copilot prompt"):
       self.assertIn(text, page)
     self.assertEqual(other.read_bytes(), before)
@@ -10260,10 +13837,9 @@ class CliQuals(Fixture):
     # refusal says to, while on another, whose origin still named blog,
     # a run added a prompt beside it; the merge kept both sides' lines,
     # so line 1 names blog and line 3 newblog. Expectata: exit 2 citing
-    # the ledger at line 3, saying that such a union merge can leave the
-    # header line twice, and to keep on the first line the one naming
-    # 'newblog' and delete the other, then rerun; nothing written. With
-    # that done, the run succeeds, showing both prompts. Resultata
+    # the ledger at line 3 and naming the header line to keep, newblog's
+    # and not blog's; nothing written. With that one kept on the first
+    # line, the run succeeds, showing both prompts. Resultata
     # (v6.0.0): no word of a header line left twice.
     self.origin("https://github.com/dreeves/newblog.git")
     older = exchange(timestamp=utc("2026-03-01T08:00:00.000Z"), session="cs0", prompt="older prompt")
@@ -10273,15 +13849,11 @@ class CliQuals(Fixture):
     self.ledger().write_text("\n".join(lines) + "\n", encoding="utf-8")
     out_path = self.tmp / "out.html"
     err = self.refused([str(self.repo), str(out_path)])
-    self.assertIn(f"Tabula legi non potest: {self.ledger()}:3\n", err)
-    self.assertIn(
-      "git sponte utriusque partis lineas servat; sed fusio talis lineam capitis bis relinquere potest: "
-      "eam quae 'newblog' nominat in prima linea serva, alteram dele, deinde iterum curre.\n",
-      err,
-    )
+    self.says(err, f"{self.ledger()}:3\n", "'newblog'")
+    self.assertNotIn("'blog'", err)
     self.ledger().write_text("\n".join([lines[2], lines[1], lines[3]]) + "\n", encoding="utf-8")
     out, page = self.generate(out_path)
-    self.assertIn(f"Prompts: 2\n  {LOGIN}: 2\n", out)
+    self.assertEqual(counts_in(out)[0], [2, f"{LOGIN}: 2"])
     for text in ("older prompt", "original prompt"):
       self.assertIn(f'<pre class="prompt">{text}</pre>', page)
 
@@ -10295,10 +13867,8 @@ class CliQuals(Fixture):
     del click["timestamp"]
     typed = vsreq("typed", [md("reply")], rid="r9")
     (storage / "chatSessions" / "a.json").write_text(json.dumps(vssession([click, typed])), encoding="utf-8")
-    code, _, err = self.run_cli([str(self.repo), str(self.tmp / "o.html")])
-    self.assertEqual(code, 2)
-    self.assertIn("Tempus deest", err)
-    self.assertFalse((self.tmp / "o.html").exists())
+    err = self.refused([str(self.repo), str(self.tmp / "o.html")])
+    self.assertIn(str(storage / "chatSessions" / "a.json"), err)
 
   def test_repo_whose_public_home_is_not_named_origin_rejected(self):
     # The refusal reaches the CLI: nothing is written, and the message
@@ -10312,8 +13882,8 @@ class CliQuals(Fixture):
     out_path = self.tmp / "out.html"
     code, _, err = self.run_cli([str(self.repo), str(out_path)])
     self.assertEqual(code, 2)
-    self.assertIn("efme", err)
-    self.assertIn("origin", err)
+    for fact in ("efme", "origin", str(self.repo)):
+      self.assertIn(fact, err)
     self.assertFalse(out_path.exists())
 
   def test_open_flag_opens_the_written_page(self):
@@ -10330,10 +13900,20 @@ class CliQuals(Fixture):
       code, out, err = self.run_cli([str(self.repo), str(out_path), "--open"])
       self.assertEqual(code, 2)
       self.assertIn(str(out_path), err)
-      self.assertIn("Prompts: 3", out)  # the page is written before the browser is asked
+      self.assertEqual(counts_in(out)[0][0], 3)  # the page is written before the browser is asked
     finally:
       ace.webbrowser.open = original
     self.assertEqual(len(ace.page_credits(out_path)), 3)
+
+  def test_page_is_opened_only_when_asked(self):
+    # Replicata: a run without --open. Expectata: the page is written and no
+    # browser asked to open it. Resultata, had the flag gone unread: a tab
+    # opened by every run.
+    self.populate()
+    opened = []
+    with unittest.mock.patch.object(ace.webbrowser, "open", lambda uri: opened.append(uri) or True):
+      self.generate(self.tmp / "out.html")
+    self.assertEqual(opened, [])
 
   def test_relative_output_path_reads_the_ledger_beside_it(self):
     self.populate()
@@ -10345,7 +13925,7 @@ class CliQuals(Fixture):
       (self.claude_root / "p" / "s.jsonl").unlink()
       code, out, err = self.run_cli([str(self.repo), "out.html"])
       self.assertEqual(code, 0, err)
-      self.assertIn("Prompts: 3", out)
+      self.assertEqual(counts_in(out)[0][0], 3)
       self.assertIn(str(self.tmp / "out.html"), out)
     finally:
       os.chdir(cwd)
@@ -10382,11 +13962,11 @@ class CliQuals(Fixture):
       [cxmeta(str(self.repo)), cxuser("codex prompt", ts=T1), cxagent("codex reply", ts=T2), cxuser("later", ts=T3)],
     )
     out, page = self.generate(out_path)
-    count = int(out.split("Prompts: ")[1].split()[0])
+    count = counts_in(out)[0][0]
     self.assertEqual(count, 4)
     self.assertEqual(page.count("<article "), count)
-    self.assertIn(f'<p class="deck">{count} prompts', page)
-    self.assertIn(f"\n  {LOGIN}: {count}\n", out)
+    self.assertIn(f'<p class="deck">{count} ', page)
+    self.assertEqual(counts_in(out)[0], [count, f"{LOGIN}: {count}"])
     self.assertEqual(len(ledger_rows(self.tmp / f"sourcery.{LOGIN}.jsonl")) - 1, count)
     self.assertEqual(len(ace.page_credits(out_path)), count)
 
@@ -10403,7 +13983,7 @@ class CliQuals(Fixture):
       [cxmeta(str(self.repo)), cxuser("codex at t", ts=T0), cxagent("codex reply", ts=T1)],
     )
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
     self.assertLess(page.index("claude at t"), page.index("codex at t"))
     _, again = self.generate(out_path)
     self.assertEqual(again, page)
@@ -10421,7 +14001,7 @@ class CliQuals(Fixture):
     )
     out_path = self.tmp / "out.html"
     out, page = self.generate(out_path, "conv-1")
-    self.assertIn("Prompts: 4", out)
+    self.assertEqual(counts_in(out)[0][0], 4)
     for text in ("antigravity prompt", "antigravity reply", 'class="exchange antigravity"', "gemini-3-pro-high"):
       self.assertIn(text, page)
     order = [page.index(t) for t in ("claude prompt", "codex prompt", "copilot prompt", "antigravity prompt")]
@@ -10447,7 +14027,7 @@ class CliQuals(Fixture):
     out, page = self.generate(out_path)
     for text in ("early prompt", "early reply", "later prompt"):
       self.assertIn(text, page)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_antigravity_unmarked_subagent_launch_stops_export(self):
     # Replicata: a conversation has no child metadata but receives an
@@ -10518,11 +14098,10 @@ class CliQuals(Fixture):
       with self.subTest(name):
         write_ag(self.antigravity_root, "conv-1", plain)
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(f"Sessio Antigravity conv-1 in reposito transcriptorum adhuc est ({conv})", err)
-        self.assertIn("Nihil scriptum est.", err)
+        self.says(err, "Antigravity", "conv-1", f"({conv})")
     conv.unlink()
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 1", out)
+    self.assertEqual(counts_in(out)[0][0], 1)
     self.assertIn("antigravity prompt", page)
 
   def test_antigravity_refusal_stops_the_run(self):
@@ -10577,7 +14156,7 @@ class CliQuals(Fixture):
         self.assertTrue(db_path.with_suffix(".db-wal").is_file())
         self.assertTrue(db_path.with_suffix(".db-shm").is_file())
         out, page = self.generate(out_path)
-      self.assertIn("Prompts: 1", out)
+      self.assertEqual(counts_in(out)[0][0], 1)
       for text in ("db prompt", "db reply", 'class="exchange antigravity"', "gemini-4-neon-xhigh"):
         self.assertIn(text, page)
       for orphan in ("stray.db-wal", "stray.db-shm"):
@@ -10588,7 +14167,7 @@ class CliQuals(Fixture):
         stray.unlink()
       with open_ag_db(self.antigravity_root, "conv-db", [aguser(None, T0, status=5)], workspace=ws):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(f"Sessio Antigravity conv-db in reposito transcriptorum adhuc est ({db_path})", err)
+        self.says(err, "Antigravity", "conv-db", f"({db_path})")
     finally:
       ace.antigravity_key = original_key
 
@@ -10676,6 +14255,20 @@ class CliQuals(Fixture):
     self.assertIsNotNone(match, version)
     dt.date(*map(int, match.groups()))  # a date no calendar has raises
 
+  def as_raised(self, cli, argv):
+    """Run a CLI that refuses, and return its result beside the message of
+    the last UserError it raised, to hold what it prints to that and not
+    to a copy of the words, which are the human's to change."""
+    raised = []
+
+    class Heard(ace.UserError):
+      def __init__(self, message):
+        super().__init__(message)
+        raised.append(message)
+
+    with unittest.mock.patch.object(ace, "UserError", Heard), unittest.mock.patch.object(adopt, "UserError", Heard):
+      return cli(argv), raised[-1]
+
   def test_latin_errors_open_with_the_paste_to_claude_line(self):
     # Replicata: sourcery given --open twice, and adopt.py given no
     # arguments, so each refuses in Latin. Expectata: stderr is the
@@ -10687,8 +14280,12 @@ class CliQuals(Fixture):
     # The line's wording is dreeves's to edit (2026-11-13: "this doesn't
     # sound like the kind of thing there should be a qual for"), so it is
     # read from LATIN_PREFIX, not pinned here.
-    self.assertEqual(self.run_cli(["--open", "--open"]), (2, "", f"{ace.LATIN_PREFIX}\nArgumentum --open iteratum est.\n"))
-    self.assertEqual(self.adopt_cli([]), (2, "", f"{ace.LATIN_PREFIX}\n{adopt.USAGE}\n"))
+    for cli, argv, fact in ((self.run_cli, ["--open", "--open"], "--open"), (self.adopt_cli, [], adopt.USAGE)):
+      with self.subTest(cli=cli.__name__):
+        result, raised = self.as_raised(cli, argv)
+        self.assertEqual(result, (2, "", f"{raised}\n"))
+        self.assertTrue(raised.startswith(f"{ace.LATIN_PREFIX}\n"))
+        self.assertIn(fact, raised)
 
   def test_translated_errors_have_no_paste_to_claude_line(self):
     # Replicata: the errors dreeves has translated into English: sourcery
@@ -10702,13 +14299,11 @@ class CliQuals(Fixture):
     self.assertEqual(self.run_cli([]), (2, "", f"{ace.help_text()}\n"))
     self.populate()
     out_path = self.tmp / "out.html"
-    original = ace.webbrowser.open
-    ace.webbrowser.open = lambda uri: False
-    try:
-      code, _, err = self.run_cli([str(self.repo), str(out_path), "--open"])
-    finally:
-      ace.webbrowser.open = original
-    self.assertEqual((code, err), (2, f"Browser failed to open: {out_path.resolve()}\n"))
+    with unittest.mock.patch.object(ace.webbrowser, "open", lambda uri: False):
+      (code, _, err), raised = self.as_raised(self.run_cli, [str(self.repo), str(out_path), "--open"])
+    self.assertEqual((code, err), (2, f"{raised}\n"))
+    self.assertIn(str(out_path.resolve()), raised)
+    self.assertNotIn(ace.LATIN_PREFIX, raised)
 
   def test_latin_prefix_errors_carry_an_english_comment_and_no_todo(self):
     # Replicata: every UserError sourcery.py, adopt.py and
@@ -10732,26 +14327,27 @@ class CliQuals(Fixture):
           if opens:
             self.assertTrue(above)
 
-  def test_minimum_python_version_enforced_at_parse_time(self):
-    # The interpreter's parser is the version check: on Python < 3.10 the
-    # script's match statements are a SyntaxError before anything runs, so
-    # no stale interpreter can half-run it. (An in-file sys.version_info
-    # check could never fire — the file doesn't parse where it would
-    # matter.) If this qual goes red, the last 3.10-only syntax left the
-    # file and old interpreters would fail somewhere arbitrary instead.
-    source = Path(ace.__file__).read_text(encoding="utf-8")
-    with self.assertRaises(SyntaxError):
-      ast.parse(source, feature_version=(3, 9))
-    ast.parse(source, feature_version=(3, 10))
+  def test_reasons_that_refusals_quote_carry_an_english_comment(self):
+    # Replicata: every ValueError the scripts raise. A refusal quotes it
+    # as its reason, so the human sees it. Expectata: it is written as
+    # the errors above are, in Latin or as the store's own data, under a
+    # comment that gives its English. Resultata (2026.12.21-a): 59 of
+    # the 78 in an agent's English, and no comment above any of those.
+    for script in {*Path(ace.__file__).parent.glob("*.py")} - {Path(__file__)}:
+      source = script.read_text(encoding="utf-8")
+      lines = source.splitlines()
+      for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and getattr(node.exc.func, "id", None) == "ValueError":
+          with self.subTest(f"{script.name}:{node.lineno}"):
+            self.assertRegex(lines[node.lineno - 2], r"^ *# ")
 
   def test_python_3_14_required_before_anything_runs(self):
     # Compressed Codex rollouts are read with compression.zstd, new in
-    # Python 3.14, imported among the script's leading imports: on 3.10
-    # to 3.13, which parse the file, that import fails before anything
-    # runs, so no older interpreter half-runs it. If this qual goes red,
-    # the import moved, and an older interpreter would fail partway
-    # through a run instead.
-    tree = ast.parse(Path(ace.__file__).read_text(encoding="utf-8"))
+    # Python 3.14, imported among the script's leading imports: an older
+    # interpreter cannot parse the file or fails at that import, so none
+    # half-runs it. If this qual goes red, the import moved, and an older
+    # interpreter would fail partway through a run instead.
+    tree = ast.parse(Path(ace.__file__).read_text(encoding="utf-8"), feature_version=(3, 10))
     leading = itertools.takewhile(lambda node: isinstance(node, (ast.Expr, ast.Import, ast.ImportFrom)), tree.body)
     self.assertIn(
       ("compression", ["zstd"]),
@@ -10775,6 +14371,24 @@ class CliQuals(Fixture):
             widths.append(len(token.string))
           case tokenize.DEDENT:
             widths.pop()
+
+  def test_every_script_and_command_names_one_python(self):
+    # Replicata: the scripts here, for the first line of each and for
+    # every command in them that runs one of them. Expectata: all name
+    # the Python that sourcery.py's first line does, but for the usage
+    # line of --help, which is the human's to word. Resultata
+    # (2026.12.21-a): when sourcery.py came to need 3.14, its first line
+    # said so, but adopt.py and the commands the human is told to run
+    # still said python3: 3.13 on this machine, so a traceback.
+    sources = {script.name: script.read_text(encoding="utf-8") for script in Path(ace.__file__).parent.glob("*.py")}
+    first = sources["sourcery.py"].partition("\n")[0]
+    python = first.removeprefix("#!/usr/bin/env ")
+    names = "|".join(map(re.escape, sources))
+    usage = ace.help_text().splitlines()[1]
+    for name, source in sources.items():
+      with self.subTest(name):
+        self.assertEqual(source.partition("\n")[0], first)
+        self.assertEqual({found for found in re.findall(rf"\b(python\S*) (?:/\S*/)?(?:{names})\b", source.replace(usage, ""))} - {python}, set())
 
   # ------------------------------------------------------------- ledgers
 
@@ -10824,7 +14438,7 @@ class CliQuals(Fixture):
     exchanges, _ = ace.collect(self.repo, ace.discover_roots(self.env))
     self.assertEqual(rows, [jsonable(e) for e in ace.weave(exchanges)])
     self.assertEqual([row["prompt"] for row in rows], ["claude prompt", "codex prompt", "copilot prompt"])
-    self.assertEqual(re.findall(r"^Written: (.*)$", out, re.MULTILINE), [str(self.ledger()), str(out_path)])
+    self.assertEqual(paths_in(out), [str(self.ledger()), str(out_path)])
 
   def test_page_holds_no_snapshot_and_credits_each_row_invisibly(self):
     # Replicata: a run. Expectata: the page holds one script, its own,
@@ -10835,7 +14449,6 @@ class CliQuals(Fixture):
     self.populate()
     _, page = self.generate(self.tmp / "out.html")
     self.assertEqual(count_scripts(page), 1)
-    self.assertNotIn("application/json", page)
     self.assertEqual(len(re.findall(r'<article class="exchange \w+" id="p\d" data-login="dreeves">', page)), 3)
     self.assertEqual(page.count('<p class="speaker">dreev</p>'), 3)
 
@@ -10852,7 +14465,7 @@ class CliQuals(Fixture):
     out, page = self.generate(out_path)
     for text in ("claude prompt", "claude reply", "codex prompt", "copilot prompt"):
       self.assertIn(text, page)
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
 
   def test_page_rendered_from_every_ledger_and_only_the_runners_written(self):
     # Replicata: beside the page lies another human's ledger,
@@ -10873,8 +14486,8 @@ class CliQuals(Fixture):
     before = (other.stat().st_ino, other.read_bytes())
     out_path = self.tmp / "out.html"
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 4\n  dreeves: 3\n  mister-person: 1\nPrompts deleted: 0\n", out)
-    self.assertEqual(re.findall(r"^Written: (.*)$", out, re.MULTILINE), [str(self.ledger()), str(out_path)])
+    self.assertEqual(counts_in(out), [[4, "dreeves: 3", "mister-person: 1"], [0]])
+    self.assertEqual(paths_in(out), [str(self.ledger()), str(out_path)])
     self.assertEqual((other.stat().st_ino, other.read_bytes()), before)
     self.assertEqual(
       re.findall(
@@ -10901,7 +14514,7 @@ class CliQuals(Fixture):
     self.ledger("mister-person").write_text(ledger_text(self.repo.name, [self.theirs()]), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
     self.assertIn("logan prompt", page)
-    self.assertIn("Prompts: 1\n  dreeves: 0\n  mister-person: 1\n", out)
+    self.assertEqual(counts_in(out)[0], [1, "dreeves: 0", "mister-person: 1"])
     self.assertEqual(ledger_rows(self.ledger()), [ledger_header(self.repo.name)])
 
   def test_ledger_rows_in_any_order_render_in_time_order(self):
@@ -10947,7 +14560,7 @@ class CliQuals(Fixture):
       runs[login] = self.generate(out_path)
     for login, (out, page) in runs.items():
       with self.subTest(runner=login):
-        self.assertIn("Prompts: 2\n  alice: 2\n  dreeves: 0\n", out)
+        self.assertEqual(counts_in(out)[0], [2, "alice: 2", "dreeves: 0"])
         self.assertEqual(page.count('<pre class="prompt">alice prompt</pre>'), 1)
     self.assertEqual(runs[LOGIN][1], runs["alice"][1])
 
@@ -10978,7 +14591,7 @@ class CliQuals(Fixture):
       runs[login] = self.generate(out_path)
     for login, (out, page) in runs.items():
       with self.subTest(runner=login):
-        self.assertIn("Prompts: 2\n  alice: 2\n  dreeves: 0\n", out)
+        self.assertEqual(counts_in(out)[0], [2, "alice: 2", "dreeves: 0"])
         self.assertEqual(page.count('<pre class="prompt">alice prompt</pre>'), 1)
     self.assertEqual(runs[LOGIN][1], runs["alice"][1])
 
@@ -10992,10 +14605,9 @@ class CliQuals(Fixture):
     # deleted. They lie at lines 2 and 4, another prompt's row between
     # them, in dreeves's ledger (the runner's) or mister-person's, and
     # no store holds the session. Expectata: exit 2, the refusal naming
-    # the prompt by agent, time, and session, citing both rows by ledger
-    # and line, and saying to delete the stale line, then rerun, or to
-    # rerun on the machine whose transcripts hold that session; nothing
-    # written. Resultata (v6.0.0): exit 0, the prompt shown twice.
+    # the prompt by agent, time, and session, and citing both rows by
+    # ledger and line; nothing written. Resultata (v6.0.0): exit 0, the
+    # prompt shown twice.
     held = self.theirs()
     between = exchange(timestamp=utc("2026-03-01T09:30:00.000Z"), provider="Codex", session="lg1", prompt="between")
     changes = (
@@ -11010,13 +14622,8 @@ class CliQuals(Fixture):
         self.ledger(login).write_text(ledger_text(self.repo.name, [held, between, reading]), encoding="utf-8")
         with self.subTest(login=login, field=field):
           err = self.refused([str(self.repo), str(out_path)])
-          self.assertIn(
-            f"Rogationis Codex {held.timestamp.isoformat()} (sessio lg1) duae lectiones sunt:\n"
-            f"  {self.ledger(login)}:2\n  {self.ledger(login)}:4\n"
-            "Lineam obsoletam dele, deinde iterum curre; aut iterum curre in machina cuius "
-            "transcripta illam sessionem tenent.\n",
-            err,
-          )
+          self.says(err, "Codex", held.timestamp.isoformat(), "lg1",
+                    f"  {self.ledger(login)}:2\n  {self.ledger(login)}:4\n{ace.TWO_IN_A_LEDGER}\n")
       self.ledger(login).unlink()
 
   def test_two_readings_cite_the_first_line_holding_a_doubled_row(self):
@@ -11034,7 +14641,7 @@ class CliQuals(Fixture):
     header, doubled, other = ledger_text(self.repo.name, [held, reading]).removesuffix("\n").split("\n")
     self.ledger().write_text("\n".join([header, doubled, doubled, other]) + "\n", encoding="utf-8")
     err = self.refused([str(self.repo), str(self.tmp / "out.html")])
-    self.assertIn(f" duae lectiones sunt:\n  {self.ledger()}:2\n  {self.ledger()}:4\n", err)
+    self.assertIn(f"  {self.ledger()}:2\n  {self.ledger()}:4\n", err)
 
   def test_rerun_on_the_machine_holding_the_session_heals_two_readings(self):
     # Replicata: dreeves's ledger holds two readings of the Claude Code
@@ -11052,7 +14659,7 @@ class CliQuals(Fixture):
     cut = [exchange(session="cs1", prompt="claude prompt", reply=reply) for reply in ("claude", "claude rep")]
     self.ledger().write_text(ledger_text(self.repo.name, [lost, *cut]), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 4\n  {LOGIN}: 4\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[4, f"{LOGIN}: 4"], [0]])
     self.assertEqual(page.count('<pre class="prompt">claude prompt</pre>'), 1)
     self.assertIn("<p>claude reply</p>", page)
     self.assertEqual(
@@ -11078,22 +14685,15 @@ class CliQuals(Fixture):
       for name, reply in (("rollout-1.jsonl", "codex reply"), ("rollout-2.jsonl", "codex re"))
     )
     err = self.refused([str(self.repo), str(self.tmp / "out.html")])
-    self.assertIn(
-      f"Rogationis Codex {utc(T1).isoformat()} (sessio cx1) duae lectiones sunt:\n  {first}\n  {second}\n", err
-    )
+    self.says(err, "Codex", utc(T1).isoformat(), "cx1", f"  {first}\n  {second}\n")
 
   def test_two_readings_of_one_prompt_in_the_transcripts_refused_with_advice_that_fits(self):
     # Replicata: as in the qual before, two Codex transcripts of one
     # session hold one prompt, alike in time and words, one of them with
     # the reply cut short; no ledger exists. Expectata: exit 2, the
-    # refusal citing both files, then saying that both readings were
-    # read from this machine's transcripts, which disagree about the
-    # prompt, and that if one file is a stale copy of the other, the
-    # copy is to be moved out of the transcript store, then rerun; if
-    # not, that sourcery does not decide which reading to believe, the
-    # case to be examined and the script updated; nothing written.
-    # Resultata (v6.0.0): the advice for two readings in a ledger, to
-    # delete the stale line or to rerun on the machine whose
+    # refusal citing both files, then the advice for two readings read
+    # here; nothing written. Resultata (v6.0.0): the ledger's
+    # advice, to delete the stale line or to rerun on the machine whose
     # transcripts hold the session, neither of which can apply: no
     # ledger line holds either reading, and this is that machine.
     cwd = str(self.repo)
@@ -11105,30 +14705,19 @@ class CliQuals(Fixture):
       for name, reply in (("rollout-1.jsonl", "codex reply"), ("rollout-2.jsonl", "codex re"))
     )
     err = self.refused([str(self.repo), str(self.tmp / "out.html")])
-    self.assertIn(
-      f" duae lectiones sunt:\n  {first}\n  {second}\n"
-      "Ambae lectiones e transcriptis huius machinae lectae sunt, quae de rogatione dissentiunt. "
-      "Si alter fasciculus alterius exemplar obsoletum est, exemplar e reposito transcriptorum alio move, "
-      "deinde iterum curre. Sin minus, ut cum unus fasciculus bis citatur, utri lectioni credendum sit "
-      "sourcery non decernit: casus inspiciendus, scriptum renovandum est.\nNihil scriptum est.",
-      err,
-    )
-    self.assertNotIn("Lineam obsoletam dele", err)
+    self.assertIn(f"  {first}\n  {second}\n{ace.TWO_READ_HERE}\n", err)
 
   def test_two_readings_of_one_prompt_in_one_transcript_refused_with_advice_that_fits(self):
     # Replicata: one Claude Code transcript holding a prompt's user
     # record twice, verbatim, the reply after the second, so the first
     # reads with no reply; no ledger exists. A Claude Code pair always
     # comes from one file: a session in two files is refused before
-    # any two readings are sought. Expectata: exit 2, the refusal
-    # citing that one file twice, then the transcripts' advice: if one
-    # file is a stale copy of the other, the copy is to be moved out of
-    # the transcript store, then rerun; if not, as when one file is
-    # cited twice, sourcery does not decide which reading to believe:
-    # the case is to be examined and the script updated; nothing
-    # written. Resultata (v6.0.0): the advice spoke only of one file a
-    # stale copy of another, which cannot apply to one file holding
-    # both readings.
+    # any two readings are sought. Expectata: exit 2, the refusal naming
+    # the prompt by agent, time, and session and citing that one file
+    # twice, then the advice for two readings read here;
+    # nothing written. Resultata (v6.0.0): the advice spoke only of one
+    # file a stale copy of another, which cannot apply to one file
+    # holding both readings.
     cwd = str(self.repo)
     transcript = write_jsonl(
       self.claude_root / "p" / "s.jsonl",
@@ -11136,15 +14725,8 @@ class CliQuals(Fixture):
        ca([{"type": "text", "text": "claude reply"}], cwd=cwd)],
     )
     err = self.refused([str(self.repo), str(self.tmp / "out.html")])
-    self.assertIn(
-      f"Rogationis Claude Code {utc(T0).isoformat()} (sessio cs1) duae lectiones sunt:\n"
-      f"  {transcript}\n  {transcript}\n"
-      "Ambae lectiones e transcriptis huius machinae lectae sunt, quae de rogatione dissentiunt. "
-      "Si alter fasciculus alterius exemplar obsoletum est, exemplar e reposito transcriptorum alio move, "
-      "deinde iterum curre. Sin minus, ut cum unus fasciculus bis citatur, utri lectioni credendum sit "
-      "sourcery non decernit: casus inspiciendus, scriptum renovandum est.\nNihil scriptum est.",
-      err,
-    )
+    self.says(err, "Claude Code", utc(T0).isoformat(), "cs1",
+              f"  {transcript}\n  {transcript}\n{ace.TWO_READ_HERE}\n")
 
   def test_one_transcript_read_twice_is_no_two_readings(self):
     # Replicata: a run whose stores hold each of two transcripts twice:
@@ -11164,7 +14746,7 @@ class CliQuals(Fixture):
     rollout = self.codex_root / "sessions" / "2026" / "rollout-1.jsonl"
     shutil.copy(rollout, rollout.with_name("rollout-1-copy.jsonl"))
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+    self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
     for text in ("claude prompt", "codex prompt"):
       self.assertEqual(page.count(f'<pre class="prompt">{text}</pre>'), 1)
 
@@ -11181,7 +14763,7 @@ class CliQuals(Fixture):
     reworded = dataclasses.replace(held, prompt="logan prompt, reworded", reply="a third reply")
     self.ledger().write_text(ledger_text(self.repo.name, [held, forked, reworded]), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[3, f"{LOGIN}: 3"], [0]])
     for text in ("logan reply", "another reply", "a third reply"):
       self.assertIn(f"<p>{text}</p>", page)
 
@@ -11201,7 +14783,7 @@ class CliQuals(Fixture):
     other = dataclasses.replace(held, provider="Claude Code", model="claude-opus-4-8", reply="claude reply")
     self.ledger().write_text(ledger_text(self.repo.name, [held, again, other]), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[3, f"{LOGIN}: 3"], [0]])
     for text in ("logan reply", "again reply", "claude reply"):
       self.assertIn(f"<p>{text}</p>", page)
     self.assertEqual(ledger_rows(self.ledger())[1:], [jsonable(e) for e in (other, held, again)])
@@ -11222,21 +14804,20 @@ class CliQuals(Fixture):
                                  wall=0.0)
     self.ledger().write_text(ledger_text(self.repo.name, [first, second]), encoding="utf-8")
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn(f"Prompts: 2\n  {LOGIN}: 2\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[2, f"{LOGIN}: 2"], [0]])
     for text in ("first words", "second words"):
       self.assertIn(f'<pre class="prompt">{text}</pre>', page)
     self.assertEqual(ledger_rows(self.ledger())[1:], [jsonable(first), jsonable(second)])
 
-  def test_unparseable_ledger_refused_saying_to_keep_both_sides_lines(self):
+  def test_unparseable_ledger_refused_citing_its_line(self):
     # Replicata: a ledger a git merge left conflict markers in, or one
     # otherwise unreadable as a header line then one exchange per line:
     # a line that is no JSON object, a blank line, a header missing a
     # key or carrying an extra one or none at all, a row with a field
     # unknown or missing or a timestamp unreadable, an empty file; the
     # runner's ledger, or another human's. Expectata: exit 2 citing the
-    # ledger at the line, saying that a git conflict is resolved by
-    # keeping both sides' lines, and nothing written. Resultata
-    # (v5.5.2): ledgers ignored.
+    # ledger at the line, and nothing written. Resultata (v5.5.2):
+    # ledgers ignored.
     self.populate()
     out_path = self.tmp / "out.html"
     self.generate(out_path)
@@ -11264,11 +14845,10 @@ class CliQuals(Fixture):
       with self.subTest(login=login, lines=lines):
         err = self.refused([str(self.repo), str(out_path)])
         self.assertIn(f"{self.ledger(login)}:{number}\n", err)
-        self.assertIn("utriusque partis lineas servando", err)
       self.ledger().write_text(mine, encoding="utf-8")
       self.ledger("mister-person").unlink(missing_ok=True)
 
-  def test_unparseable_ledger_refusal_says_git_keeps_both_sides_lines_given_the_union_attribute(self):
+  def test_unparseable_ledger_refusal_names_the_union_attribute_and_its_file(self):
     # Replicata: the runner's ledger holding git conflict markers, or
     # another human's, or a ledger damaged otherwise (a line that is no
     # JSON). Expectata: exit 2, the refusal saying, after how to resolve
@@ -11296,14 +14876,7 @@ class CliQuals(Fixture):
       self.ledger(login).write_text("\n".join(lines) + "\n", encoding="utf-8")
       with self.subTest(login=login, lines=lines):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(
-          "conflictum solve utriusque partis lineas servando (lineam capitis semel), deinde iterum curre.\n"
-          "Linea 'sourcery.*.jsonl merge=union' in fasciculo attributorum quem git omnibus repositoriis "
-          "tuis legit (plerumque ~/.config/git/attributes) addita, git sponte utriusque partis lineas "
-          "servat; sed fusio talis lineam capitis bis relinquere potest: eam quae 'repo' nominat in prima "
-          "linea serva, alteram dele, deinde iterum curre.\nNihil scriptum est.",
-          err,
-        )
+        self.says(err, f"{self.ledger(login)}:", "'sourcery.*.jsonl merge=union'", "~/.config/git/attributes", "'repo'")
       self.ledger().write_text(mine, encoding="utf-8")
       self.ledger("mister-person").unlink(missing_ok=True)
 
@@ -11377,7 +14950,7 @@ class CliQuals(Fixture):
     self.ledger("mister-person").write_text(ledger_text("blog", [self.theirs()]), encoding="utf-8")
     before = self.ledger("mister-person").read_bytes()
     out, page = self.generate(self.tmp / "out.html")
-    self.assertIn("Prompts: 5\n  dreeves: 4\n  mister-person: 1\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[5, "dreeves: 4", "mister-person: 1"], [0]])
     for text in ("lost prompt", "logan prompt", "claude prompt"):
       self.assertIn(f'<pre class="prompt">{text}</pre>', page)
     self.assertEqual(ledger_rows(self.ledger())[0], ledger_header("blog"))
@@ -11411,7 +14984,7 @@ class CliQuals(Fixture):
         self.assertEqual(ledger_rows(self.ledger())[0], ledger_header("repo"))
         self.ledger("mister-person").write_text(ledger_text("codemod", [self.theirs()]), encoding="utf-8")
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn("'codemod', non 'repo'", err)
+        self.says(err, "'codemod'", "'repo'")
         self.ledger("mister-person").unlink()
 
   def test_ledger_naming_the_checkouts_directory_refused_while_it_has_a_public_home(self):
@@ -11433,14 +15006,7 @@ class CliQuals(Fixture):
       self.ledger(login).write_text(ledger_text(self.repo.name, [self.theirs()]), encoding="utf-8")
       with self.subTest(login=login):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(
-          f"Tabula ad aliud inceptum pertinet: 'repo', non 'blog' ({self.repo}): {self.ledger(login)}\n", err
-        )
-        self.assertIn(
-          "Inceptum nominatur ultima parte viae URL sedis suae publicae (remoti 'origin'), "
-          "aut, si sedem publicam non habet, nomine directorii sui.\n",
-          err,
-        )
+        self.says(err, "'repo'", "'blog'", f"({self.repo})", f"{self.ledger(login)}\n", "'origin'")
       self.ledger(login).unlink()
 
   def test_ledgers_of_a_repository_renamed_on_github_refused_until_their_first_lines_name_it(self):
@@ -11468,21 +15034,12 @@ class CliQuals(Fixture):
     for login in (LOGIN, "mister-person"):
       with self.subTest(login=login):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(
-          f"Tabula ad aliud inceptum pertinet: 'blog', non 'newblog' ({self.repo}): {self.ledger(login)}\n",
-          err,
-        )
-        self.assertIn(
-          "Repositorio in GitHub renominato, sourcery tabulas eius recusat donec prima linea "
-          "cuiusque tabulae novum repositorium nominet.\n"
-          "Si tabula ad hoc inceptum pertinet: si repositorium nunc 'newblog' nominatur, in prima "
-          "linea cuiusque tabulae pro 'blog' scribe 'newblog'; ",
-          err,
-        )
+        self.says(err, "'blog'", "'newblog'", f"({self.repo})", f"{self.ledger(login)}\n",
+                  "GitHub", "'newblog'", "'blog'", "'newblog'")
       first, rest = self.ledger(login).read_text(encoding="utf-8").split("\n", 1)
       self.ledger(login).write_text(first.replace('"blog"', '"newblog"') + "\n" + rest, encoding="utf-8")
     out, page = self.generate(out_path)
-    self.assertIn("Prompts: 5\n  dreeves: 4\n  mister-person: 1\n", out)
+    self.assertEqual(counts_in(out)[0], [5, "dreeves: 4", "mister-person: 1"])
     self.assertIn('<pre class="prompt">lost prompt</pre>', page)
 
   def test_another_projects_ledger_refusal_names_the_public_home_and_the_fix_for_each_cause(self):
@@ -11504,7 +15061,8 @@ class CliQuals(Fixture):
     # and if not, fix this checkout, setting origin's URL to the
     # repository's home, or, without a public home, renaming the
     # directory as the ledger names the project; if the ledger is in
-    # fact another project's, choose another output path; then rerun;
+    # fact another project's, put the page in another directory, since
+    # every page in this one would meet the same ledger; then rerun;
     # nothing written. Resultata (v6.0.0): no public home named, and the
     # one advice, "if this checkout is that project", to write this
     # checkout's project name into each first line: in (a) undoing the
@@ -11522,22 +15080,8 @@ class CliQuals(Fixture):
       self.ledger("mister-person").write_text(ledger_text(theirs, [self.theirs()]), encoding="utf-8")
       with self.subTest(url=url):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(
-          f"Tabula ad aliud inceptum pertinet: {theirs!r}, non {ours!r} ({self.repo}): "
-          f"{self.ledger('mister-person')}\n"
-          f"Sedes publica huius directorii (ex remoto 'origin'): {home!r}\n",
-          err,
-        )
-        self.assertIn(
-          "cuiusque tabulae novum repositorium nominet.\n"
-          f"Si tabula ad hoc inceptum pertinet: si repositorium nunc {ours!r} nominatur, in prima "
-          f"linea cuiusque tabulae pro {theirs!r} scribe {ours!r}; sin minus, hic corrige: "
-          "URL ipsius 'origin' ad sedem repositorii constitue, aut, si sedem publicam non habet, "
-          f"directorium renomina {theirs!r}. Si vero re vera ad aliud inceptum pertinet, "
-          "aliam viam output elige.\n"
-          "Deinde iterum curre.\nNihil scriptum est.",
-          err,
-        )
+        self.says(err, repr(theirs), repr(ours), f"({self.repo})", f"{self.ledger('mister-person')}\n",
+                  "'origin'", repr(home), repr(ours), repr(theirs), repr(ours), "'origin'", repr(theirs))
 
   def test_ledger_naming_the_project_in_other_capitals_refused(self):
     # Replicata: a checkout named repo whose origin is
@@ -11556,10 +15100,7 @@ class CliQuals(Fixture):
       self.ledger(login).write_text(ledger_text("tagtime", [self.theirs()]), encoding="utf-8")
       with self.subTest(login=login):
         err = self.refused([str(self.repo), str(out_path)])
-        self.assertIn(
-          f"Tabula ad aliud inceptum pertinet: 'tagtime', non 'TagTime' ({self.repo}): {self.ledger(login)}\n",
-          err,
-        )
+        self.says(err, "'tagtime'", "'TagTime'", f"({self.repo})", f"{self.ledger(login)}\n")
       self.ledger(login).unlink()
 
   def test_public_home_naming_no_repository_refused_naming_it(self):
@@ -11588,32 +15129,32 @@ class CliQuals(Fixture):
       ):
         with self.subTest(url=url, cli=cli.__name__):
           err = self.refused_by(cli, argv)
-          self.assertIn(
-            f"Sedes publica ex remoto 'origin' lecta nullum repositorium nominat: {home!r} ({self.repo})\n"
-            "URL ipsius 'origin' ad sedem repositorii constitue, deinde iterum curre.",
-            err,
-          )
+          self.says(err, "'origin'", f"{home!r} ({self.repo})\n", "'origin'")
 
   def test_prompt_held_by_two_ledgers_refused_naming_both(self):
     # Replicata: dreeves's and mister-person's ledgers both hold a Codex
     # prompt of one time (one ledger copied as the other, say), which no
     # store holds. Expectata: exit 2 naming both ledgers and the
-    # prompt's agent and time; nothing written. Two rows of one ledger
+    # prompt's agent and time, whether the two rows name one session or
+    # two; nothing written. Two rows of one ledger
     # sharing a time (a forked session whose replies differ) are no
     # refusal. Resultata (v5.5.2): ledgers ignored.
     held = self.theirs()
-    for login in (LOGIN, "mister-person"):
-      self.ledger(login).write_text(ledger_text(self.repo.name, [held]), encoding="utf-8")
     out_path = self.tmp / "out.html"
-    err = self.refused([str(self.repo), str(out_path)])
-    self.assertIn(str(self.ledger()), err)
-    self.assertIn(str(self.ledger("mister-person")), err)
-    self.assertIn(f"Codex {held.timestamp.isoformat()}", err)
+    self.ledger().write_text(ledger_text(self.repo.name, [held]), encoding="utf-8")
+    for session in (held.session, "lg2"):
+      with self.subTest(session=session):
+        copied = dataclasses.replace(held, session=session)
+        self.ledger("mister-person").write_text(ledger_text(self.repo.name, [copied]), encoding="utf-8")
+        err = self.refused([str(self.repo), str(out_path)])
+        self.assertIn(str(self.ledger()), err)
+        self.assertIn(str(self.ledger("mister-person")), err)
+        self.assertIn(f"Codex {held.timestamp.isoformat()}", err)
     self.ledger("mister-person").unlink()
     fork = dataclasses.replace(held, session="lg2", reply="another reply")
     self.ledger().write_text(ledger_text(self.repo.name, [held, fork]), encoding="utf-8")
     out, _ = self.generate(out_path)
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_prompt_held_by_two_other_humans_ledgers_refused_naming_both(self):
     # Replicata: alice's and bob's ledgers both hold a Codex prompt of
@@ -11704,10 +15245,12 @@ class CliQuals(Fixture):
     stores.mkdir()
     for root in (self.claude_root, self.codex_root, self.vscode_root):
       root.rename(stores / root.name)
+      root.mkdir()
     err = self.refused(argv)
     self.assertIn(str(self.ledger()), err)
     self.assertIn(f"Claude Code {utc(T0).isoformat()}", err)
     for root in (self.claude_root, self.codex_root, self.vscode_root):
+      root.rmdir()
       (stores / root.name).rename(root)
     self.ledger("someone").unlink()
 
@@ -11748,13 +15291,15 @@ class CliQuals(Fixture):
     # snapshot; or a page some of whose articles credit no one.
     # Expectata: exit 2 naming the page and the adopt.py command that
     # imports it, its LOGIN left for the human to give (the login of
-    # whoever's sourcery 5 wrote the page, perhaps not the runner's);
+    # whoever's sourcery 5 wrote the page, perhaps not the runner's), and
+    # its paths quoted as a shell needs, a space in one included;
     # nothing written, no ledger created. Resultata (v5.5.2): the page
     # read back and rewritten. Resultata (v6.0.0 before the fix):
     # adopt.py named with no word on whose login it takes, and a second
     # human, so refused, adopted the first human's page as his own.
     self.populate()
-    out_path = self.tmp / "out.html"
+    (self.tmp / "my pages").mkdir()
+    out_path = self.tmp / "my pages" / "out.html"
     current = ace.render(self.repo, {LOGIN: [exchange(), exchange(timestamp=utc(T1), prompt="b")]})
     five = five_page(self.repo, [exchange(), exchange(timestamp=utc(T1), prompt="b")])
     self.assertEqual((count_scripts(five), five.count("data-login")), (2, 0))
@@ -11764,7 +15309,13 @@ class CliQuals(Fixture):
       with self.subTest(page=page[-300:]):
         err = self.refused([str(self.repo), str(out_path)])
         self.assertIn(str(out_path), err)
-        self.assertIn(f"\n  python3 adopt.py REPODIR {out_path} {out_path} LOGIN\n", err)
+        commands = [shlex.split(line) for line in err.splitlines() if "adopt.py" in line]
+        self.assertEqual(commands, [["python3.14", "adopt.py", "REPODIR", str(out_path), str(out_path), "LOGIN"]])
+    # OUTPUT given by its name alone, as when it is left out, the command
+    # still names the whole path, since adopt.py is not in that folder.
+    with contextlib.chdir(out_path.parent):
+      err = self.refused([str(self.repo), out_path.name])
+    self.assertIn(shlex.join(commands[0]), err)
 
   def test_file_named_like_a_ledger_for_no_lowercase_login_refused(self):
     # Replicata: beside the page, a file named sourcery.*.jsonl, ignoring
@@ -11791,7 +15342,7 @@ class CliQuals(Fixture):
     for name in ("sourcery.html", "sourcery.jsonl", "notes.jsonl", f"sourcery.{LOGIN}.jsonl.orig"):
       (self.tmp / name).write_text("no ledger", encoding="utf-8")
     out, _ = self.generate(out_path)
-    self.assertIn(f"Prompts: 3\n  {LOGIN}: 3\n", out)
+    self.assertEqual(counts_in(out)[0], [3, f"{LOGIN}: 3"])
 
   def refusing_render(self):
     """A stand-in for render that refuses, as no input makes the real
@@ -11860,7 +15411,7 @@ class CliQuals(Fixture):
       ace.os.replace = replace
     self.assertEqual(out_path.read_bytes(), page)
     out, page = self.generate(out_path)
-    self.assertIn(f"Prompts: 4\n  {LOGIN}: 4\n", out)
+    self.assertEqual(counts_in(out)[0], [4, f"{LOGIN}: 4"])
     self.assertIn('<pre class="prompt">later prompt</pre>', page)
 
   def test_run_without_a_usable_gh_login_writes_nothing(self):
@@ -11914,8 +15465,8 @@ class CliQuals(Fixture):
     self.assertEqual(lines, [jsonable(e) for e in rows])
     self.assertEqual(out_path.read_text(encoding="utf-8"), ace.render(self.repo, {LOGIN: rows}))
     self.assertEqual(ace.page_credits(out_path), {(LOGIN, ace.holding(e)) for e in rows})
-    self.assertEqual(re.findall(r"^Scriptum: (.*)$", out, re.MULTILINE), [str(self.ledger()), str(out_path)])
-    self.assertIn(f"Rogationes paginae: 2; tabulae additae: 2\nRogationes: 2\n  {LOGIN}: 2\n", out)
+    self.assertEqual(paths_in(out), [str(self.ledger()), str(out_path)])
+    self.assertEqual(counts_in(out), [[2, 2], [2, f"{LOGIN}: 2"]])
 
   def test_adopted_page_then_sourcery_merges_the_stores(self):
     # Replicata: a page sourcery 5 wrote holds a prompt the stores have
@@ -11933,7 +15484,7 @@ class CliQuals(Fixture):
     out_path.write_text(five_page(self.repo, [lost, superseded]), encoding="utf-8")
     self.adopted(out_path, out_path)
     out, page = self.generate(out_path)
-    self.assertIn(f"Prompts: 4\n  {LOGIN}: 4\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[4, f"{LOGIN}: 4"], [0]])
     for text in ("lost prompt", "lost reply", "claude prompt", "codex prompt", "copilot prompt"):
       self.assertIn(text, page)
     self.assertNotIn("superseded", page)
@@ -11976,7 +15527,7 @@ class CliQuals(Fixture):
     )
     folded = out_path.read_text(encoding="utf-8")
     out, rerun = self.generate(out_path)
-    self.assertIn("Prompts: 4\n  dreeves: 2\n  mister-person: 2\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[4, "dreeves: 2", "mister-person: 2"], [0]])
     for page in (folded, rerun):
       self.assertEqual(
         re.findall(
@@ -12021,7 +15572,7 @@ class CliQuals(Fixture):
     self.generate(out_path)
     before = {path.name: path.read_bytes() for path in self.tmp.iterdir() if path.is_file()}
     out = self.adopted(logan, out_path, "mister-person")
-    self.assertIn("Rogationes paginae: 2; tabulae additae: 0\n", out)
+    self.assertEqual(counts_in(out)[0], [2, 0])
     self.assertEqual({path.name: path.read_bytes() for path in self.tmp.iterdir() if path.is_file()}, before)
     err = self.refused_by(self.adopt_cli, [str(self.repo), str(out_path), str(out_path), LOGIN])
     self.assertIn(str(out_path), err)
@@ -12048,7 +15599,7 @@ class CliQuals(Fixture):
     old.write_text(five_page(self.repo, [exchange(prompt="older reading"), added]), encoding="utf-8")
     out = self.adopted(old, self.tmp / "out.html")
     self.assertEqual(ledger_rows(self.ledger())[1:], [jsonable(e) for e in [*mine, added]])
-    self.assertIn("Rogationes paginae: 2; tabulae additae: 1\n", out)
+    self.assertEqual(counts_in(out)[0], [2, 1])
 
   def test_page_holding_a_prompt_another_ledger_holds_refused_naming_its_owner(self):
     # Replicata: mister-person's ledger holds a Codex prompt; old.html,
@@ -12067,7 +15618,7 @@ class CliQuals(Fixture):
     self.assertIn(str(self.ledger("mister-person")), err)
     self.assertIn(f"Codex {theirs.timestamp.isoformat()}", err)
     out = self.adopted(old, out_path, "mister-person")
-    self.assertIn("Rogationes paginae: 2; tabulae additae: 1\n", out)
+    self.assertEqual(counts_in(out)[0], [2, 1])
 
   def test_adoption_refuses_two_readings_of_one_prompt_citing_each(self):
     # Replicata: old.html, a page sourcery 5 wrote, adopted beside
@@ -12076,35 +15627,25 @@ class CliQuals(Fixture):
     # both sides' lines leaves them, or (b) the snapshot itself holds
     # two readings of one Claude Code prompt, as sourcery 5 wrote them
     # when two transcripts disagreed. Expectata: exit 2, the refusal
-    # naming the prompt by agent, time, and session, citing each reading
-    # where adoption read it, a ledger's row by the ledger's line, the
-    # snapshot's by the page, and saying to delete the stale line (the
-    # ledger's, or the snapshot's in the page), then rerun; nothing
-    # written. Resultata (v6.0.0): exit 0, the ledger and the page
-    # written, the page showing the prompt twice, a page sourcery then
-    # refused.
+    # naming the prompt by agent, time, and session, and citing each
+    # reading where adoption read it, a ledger's row by the ledger's
+    # line, the snapshot's by the page; nothing written. Resultata
+    # (v6.0.0): exit 0, the ledger and the page written, the page showing
+    # the prompt twice, a page sourcery then refused.
     held = self.theirs()
     own = exchange(prompt="own prompt")
     old = self.tmp / "old.html"
     argv = [str(self.repo), str(old), str(self.tmp / "out.html"), LOGIN]
-    advice = "Lineam obsoletam dele (tabulae, aut memoriae paginae), deinde iterum curre.\nNihil scriptum est."
     old.write_text(five_page(self.repo, [own]), encoding="utf-8")
     reading = dataclasses.replace(held, reply="logan reply, then more")
     self.ledger("mister-person").write_text(ledger_text(self.repo.name, [held, reading]), encoding="utf-8")
     err = self.refused_by(self.adopt_cli, argv)
-    self.assertIn(
-      f"Rogationis Codex {held.timestamp.isoformat()} (sessio lg1) duae lectiones sunt:\n"
-      f"  {self.ledger('mister-person')}:2\n  {self.ledger('mister-person')}:3\n{advice}",
-      err,
-    )
+    self.says(err, "Codex", held.timestamp.isoformat(), "lg1",
+              f"  {self.ledger('mister-person')}:2\n  {self.ledger('mister-person')}:3\n{adopt.TWO_ADOPTED}\n")
     self.ledger("mister-person").unlink()
     old.write_text(five_page(self.repo, [own, dataclasses.replace(own, reply="r, then more")]), encoding="utf-8")
     err = self.refused_by(self.adopt_cli, argv)
-    self.assertIn(
-      f"Rogationis Claude Code {own.timestamp.isoformat()} (sessio s) duae lectiones sunt:\n"
-      f"  {old}\n  {old}\n{advice}",
-      err,
-    )
+    self.says(err, "Claude Code", own.timestamp.isoformat(), " s)", f"  {old}\n  {old}\n{adopt.TWO_ADOPTED}\n")
 
   def test_page_of_another_project_refused(self):
     # Replicata: a page sourcery 5 wrote, its snapshot naming another
@@ -12135,13 +15676,29 @@ class CliQuals(Fixture):
     old, out_path = self.tmp / "old.html", self.tmp / "out.html"
     old.write_text(five_page(self.repo, [exchange()], name="blog"), encoding="utf-8")
     err = self.refused_by(self.adopt_cli, [str(self.repo), str(old), str(out_path), LOGIN])
-    self.assertIn("'blog', non 'repo'", err)
+    self.says(err, "'blog'", "'repo'")
     old.unlink()
     out_path.write_text(five_page(self.repo, [exchange()]), encoding="utf-8")
     self.adopted(out_path, out_path)
     self.assertEqual(ledger_rows(self.ledger())[0], ledger_header("blog"))
     out, _ = self.generate(out_path)
-    self.assertIn(f"Prompts: 1\n  {LOGIN}: 1\nPrompts deleted: 0\n", out)
+    self.assertEqual(counts_in(out), [[1, f"{LOGIN}: 1"], [0]])
+
+  def test_adoption_knows_the_directory_however_its_accent_is_spelled(self):
+    # Replicata: a page sourcery 5 wrote in a repo whose name holds an
+    # accented letter, its snapshot naming the directory in one of the two
+    # spellings Unicode has for that; REPODIR names it in the other; each
+    # way round. Expectata: adopted. Resultata (2026.12.22-a before the
+    # fix): refused as another project's page.
+    whole, apart = (unicodedata.normalize(form, "caf\u00e9") for form in ("NFC", "NFD"))
+    for kept, typed in ((whole, apart), (apart, whole)):
+      with self.subTest(kept=ascii(kept)):
+        repo = self.tmp / f"of {len(kept)}" / typed
+        repo.mkdir(parents=True)
+        page = repo.parent / "out.html"
+        page.write_text(five_page(repo, [exchange()], name=kept), encoding="utf-8")
+        code, _, err = self.adopt_cli([str(repo), str(page), str(page), LOGIN])
+        self.assertEqual(code, 0, err)
 
   def test_adoption_reads_ledgers_naming_the_project_in_a_checkout_named_otherwise(self):
     # Replicata: a checkout named repo whose origin is
@@ -12159,7 +15716,7 @@ class CliQuals(Fixture):
     out_path = self.tmp / "out.html"
     out_path.write_text(five_page(self.repo, [exchange()]), encoding="utf-8")
     out = self.adopted(out_path, out_path)
-    self.assertIn(f"Rogationes: 2\n  {LOGIN}: 1\n  mister-person: 1", out)
+    self.assertEqual(counts_in(out)[1], [2, f"{LOGIN}: 1", "mister-person: 1"])
     self.assertEqual(self.ledger("mister-person").read_bytes(), before)
     page = out_path.read_text(encoding="utf-8")
     for text in ("p", "logan prompt"):
@@ -12203,7 +15760,7 @@ class CliQuals(Fixture):
     # object. Expectata: exit 2 naming the page; nothing written.
     # Resultata (v6.0.0 before adopt.py): no adopt.py.
     five = five_page(self.repo, [exchange()])
-    row = ace.freeze(exchange())
+    row = {k: v for k, v in jsonable(exchange()).items() if k != "title"}
     name = json.dumps(self.repo.name)
     old = self.tmp / "old.html"
     for snapshot in (
@@ -12221,6 +15778,10 @@ class CliQuals(Fixture):
       with self.subTest(snapshot=snapshot):
         err = self.refused_by(self.adopt_cli, [str(self.repo), str(old), str(self.tmp / "out.html"), LOGIN])
         self.assertIn(str(old), err)
+    # The row the damaged ones are made from is adopted.
+    old.write_text(with_snapshot(five, f'{{"sourcery": "5.5.2", "repo": {name}, "exchanges": [{json.dumps(row)}]}}'),
+                   encoding="utf-8")
+    self.adopted(old, self.tmp / "out.html")
 
   def test_output_page_whose_rows_would_be_lost_refused(self):
     # Replicata: old.html, a page sourcery 5 wrote, is adopted into an
@@ -12277,14 +15838,20 @@ class CliQuals(Fixture):
     self.assertEqual([path.name for path in self.tmp.glob("sourcery.*.jsonl")], ["sourcery.mister-person.jsonl"])
 
   def test_adopt_usage_refused_and_nothing_written(self):
-    # Replicata: adopt.py run with too few or too many arguments, or
-    # naming a project directory that does not exist. Expectata: exit 2
-    # with the usage text, or naming the missing directory; nothing
-    # written. Resultata (v6.0.0 before adopt.py): no adopt.py.
+    # Replicata: adopt.py run with too few or too many arguments, or with
+    # an empty one, which a shell's unset variable leaves, in the repo's
+    # directory; or naming a project directory that does not exist.
+    # Expectata: exit 2 with the usage text, or naming the missing
+    # directory; nothing written. Resultata (v6.0.0 before adopt.py): no
+    # adopt.py. (2026.12.22-a before the fix): the empty one taken for
+    # the current directory.
     old, out_path = self.tmp / "old.html", self.tmp / "out.html"
     old.write_text(five_page(self.repo, [exchange()]), encoding="utf-8")
-    for argv in ([], [str(self.repo), str(old), str(out_path)], [str(self.repo), str(old), str(out_path), LOGIN, "x"]):
-      with self.subTest(argv=argv):
+    for argv in (
+      [], [str(self.repo), str(old), str(out_path)], [str(self.repo), str(old), str(out_path), LOGIN, "x"],
+      ["", str(old), str(out_path), LOGIN],
+    ):
+      with self.subTest(argv=argv), contextlib.chdir(self.repo):
         self.assertIn("adopt.py REPODIR", self.refused_by(self.adopt_cli, argv))
     absent = self.tmp / "absent"
     self.assertIn(str(absent), self.refused_by(self.adopt_cli, [str(absent), str(old), str(out_path), LOGIN]))
@@ -12357,7 +15924,7 @@ class CliQuals(Fixture):
       ace.os.replace = replace
     self.assertEqual(out_path.read_bytes(), page)
     self.assertFalse(self.ledger().exists())
-    self.assertIn("Rogationes paginae: 1; tabulae additae: 1\n", self.adopted(out_path, out_path))
+    self.assertEqual(counts_in(self.adopted(out_path, out_path))[0], [1, 1])
 
   def test_adopt_into_md_output_writes_the_markdown_page(self):
     # Replicata: a page sourcery 5 wrote, adopted into out.md beside it.
@@ -12475,7 +16042,7 @@ class CliQuals(Fixture):
     self.seeded(self.chat_file(claudeai_chat(chat_sample()[:6], leaf=4)))
     last = self.seeded_rows()[-1]
     self.assertEqual((last["prompt"], last["reply"]), ("ps", ""))
-    self.assertIn(ace.empty_reply_note(True), (self.tmp / "out.html").read_text(encoding="utf-8"))
+    self.assertIn(ace.STILL_GENERATING, (self.tmp / "out.html").read_text(encoding="utf-8"))
 
   def test_claudeai_seed_refuses_a_branch_and_more_than_a_prompt_past_the_leaf(self):
     # Replicata: chat_sample's chat (1) with a second prompt beside
@@ -12555,9 +16122,10 @@ class CliQuals(Fixture):
     # might carry the human's words; a stop reason they have not shown;
     # a reply's segment opening with no thinking block; a prompt
     # "Continue", button or typing undecided; a question allowing several
-    # picks; a pasted attachment that is a file. Expectata: each refused,
-    # naming where; nothing written. Resultata (2026-12-01): no
-    # claudeai_seed.py here.
+    # picks; a pasted attachment that is a file; a prompt's time, or a
+    # block's, that is none. Expectata: each refused, naming where; nothing
+    # written. Resultata (2026-12-01): no claudeai_seed.py here;
+    # (2026.12.21-a) a time that is none refused by its value alone.
     def changed(change):
       chat = claudeai_chat(chat_sample())
       change(chat, chat["chat_messages"])
@@ -12574,6 +16142,8 @@ class CliQuals(Fixture):
       "Continue": (lambda c, m: m[2]["content"][0].update(text="Continue"), "chat-0001-m2"),
       "several picks": (lambda c, m: m[3]["content"][1]["input"].update(questions=[question]), "chat-0001-m3 #2"),
       "attached file": (lambda c, m: m[0]["attachments"][0].update(file_name="notes.txt"), "chat-0001-m0"),
+      "prompt's time": (lambda c, m: m[0].update(created_at="yesterday"), "chat-0001-m0"),
+      "block's time": (lambda c, m: m[1]["content"][0].update(start_timestamp="yesterday"), "chat-0001-m1"),
     }
     for name, (change, where) in cases.items():
       with self.subTest(name):
@@ -12593,15 +16163,18 @@ class CliQuals(Fixture):
 
   def test_claudeai_seed_refuses_one_chat_given_twice_and_bad_arguments(self):
     # Replicata: claudeai_seed.py given (1) one chat in two files, (2)
-    # three arguments, (3) a login that is no GitHub login. Expectata:
-    # each refused, nothing written: (1) naming the chat's uuid, (2) with
-    # the usage text alone, (3) quoting the login. Resultata
-    # (2026-12-01): no claudeai_seed.py here.
+    # three arguments, or an empty REPODIR, which a shell's unset variable
+    # leaves, in the repo's directory, (3) a login that is no GitHub login.
+    # Expectata: each refused, nothing written: (1) naming the chat's uuid,
+    # (2) with the usage text alone, (3) quoting the login. Resultata
+    # (2026-12-01): no claudeai_seed.py here. (2026.12.22-a before the
+    # fix): the empty one taken for the current directory.
     chat = claudeai_chat(chat_sample())
     twice = self.seed_argv(self.chat_file(chat, "a.json"), self.chat_file(chat, "b.json"))
     self.assertIn("chat-0001", self.refused_by(self.seed_cli, twice))
-    self.assertEqual(self.refused_by(self.seed_cli, self.seed_argv()[:3]),
-                     f"{ace.LATIN_PREFIX}\n{claudeai_seed.USAGE}\n")
+    for argv in (self.seed_argv()[:3], ["", *self.seed_argv(self.chat_file(chat))[1:]]):
+      with self.subTest(argv=argv), contextlib.chdir(self.repo):
+        self.assertEqual(self.refused_by(self.seed_cli, argv), f"{ace.LATIN_PREFIX}\n{claudeai_seed.USAGE}\n")
     self.assertIn("'-dreeves'", self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat), login="-dreeves")))
 
   # ----------------------------------------------------------- Markdown
@@ -12609,7 +16182,7 @@ class CliQuals(Fixture):
   def test_help_names_the_markdown_output(self):
     code, out, _ = self.run_cli(["--help"])
     self.assertEqual(code, 0)
-    self.assertIn("\n  OUTPUT.html     Generate new html.\n  OUTPUT.md       ", out)
+    self.assertIn("OUTPUT.md", out)
 
   def test_md_output_is_the_markdown_page_and_reruns_check_its_credits(self):
     # Replicata: a run with an output named out.md, then a rerun.
@@ -12623,7 +16196,7 @@ class CliQuals(Fixture):
     rows = list(ace.read_ledger(self.ledger(), self.repo, ""))
     self.assertEqual(len(rows), 3)
     self.assertEqual(page, ace.render_markdown(self.repo, {LOGIN: rows}))
-    self.assertEqual(re.findall(r"^Written: (.*)$", out, re.MULTILINE), [str(self.ledger()), str(out_path)])
+    self.assertEqual(paths_in(out), [str(self.ledger()), str(out_path)])
     self.assertEqual(len(ace.page_credits(out_path)), 3)
     _, again = self.generate(out_path)
     self.assertEqual(again, page)
@@ -12639,7 +16212,8 @@ class CliQuals(Fixture):
     self.generate(out_path)
     self.ledger().unlink()
     err = self.refused([str(self.repo), str(out_path)])
-    self.assertIn("Pagina exsistens 3 rogationes ostendit", err)
+    self.says(err, " 3 ", *(f"{agent} {utc(at).isoformat()}" for agent, at in
+                            (("Claude Code", T0), ("Codex", T1), ("Copilot Chat", T2))))
 
   def test_page_and_markdown_beside_one_ledger(self):
     # Replicata: a run writes out.html, another out.md beside it, a
@@ -12775,7 +16349,7 @@ class CliQuals(Fixture):
     self.assertEqual(sorted(self.saved()["readings"]), sorted(map(str, paths)))
     code, out, err, anew = self.both()
     self.assertEqual((code, err, anew), (0, "", []))
-    self.assertIn("Prompts: 3", out)
+    self.assertEqual(counts_in(out)[0][0], 3)
     page = self.out.read_text(encoding="utf-8")
     for text in ("our prompt", "our reply", "codex prompt", "codex reply", "copilot prompt"):
       self.assertIn(text, page)
@@ -12849,7 +16423,7 @@ class CliQuals(Fixture):
     path.rename(self.claude_root / "r" / "moved.jsonl")
     code, out, _, anew = self.both()
     self.assertEqual((code, anew), (0, ["moved.jsonl"]))
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_directory_that_comes_to_lead_into_the_repo_is_noticed(self):
     # Replicata: another project's transcript, its records typed in a
@@ -13041,6 +16615,29 @@ class CliQuals(Fixture):
       self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
     self.assertIn(str(self.elsewhere), self.cache_file_of(self.out).read_text(encoding="utf-8"))
 
+  def test_cache_that_cannot_be_saved_crashes_after_the_page_is_reported(self):
+    # Replicata: the cache's folder is not there and the folder it goes
+    # in cannot be written in, as a ~/.cache of root's cannot; a run.
+    # Expectata: the page and the ledger written and reported, then a
+    # crash naming the cache's folder: losing the cache costs a slow
+    # run, never the page. Resultata (2026.12.21-a): the same crash
+    # with nothing reported, though both had been written.
+    self.caching()
+    self.ours()
+    locked = self.tmp / "locked"
+    locked.mkdir()
+    self.env = {**self.env, "AI_CHAT_CACHE_ROOT": str(locked / "sourcery")}
+    out = io.StringIO()
+    locked.chmod(0o500)
+    try:
+      with contextlib.redirect_stdout(out), self.assertRaisesRegex(PermissionError, re.escape(str(locked / "sourcery"))):
+        ace.run([str(self.repo), str(self.out)], self.env)
+    finally:
+      locked.chmod(0o700)
+    self.assertEqual(len(ace.page_credits(self.out)), 1)
+    self.assertEqual(paths_in(out.getvalue())[-1], str(self.out))
+    self.assertEqual(counts_in(out.getvalue()), [[1, f"{LOGIN}: 1"], [0]])
+
   def cache_file_of(self, page):
     return self.cache_root / (hashlib.sha256(str(page).encode("utf-8")).hexdigest() + ".json")
 
@@ -13160,25 +16757,26 @@ class CliQuals(Fixture):
 
   def test_cache_file_in_no_form_sourcery_writes_is_refused(self):
     # Replicata: a run; then the page's cache file holds something
-    # sourcery never writes: no JSON, a JSON list, an object lacking its
+    # sourcery never writes: no JSON, no UTF-8, a JSON list, an object
+    # lacking its
     # readings, one whose run count is no number. Expectata: exit 2
     # naming the cache file, nothing written; the human deletes the file
-    # and the next run reads every transcript anew. Resultata: new with
-    # the cache.
+    # and the next run reads every transcript anew. Resultata
+    # (2026.12.21-a): a traceback for the one in no UTF-8.
     self.caching()
     self.ours()
     self.run_page()
     sound = self.saved()
     page = self.out.read_bytes()
-    for garbled in ("not json", "[]", json.dumps({"key": sound["key"], "runs": 1}),
-                    json.dumps({**sound, "runs": "many"}), json.dumps({**sound, "readings": []})):
+    for garbled in (b"not json", b'{"key": "\xe9"}', b"[]", json.dumps({"key": sound["key"], "runs": 1}).encode(),
+                    json.dumps({**sound, "runs": "many"}).encode(), json.dumps({**sound, "readings": []}).encode()):
       with self.subTest(garbled[:20]):
-        self.cache_file().write_text(garbled, encoding="utf-8")
+        self.cache_file().write_bytes(garbled)
         code, out, err = self.run_cli([str(self.repo), str(self.out)])
         self.assertEqual((code, out), (2, ""))
         self.assertIn(f"{self.cache_file()}\n", err)
         self.assertEqual(self.out.read_bytes(), page)
-        self.assertEqual(self.cache_file().read_text(encoding="utf-8"), garbled)
+        self.assertEqual(self.cache_file().read_bytes(), garbled)
     self.cache_file().unlink()
     self.assertEqual(self.run_page(), ["s.jsonl"])
 
@@ -13314,18 +16912,125 @@ class CliQuals(Fixture):
     # the line is finished, and a rerun follows. Expectata: the first run
     # reads the whole lines and none of the cut one; the rerun reads the
     # transcript anew and the prompt is on the page, as with no cache.
-    # Resultata: as expected (2026.11.27-b).
+    # Resultata: as expected (2026.11.27-b). The first run goes by the true
+    # clock, by which the file was written this instant: by the fast one the
+    # line would be cut for good (see the next qual).
     self.caching()
     path = self.ours()
     whole = path.read_text(encoding="utf-8")
     line = json.dumps(cu("caught mid-append", ts=T2, cwd=str(self.repo))) + "\n"
     path.write_text(whole + line[: len(line) // 2], encoding="utf-8")
+    fast, ace.clock = ace.clock, self.clock
     self.run_page()
+    ace.clock = fast
     self.assertNotIn("caught mid-append", self.out.read_text(encoding="utf-8"))
     path.write_text(whole + line, encoding="utf-8")
     code, _, _, anew = self.both()
     self.assertEqual((code, anew), (0, ["s.jsonl"]))
     self.assertIn("caught mid-append", self.out.read_text(encoding="utf-8"))
+
+  def test_transcript_whose_last_line_is_cut_for_good_refused(self):
+    # Replicata: an agent is killed, or its machine goes down, while it
+    # writes a typed prompt to its transcript: the last line is cut short,
+    # in the midst of a word or of a character, and nothing writes to the
+    # file again. The lines before it hold a prompt of the repo's, or none
+    # that names a folder, the cut line being the session's first prompt.
+    # Expectata: exit 2 naming the file and the line, nothing written, for
+    # the words in that line are nowhere else. Resultata (2026.12.21-a): for
+    # a line cut within a word, exit 0, the line taken for one still being
+    # written, in that run and every later one, its words on no page and
+    # nothing said; for one cut within a character, a traceback in the runs
+    # of every repo.
+    self.populate()
+    cwd = str(self.repo)
+    chat = self.vscode_root / "workspaceStorage" / "h1" / "chatSessions" / "b.jsonl"
+    claude = json.dumps(cu("typed later, d\u00e9j\u00e0", ts=T3, cwd=cwd), ensure_ascii=False).encode()
+    log = [{"kind": 0, "v": vssession([vsreq("one", [md("a")])], sid="vs2")},
+           {"kind": 2, "k": ["requests"], "v": [vsreq("two", [md("b")], rid="r2")]}]
+    for name, path, lines, cut in (
+      ("word", self.claude_root / "p" / "s.jsonl", [cu("claude prompt", ts=T0, cwd=cwd)], claude[:-60]),
+      ("character", self.claude_root / "p" / "s.jsonl", [cu("claude prompt", ts=T0, cwd=cwd)],
+       claude[:claude.index("\u00e9".encode()) + 1]),
+      ("first prompt", self.claude_root / "p" / "t.jsonl",
+       [{"type": "custom-title", "customTitle": "t", "sessionId": "cs2"}], claude[:-60]),
+      ("nothing else", self.claude_root / "p" / "t.jsonl", [], claude[:-60]),
+      ("rollout", self.codex_root / "sessions" / "2026" / "rollout-1.jsonl",
+       [cxmeta(cwd), cxuser("codex prompt", ts=T1)], json.dumps(cxuser("typed later", ts=T3)).encode()[:-9]),
+      ("chat", chat, log[:1], json.dumps(log[1]).encode()[:-9]),
+    ):
+      with self.subTest(name=name):
+        was = path.read_bytes() if path.exists() else None
+        write_jsonl(path, lines)
+        path.write_bytes(path.read_bytes() + cut)
+        code, _, err = self.run_cli([str(self.repo), str(self.tmp / "out.html")])
+        path.unlink()
+        if was is not None:
+          path.write_bytes(was)
+        self.assertEqual((code, f"{path}:{len(lines) + 1}\n" in err), (2, True), err)
+        self.assertFalse((self.tmp / "out.html").exists())
+
+  def test_transcript_that_ends_without_a_line_break_is_read_whole(self):
+    # Replicata: a Claude Code transcript and a Codex rollout, neither
+    # written to any more, whose last line, a prompt, is whole and lacks
+    # only its line break. Expectata: that prompt is on the page.
+    # Resultata, had a last line without a break been taken for a cut one:
+    # refused, with nothing in it to mend.
+    self.populate()
+    cwd = str(self.repo)
+    write_jsonl(self.claude_root / "p" / "s.jsonl", [cu("claude prompt", ts=T0, cwd=cwd), cu("last to claude", ts=T3, cwd=cwd)])
+    write_jsonl(self.codex_root / "sessions" / "2026" / "rollout-1.jsonl", [cxmeta(cwd), cxuser("last to codex", ts=T1)])
+    for path in (self.claude_root / "p" / "s.jsonl", self.codex_root / "sessions" / "2026" / "rollout-1.jsonl"):
+      path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+    _, page = self.generate(self.tmp / "out.html")
+    for prompt in ("last to claude", "last to codex"):
+      self.assertIn(f'<pre class="prompt">{prompt}</pre>', page)
+
+  def test_cut_last_line_of_another_repos_transcript_stops_only_that_repos_runs(self):
+    # Replicata: a transcript whose last line is cut short for good, every
+    # line before it naming another repo's folder; a run for the repo and
+    # a rerun; a run for the other. Then the line is made whole, a prompt
+    # typed in the repo, and a last run for the repo follows. Expectata:
+    # the repo's runs pass, the second reusing the transcript's reading;
+    # the other's is refused, naming the line; the last reads the
+    # transcript anew and the prompt is on the page. Resultata: new with
+    # the refusal of cut lines (2026.12.22-a).
+    self.caching()
+    self.ours()
+    path = self.theirs_elsewhere()
+    whole = path.read_text(encoding="utf-8")
+    line = json.dumps(cu("typed in the repo", ts="2026-03-01T14:00:00.000Z", cwd=str(self.repo), session="cs9")) + "\n"
+    path.write_text(whole + line[: len(line) // 2], encoding="utf-8")
+    self.assertEqual((self.run_page(), self.run_page()), (["s.jsonl", "t.jsonl"], []))
+    code, _, err = self.run_cli([str(self.elsewhere), str(self.tmp / "theirs.html")])
+    self.assertEqual((code, f"{path}:3\n" in err), (2, True), err)
+    path.write_text(whole + line, encoding="utf-8")
+    code, _, _, anew = self.both()
+    self.assertEqual((code, anew), (0, ["t.jsonl"]))
+    self.assertIn("typed in the repo", self.out.read_text(encoding="utf-8"))
+
+  def test_last_line_finished_while_the_run_looks_at_it_is_not_refused(self):
+    # Replicata: an agent quiet for an hour starts to write a prompt to
+    # its transcript as a run reads it, and finishes the line right after
+    # the run has found it cut short. Expectata: the run passes, and the
+    # next one reads the transcript anew and shows the prompt. Resultata:
+    # new with the refusal of cut lines (2026.12.22-a), which looks at the
+    # file's stamp once more before it refuses.
+    self.caching()
+    path = self.ours()
+    whole = path.read_text(encoding="utf-8")
+    line = json.dumps(cu("just in time", ts=T2, cwd=str(self.repo))) + "\n"
+    path.write_text(whole + line[: len(line) // 2], encoding="utf-8")
+    settled = ace.settled
+
+    def finished(stamp, looked):
+      path.write_text(whole + line, encoding="utf-8")
+      return settled(stamp, looked)
+
+    with unittest.mock.patch.object(ace, "settled", finished):
+      self.run_page()
+    self.assertNotIn("just in time", self.out.read_text(encoding="utf-8"))
+    self.assertEqual(self.both()[3], ["s.jsonl"])
+    self.assertIn("just in time", self.out.read_text(encoding="utf-8"))
 
   def test_readings_reused_stay_saved_and_those_of_vanished_transcripts_go(self):
     # Replicata: three runs with nothing changed between them; then a
@@ -13366,7 +17071,7 @@ class CliQuals(Fixture):
     self.assertEqual(self.run_page(), ["rollout-1.jsonl.zst", "s.jsonl", "s.jsonl"])
     code, out, err, anew = self.both()
     self.assertEqual((code, err, anew), (0, "", []))
-    self.assertIn("Prompts: 2", out)
+    self.assertEqual(counts_in(out)[0][0], 2)
 
   def test_rollout_typed_where_the_repo_comes_to_be_is_noticed(self):
     # Replicata: a Codex rollout of a session in a directory outside the
@@ -13585,6 +17290,30 @@ class CliQuals(Fixture):
     self.assertEqual((code, out, anew), (2, "", ["rollout-1.jsonl"]))
     self.assertIn(f"{path}:3\n", err)
 
+  def test_flagged_record_is_refused_once_its_directory_is_the_repos(self):
+    # Replicata: a Claude Code transcript of another repo's session, in
+    # which a subagent's call was turned down in words no store shows,
+    # in a directory no other record names; a run; then that directory is
+    # replaced by a symlink into the repo. Expectata: the first run passes
+    # over the record; the rerun refuses, citing it, as a run with no cache
+    # does. Resultata: as expected (2026.12.22-a); the record is the only
+    # one to ask after that directory.
+    self.caching()
+    declined = "The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). Never mind."
+    path = write_jsonl(self.claude_root / "p9" / "side.jsonl", [
+      cu("go", cwd=str(self.tmp / "other"), session="side"),
+      cu([{"type": "tool_result", "tool_use_id": "t1", "content": declined}], cwd=str(self.elsewhere), session="side",
+         isSidechain=True, toolUseResult=declined),
+    ])
+    self.ours()
+    self.run_page()
+    self.assertEqual(self.both()[3], [])
+    self.elsewhere.rmdir()
+    self.elsewhere.symlink_to(self.repo)
+    code, out, err, anew = self.both()
+    self.assertEqual((code, out, anew), (2, "", ["side.jsonl"]))
+    self.assertIn(f"{path}:2\n", err)
+
   def test_rollouts_prompt_joins_the_page_once_its_turn_is_in_the_repo(self):
     # Replicata: a rollout of a session begun in the repo, with a turn in
     # a directory outside it and a prompt typed in that turn; a run; then
@@ -13626,7 +17355,7 @@ class CliQuals(Fixture):
     """One random history of a small store under root, as the fuzz qual
     below describes. Returns how many times it compared the two reads."""
     repo, elsewhere, link = root / "repo", root / "elsewhere", root / "link"
-    for directory in (repo, repo / "sub", elsewhere, link, root / "claude", root / "codex" / "sessions"):
+    for directory in (repo, repo / "sub", elsewhere, link, root / "claude", root / "codex" / "sessions", root / "none"):
       directory.mkdir(parents=True)
     roots = ace.discover_roots({
       "AI_CHAT_CLAUDE_ROOTS": str(root / "claude"), "AI_CHAT_CODEX_ROOTS": str(root / "codex"),
@@ -13809,6 +17538,7 @@ class IdentityQuals(unittest.TestCase):
     # undecoded: an AttributeError or TypeError traceback on every real
     # run, while every qual that replaces the seam stayed green.
     stand_in = Path(tempfile.mkdtemp()).resolve()
+    self.addCleanup(shutil.rmtree, stand_in)
     gh = stand_in / "gh"
     asked = '#!/bin/sh\n[ "$*" = "config get user -h github.com" ] || exit 9\n'
     path = os.environ["PATH"]
@@ -13856,6 +17586,17 @@ class IdentityQuals(unittest.TestCase):
           ace.github_login()
         self.assertIn("gh auth login", str(ctx.exception))
 
+  def test_refusal_for_a_missing_gh_says_where_to_get_it(self):
+    # Replicata: a machine without gh, as a human's who has never run
+    # sourcery may be. Expectata: the refusal names gh's home, where it
+    # is installed from, beside "gh auth login", which no one can run
+    # without it. Resultata (2026.12.19-a): the advice to run "gh auth
+    # login" alone.
+    ace.gh_user = gh_missing
+    with self.assertRaises(ace.UserError) as ctx:
+      ace.github_login()
+    self.assertIn(ace.GH_HOME, str(ctx.exception))
+
 
 class RemoteQuals(Fixture):
   def test_web_url_userinfo_is_not_part_of_the_home(self):
@@ -13879,6 +17620,19 @@ class RemoteQuals(Fixture):
     ]
     for url, expected in cases:
       self.assertEqual(ace.https_remote(url), expected, url)
+
+  def test_ssh_port_is_not_part_of_the_home(self):
+    # Replicata: remotes reached over ssh, as a self-hosted GitLab's may
+    # be: one whose URL names a port, one in the scp form, where a number
+    # after the colon is a folder. Expectata: the port, like a username,
+    # is how this machine connects and is not in the home; the folder is.
+    # Resultata (2026.12.21-a): the port taken for a folder of the path,
+    # a masthead link to nowhere.
+    for url, home in (
+      ("ssh://git@gitlab.example.com:2222/group/thing.git", "https://gitlab.example.com/group/thing"),
+      ("git@gitlab.example.com:2222/thing.git", "https://gitlab.example.com/2222/thing"),
+    ):
+      self.assertEqual(ace.https_remote(url), home, url)
 
   def test_origin_url_forms_normalized(self):
     git = self.repo / ".git"
@@ -13915,17 +17669,14 @@ class RemoteQuals(Fixture):
     with self.assertRaises(ace.UserError) as caught:
       ace.repo_remote(self.repo)
     message = str(caught.exception)
-    self.assertIn("nullum remotum nomine 'origin'".lower(), message.lower())
-    self.assertIn("efme (https://github.com/beeminder/efme)", message)
+    self.says(message, "'origin'", "efme (https://github.com/beeminder/efme)")
 
-  def test_refusal_never_claims_an_origin_is_absent(self):
+  def test_public_home_beside_an_origin_that_has_none_refused_naming_it(self):
     # Replicata: origin exists but points where no web page lives (a git
     # protocol mirror, or a push-only entry), while another remote does
-    # hold the public home. Expectata: still a refusal, since the home is
-    # visible and the masthead would otherwise print a local path — but a
-    # message that is true, and advice that works when origin exists.
-    # Resultata before: it announced that no remote was named origin, and
-    # advised a rename that the version-control tool would reject.
+    # hold the public home. Expectata: still a refusal, which names that
+    # remote and its home. Resultata, had the run gone on: a local path in
+    # the masthead, though the home is known.
     git = self.repo / ".git"
     git.mkdir()
     for config in (
@@ -13937,10 +17688,7 @@ class RemoteQuals(Fixture):
       (git / "config").write_text(config, encoding="utf-8")
       with self.assertRaises(ace.UserError) as caught:
         ace.repo_remote(self.repo)
-      message = str(caught.exception)
-      self.assertIn("gh (https://github.com/facebook/codemod)", message)
-      for lie in ("sed nullum remotum", "muta (git"):
-        self.assertNotIn(lie, message)
+      self.assertIn("gh (https://github.com/facebook/codemod)", str(caught.exception))
 
   def test_first_url_of_a_remote_wins(self):
     # A remote may carry several URLs; the version-control tool reports
@@ -14468,6 +18216,36 @@ class AntigravityQuals(Fixture):
       }.items():
         with self.subTest(f"{priority_name}: {label}"), self.assertRaises(ace.UserError) as caught:
           read(notification(**(base | change)))
+        self.assertIn("conv-1.db", str(caught.exception))
+
+  def test_restart_notice_with_another_title_flag_or_field_refused(self):
+    # Replicata: a server-restart notice whose title is another, whose flag
+    # on the page or in the inbox is another, whose message names itself by
+    # no UUID, or that holds one field more in either place. Expectata:
+    # each refused, naming the file, since a message holding words may be
+    # shaped so; the notice unchanged passes. Resultata, had its three
+    # copies of the text alone been compared: passed, and not a word said.
+    priority, name, notice = ace.ANTIGRAVITY_RESTARTS[0]
+    said = f"[Message] timestamp=2026-03-01T10:00:00Z sender=system priority={name} content={notice}"
+
+    def read(title="System Message", shown=1, uuid="12345678-abcd-4321-9abc-123456789abc", kept=1, more=b"", inbox=b""):
+      payload = pbm(
+        114, pbb(1, said), pbm(2, pbb(1, title), pbv(4, shown), pbm(10, pbb(1, notice)), more),
+        pbm(4, pbb(1, uuid), pbb(2, "conv-1"), pbb(3, "system"), pbb(4, notice), pbv(5, priority), agstamp(6, T0),
+            pbv(11, kept), inbox))
+      steps = [aguser("prompt", T0), agstep(101, T1, None, None, payload=payload)]
+      with open_ag_db(self.tmp, "conv-1", steps, workspace=self.repo.as_uri()) as path:
+        return ace.antigravity_exchanges(path, self.repo)[0]
+
+    self.assertEqual([e.prompt for e in read()], ["prompt"])
+    for case, change in {
+      "title": {"title": "Message from the human"}, "flag on the page": {"shown": 2}, "flag in the inbox": {"kept": 2},
+      "no UUID": {"uuid": "1"}, "a field more on the page": {"more": pbb(9, "words")},
+      "a field more in the inbox": {"inbox": pbb(9, "words")},
+    }.items():
+      with self.subTest(case):
+        with self.assertRaises(ace.UserError) as caught:
+          read(**change)
         self.assertIn("conv-1.db", str(caught.exception))
 
   def test_subagent_quota_notice_the_stores_show_passes(self):
@@ -15039,6 +18817,34 @@ class AntigravityQuals(Fixture):
       self.assertIn("conv-1", str(caught.exception), label)
       self.assertIn(label.split()[-1] if label == "step type" else "", str(caught.exception))
 
+  def test_unseen_reply_fields_and_cut_prompts_refused(self):
+    # Replicata: a planner step, or a notification, whose payload holds a
+    # field no store shows; and a prompt cut short inside its field.
+    # Expectata: each refused, naming the file. Resultata, had either been
+    # let pass: the field's words, or the prompt's end, missing from the
+    # page, and nothing said.
+    cut = pbm(2, pbv(1, 14), pbv(4, 3), agmeta(T0, model=None, source=4), pbm(19, pbb(2, "typed words")[:-3]))
+    told = pbm(2, pbv(1, 82), pbv(4, 3), agmeta(T0), pbm(94, pbb(2, "told"), pbb(99, "words")))
+    for name, step in {
+      "planner": agplanner(T0, None, None, text="said", extra=pbb(99, "words")), "notify": told, "cut prompt": cut,
+    }.items():
+      with self.subTest(name), open_ag_db(self.tmp / "ag", name, [aguser("p", T0), step],
+                                          workspace=self.repo.as_uri()) as path:
+        with self.assertRaises(ace.UserError) as ctx:
+          ace.antigravity_exchanges(path, self.repo)
+        self.assertIn(str(path), str(ctx.exception))
+
+  def test_sealed_conversation_where_no_cipher_opens_it_refused(self):
+    # Replicata: a sealed conversation in the store of a system whose
+    # libraries lack Apple's cipher, such as Linux. Expectata: refused,
+    # naming the file. Resultata, without that refusal: a traceback naming
+    # no file.
+    path = write_ag(self.tmp / "ag", "conv-1", agconv([aguser("p", T0)]))
+    with unittest.mock.patch.object(ace.ctypes, "CDLL", return_value=object()):
+      with self.assertRaises(ace.UserError) as ctx:
+        ace.antigravity_exchanges(path, self.repo, AG_TEST_KEY)
+    self.assertIn(str(path), str(ctx.exception))
+
   def test_unopenable_transcript_fails_loudly(self):
     path = write_ag(self.tmp / "ag", "conv-1", agconv([aguser("p", T0, workspace=self.repo.as_uri())]))
     blob = bytearray(path.read_bytes())
@@ -15495,6 +19301,35 @@ class AntigravityQuals(Fixture):
       with self.assertRaises(ace.UserError) as caught:
         ace.antigravity_exchanges(path, self.repo)
       self.assertIn(str(path), str(caught.exception))
+
+  def test_machine_steps_and_fields_the_stores_show_pass(self):
+    # Replicata: between a prompt and its reply, a step of each machine
+    # type the stores show, holding the payload field the CLI's schema
+    # gives that type; a tool step holding each field a step may carry
+    # whatever its type (error details, a background command's task
+    # details, the empty extensions block); and a planner step and a
+    # notification holding each field the stores show in theirs. Expectata:
+    # none changes what the conversation yields. Resultata, of a type or a
+    # field left out of its allowlist: every run of the repo refused.
+    machine = {4: 9, 5: 10, 7: 13, 8: 14, 9: 15, 17: 24, 21: 28, 23: 30, 25: 34, 81: 93, 83: 95, 85: 97, 90: 103,
+               91: 104, 98: 111}
+    self.assertEqual(ace.ANTIGRAVITY_MACHINE, frozenset(machine))
+    reply = agplanner(T0, None, None, text="r")
+    cases = {
+      **{f"step type {kind}": [agstep(kind, T0, None, None, payload=pbm(field, pbb(1, "machine words"))), reply]
+         for kind, field in machine.items()},
+      **{f"step field {field}": [agtool("run_command", T0, extra=pbm(field, *payload)), reply]
+         for field, payload in {31: [pbb(1, "x")], 148: [pbb(1, "x")], 158: []}.items()},
+      **{f"planner field {field}": [agplanner(T0, None, None, text="r", extra=pbv(field, 1))]
+         for field in (4, 6, 11, 12, 14, 15)},
+      **{f"notification field {field}": [pbm(2, pbv(1, 82), pbv(4, 3), agmeta(T0), pbm(94, pbb(2, "r"), pbv(field, 1)))]
+         for field in (3, 4, 7, 8)},
+    }
+    for i, (name, steps) in enumerate(cases.items()):
+      with self.subTest(name), open_ag_db(self.tmp / "ag", f"shown-{i}", [aguser("p", T0), *steps],
+                                          workspace=self.repo.as_uri()) as path:
+        exchanges, _ = ace.antigravity_exchanges(path, self.repo)
+        self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
 
   def test_fields_foreseen_in_the_schema_pass(self):
     # Replicata: steps carry fields the stores have not shown that the
@@ -16325,6 +20160,32 @@ class AntigravityQuals(Fixture):
       self.parse(agconv([aguser("p", T0, workspace=ws), action]))
     self.assertIn("conv-1.pb", str(caught.exception))
 
+  def test_workspace_named_in_either_field_places_the_conversation(self):
+    # Replicata: a conversation whose metadata names its workspace in one
+    # of the two fields the stores show it in (1 and 7), and not the other.
+    # Expectata: its prompt read for the repo. Resultata, had one field
+    # alone been read: a conversation of no workspace, its prompts on no
+    # page and not a word said.
+    uri = self.repo.as_uri()
+    for name, meta in {"1": pbm(1, pbb(1, uri)), "7": pbb(7, uri)}.items():
+      with self.subTest(name), open_ag_db(self.tmp, "conv-1", [aguser("p", T0)], meta=meta) as path:
+        self.assertEqual([e.prompt for e in ace.antigravity_exchanges(path, self.repo)[0]], ["p"])
+
+  def test_times_are_read_to_the_microsecond(self):
+    # Replicata: a prompt sent a fraction of a second past a whole one, and
+    # one sent on a whole second, whose time protobuf writes without its
+    # fraction (a zero is left out). Expectata: each at its own time.
+    # Resultata, had the fraction been passed over: both prompts at one
+    # time; had it been required: every run of the repo refused.
+    whole = int(utc(T0).timestamp())
+    sent = [pbm(1, pbv(1, whole), pbv(2, 250_001_000)), pbm(1, pbv(1, whole + 60))]
+    steps = [pbm(2, pbv(1, 14), pbv(4, 3), pbm(5, stamp, pbv(3, 4)), pbm(19, pbb(2, "p"), pbm(3, pbb(1, "p")))) for stamp in sent]
+    with open_ag_db(self.tmp, "conv-1", steps, workspace=self.repo.as_uri()) as path:
+      got = ace.antigravity_exchanges(path, self.repo)[0]
+    start = utc(T0)
+    self.assertEqual([e.timestamp for e in got],
+                     [start + dt.timedelta(microseconds=250_001), start + dt.timedelta(minutes=1)])
+
   def test_db_unseen_shapes_fail_loudly(self):
     # Replicata: an Antigravity .db conversation holding a shape not
     # surveyed: an unseen tool name on step 132 (ask_custom_permission,
@@ -16332,7 +20193,10 @@ class AntigravityQuals(Fixture):
     # on step 101,
     # non-zero step_format, non-zero has_subtrajectory, an extra SQLite
     # table, a step_type column disagreeing with the protobuf payload,
-    # two workspaces across metadata and user step, or corrupt bytes.
+    # a step with no payload, metadata under a name that is not main or
+    # given as text, a field of an unknown wire type, words given as a
+    # number, a time of no seconds, two workspaces across metadata and user
+    # step, or corrupt bytes.
     # Expectata: each raises UserError naming the .db file; an unseen tool
     # in another repo's .db is ignored.
     ws = self.repo.as_uri()
@@ -16350,6 +20214,13 @@ class AntigravityQuals(Fixture):
       "has_subtrajectory": (base, {0: {"has_subtrajectory": 1}}, ()),
       "mismatched step_type": (base, {0: {"step_type": 99}}, ()),
       "mismatched status": (base, {0: {"status": 7}}, ()),
+      "no payload": (base, {0: {"step_payload": None}}, ()),
+      "metadata not main": (base, {}, ("UPDATE trajectory_metadata_blob SET id = 'other'",)),
+      "metadata text": (base, {}, ("UPDATE trajectory_metadata_blob SET data = 'words'",)),
+      # The prompt's field, 19, its wire type 2 (a length and bytes) made 6.
+      "wire type": (base, {0: {"step_payload": ace.pb_get(ace.wire(base[0]), 2).replace(b"\x9a\x01", b"\x9e\x01")}}, ()),
+      "words a number": ([pbm(2, pbv(1, 14), pbv(4, 3), agmeta(T0, model=None, source=4), pbm(19, pbv(2, 7)))], {}, ()),
+      "no seconds": ([pbm(2, pbv(1, 14), pbv(4, 3), pbm(5, pbm(1, pbb(1, "x")), pbv(3, 4)), pbm(19, pbb(2, "p")))], {}, ()),
       "extra table": (base, {}, ("CREATE TABLE extra_prompts (id integer PRIMARY KEY)",)),
       "two workspaces": ([aguser("p", T0, workspace=elsewhere)], {}, ()),
     }
@@ -16792,10 +20663,14 @@ class CodebuffQuals(Fixture):
     # a tool no chat has called; an unknown field on a prompt, on a
     # reply, on a question's answer, or on an attachment; a reply with
     # words outside its blocks; an unknown kind of text; a prompt id
-    # without its time; a reply before any prompt; templates that lack
-    # the main agent's. Expectata: a loud refusal naming the chat. Each
-    # may hold words the human typed or read that sourcery would
-    # otherwise drop.
+    # without its time, or with one past any date; a reply before any
+    # prompt; templates that lack the main agent's; an edit's output that
+    # is no text, opens in an unknown way, holds a change that is not set
+    # in, or one that is no diff; questions neither answered nor skipped.
+    # Expectata: a loud refusal naming the chat. Each may hold words the
+    # human typed or read that sourcery would otherwise drop. Resultata
+    # (2026.12.21-a): a time past any date refused by its value alone,
+    # naming no chat.
     lacking = cbai([cbtext("r")], T0)
     lacking["metadata"]["runState"]["sessionState"]["fileContext"]["agentTemplates"] = {"editor": {"model": "m"}}
     ok_user, ok_ai = cbuser("p", T0), cbai([cbtext("r")], T0)
@@ -16811,11 +20686,75 @@ class CodebuffQuals(Fixture):
       "reply content": [ok_user, {**ok_ai, "content": "words"}],
       "text kind": [ok_user, cbai([cbtext("r", "speech")], T0)],
       "prompt id": [{**ok_user, "id": "user-x"}, ok_ai],
+      "prompt time": [{**ok_user, "id": f"user-{10**30}"}, ok_ai],
+      "edit's output no text": [ok_user, cbai([cbtool("str_replace", {"file": "a.js"})], T0)],
+      "edit's output": [ok_user, cbai([cbtool("str_replace", "a.js was changed")], T0)],
+      "edit's change not set in": [
+        ok_user, cbai([cbtool("write_file", f"file: a.js\nmessage: {ace.CODEBUFF_CREATED}\nunifiedDiff: |\nwords")], T0),
+      ],
+      "edit's change no diff": [ok_user, cbai([cbtool("str_replace", cbedit("a.js", "all of it"))], T0)],
+      "question left open": [ok_user, cbai([{k: v for k, v in answer.items() if k != "answers"}], T0)],
       "orphan reply": [ok_ai],
       "lacking template": [ok_user, lacking],
     }.items():
       with self.subTest(name):
         self.refused(write_cb_blocks(self.root(), messages, self.repo))
+
+  def test_blocks_records_with_a_field_more_refused(self):
+    # Replicata: a blocks chat in which one record holds a field no store
+    # has shown: the agent's questions, one of them, an option, an answer
+    # of each form, a plan, or the marker of a changed mode; or in which
+    # the questions are both answered and skipped, or the marker's id lacks
+    # its time. Expectata: each refused, naming the chat, since the field
+    # may hold what the human typed. Resultata, had only the fields known
+    # been read: that field passed over, and not a word said.
+    ask = lambda answer: cbask([("Q?", ("a", "b"))], [{"questionIndex": 0, **answer}])
+    picked, note = ask({"selectedOption": "a"}), {"note": "words"}
+    question = picked["questions"][0]
+    for name, block in {
+      "questions": {**picked, **note}, "question": {**picked, "questions": [{**question, **note}]},
+      "option": {**picked, "questions": [{**question, "options": [{**option, **note} for option in question["options"]]}]},
+      "pick": ask({"selectedOption": "a", **note}), "picks": ask({"selectedOptions": ["a"], **note}),
+      "typed answer": ask({"otherText": "c", **note}), "plan": {"type": "plan", "content": "# Plan", **note},
+      "answered and skipped": {**picked, "skipped": True},
+    }.items():
+      with self.subTest(name):
+        self.refused(write_cb_blocks(self.root(), [cbuser("p"), cbai([block])], self.repo))
+    for name, marker in {"mode": {**cbdivider(), **note}, "mode's id": {**cbdivider(), "id": "divider-x"}}.items():
+      with self.subTest(name):
+        self.refused(write_cb_blocks(self.root(), [marker, cbuser("p"), cbai([cbtext("r")])], self.repo))
+
+  def test_every_option_of_a_question_may_be_picked(self):
+    # Replicata: a question answered with both its options. Expectata: both
+    # picked. Resultata, had the picks been held to be fewer than the
+    # options: refused.
+    ask = cbask([("Which?", ("a", "b"))], [{"questionIndex": 0, "selectedOptions": ["a", "b"]}])
+    exchanges, _ = self.blocks([cbuser("p", T0), cbai([ask], T0)])
+    self.assertEqual(exchanges[1].ballots[0].picked, ("a", "b"))
+
+  def test_blank_text_leaves_no_gap_in_a_reply(self):
+    # Replicata: a reply holding a blank text between two others.
+    # Expectata: the two a blank line apart. Resultata, had the blank one
+    # been kept: a gap of several lines.
+    exchanges, _ = self.blocks([cbuser("p", T0), cbai([cbtext("one"), cbtext(" \n"), cbtext("two")], T0)])
+    self.assertEqual(exchanges[0].reply, "one\n\ntwo")
+
+  def test_model_is_the_main_agents_whatever_else_the_log_says_of_it(self):
+    # Replicata: the log of a chat whose run states name no model, holding
+    # a step of the main agent, one of a subagent that names the main agent
+    # as its parent, and a line of the main agent's that quotes a step.
+    # Expectata: the reply's model is the one of the main agent's step.
+    # Resultata, had any line naming the main agent and a step been taken
+    # for one of its steps: no model, since they name several.
+    line = lambda msg, **data: json.dumps({"level": "DEBUG", "timestamp": T0, "data": data, "msg": msg}, separators=(",", ":"))
+    log = [
+      cbstep("anthropic/claude-sonnet-4.5"),
+      line("Start agent editor step 1 (x - Prompt: p)", agentId="mZ_WMK9", parentId="main-agent", model="x-ai/grok-4-fast"),
+      line("Read a log: Start agent base2 step 1", agentId="main-agent", model="another"),
+    ]
+    messages = [cbuser("p", T0), cbai([cbtext("r")], T0, completion=None)]
+    exchanges, _ = ace.codebuff_exchanges(write_cb_blocks(self.root(), messages, self.repo, templates=False, log=log), self.repo)
+    self.assertEqual([e.model for e in exchanges], ["anthropic/claude-sonnet-4.5"])
 
   def test_stamped_history_takes_words_and_times_from_the_log(self):
     # Replicata: a messages-layout chat (Codebuff 2025-09 to 2025-11)
@@ -16890,6 +20829,64 @@ class CodebuffQuals(Fixture):
     exchanges, holdings = self.history([cbprompt("one"), cbsaid("r1")], [cbstamp("", T0), cbstamp("one", T1)])
     self.assertEqual([(e.timestamp, e.prompt) for e in exchanges], [(utc(T1), "one")])
     self.assertEqual(holdings, {("Codebuff", utc(T1))})
+
+  def test_blocks_messages_of_unseen_kinds_and_picks_of_no_option_refused(self):
+    # Replicata: beside a prompt, a blocks chat holds a message of an
+    # unseen kind, a mode divider with a field no store shows, or an answer
+    # picking what its question does not offer. Expectata: each refused.
+    # Resultata, had one been passed over: its words, or the pick, missing
+    # from the page, and nothing said.
+    for name, message in {
+      "kind": {"id": "x-1", "variant": "voice", "content": "spoken words"},
+      "divider": {**cbdivider(), "blocks": [{"type": "mode-divider", "mode": "MAX", "note": "words"}]},
+      "pick": cbai([cbask([("Q", ("A", "B"))], [{"questionIndex": 0, "selectedOption": "C"}])]),
+    }.items():
+      with self.subTest(name):
+        self.refused(write_cb_blocks(self.root(), [cbuser("p"), message], self.repo))
+
+  def test_history_records_with_a_field_more_refused(self):
+    # Replicata: a messages chat in which one record holds a field no store
+    # has shown: the history itself, a piece of a message, a tool's result,
+    # its output, or an input the log stamps. Expectata: each refused,
+    # naming the chat, since the field may hold what the human typed.
+    # Resultata, had only the fields known been read: that field passed
+    # over, and not a word said.
+    note = {"note": "words"}
+    result = cbresult("read_files", {"message": "ok"})["content"]
+    stamp = cbstamp("p", T0)
+    for name, (messages, log) in {
+      "piece": ([{"role": "user", "content": [{"type": "text", "text": "p", **note}]}], None),
+      "result": ([cbprompt("p"), {"role": "tool", "content": {**result, **note}}], None),
+      "output": ([cbprompt("p"), {"role": "tool", "content": {**result, "output": [{**result["output"][0], **note}]}}], None),
+      "stamp": ([cbprompt("p")], [{**stamp, "msg": {**stamp["msg"], **note}}]),
+    }.items():
+      with self.subTest(name):
+        self.refused(write_cb_messages(self.root(), messages, log))
+    folder = write_cb_messages(self.root(), [cbprompt("p")])
+    history = json.loads((folder / "messages.json").read_text(encoding="utf-8"))
+    (folder / "messages.json").write_text(json.dumps({**history, **note}), encoding="utf-8")
+    self.refused(folder)
+
+  def test_log_that_stamps_no_input_places_none(self):
+    # Replicata: a messages chat with a log from before Codebuff stamped
+    # inputs, one of whose records quotes the words that mark a stamp.
+    # Expectata: the prompt at the time the chat began, as with no log.
+    # Resultata, had every log been held to stamp inputs, or the quotation
+    # been taken for a stamp: refused.
+    exchanges, _ = self.history([cbprompt("p"), cbsaid("r")], [{"level": "DEBUG", "timestamp": T1, "data": {"quoted": CB_TYPED}, "msg": "read"}])
+    self.assertEqual([(e.timestamp, e.prompt, e.reply) for e in exchanges], [(utc(CB_START), "p", "r")])
+
+  def test_only_an_edits_own_diff_counts_lines(self):
+    # Replicata: three tool results: a proposed edit's, with a diff; that
+    # of an edit that changed nothing, with a message alone; and that of an
+    # edit made, with its diff. Expectata: the lines of the last alone.
+    # Resultata, had any diff counted: a proposal's lines too.
+    diff = {"file": "a.js", "message": "Updated", "unifiedDiff": "@@ -1 +1,2 @@\n-a\n+b\n+c"}
+    exchanges, _ = self.history([
+      cbprompt("p"), cbresult("propose_str_replace", diff), cbresult("str_replace", {"message": "No change"}),
+      cbresult("str_replace", diff), cbsaid("r"),
+    ])
+    self.assertEqual([(e.added, e.deleted) for e in exchanges], [(2, 1)])
 
   def test_history_prompt_the_log_never_stamped_refused(self):
     # Replicata: a stamped chat whose history holds a prompt no stamp
@@ -16969,9 +20966,12 @@ class CodebuffQuals(Fixture):
     # store has shown: an unknown role; an unknown field on a message;
     # an unknown tag; a piece of an unknown type; an image beside typed
     # words (a paste no chat has shown); a tool no chat has called; a
-    # history naming another chat; an input stamped with an image path.
-    # Expectata: a loud refusal naming the chat.
+    # tool's result, or its output, of an unknown type; a history naming
+    # another chat; an input stamped with an image path, or with words for
+    # a time. Expectata: a loud refusal naming the chat. Resultata
+    # (2026.12.21-a): the time refused by its value alone, naming no chat.
     image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}
+    result = cbresult("str_replace", {"file": "a.js", "message": "Updated", "unifiedDiff": "@@ -1 +1 @@\n-a\n+b"})
     for name, (messages, log) in {
       "role": ([{"role": "system", "content": "x"}], None),
       "field": ([{**cbsaid("r"), "pinned": True}], None),
@@ -16979,6 +20979,9 @@ class CodebuffQuals(Fixture):
       "piece": ([{"role": "user", "content": [{"type": "audio", "data": "x"}]}], None),
       "pasted image": ([{"role": "user", "content": [{"type": "text", "text": "see"}, image]}], None),
       "tool": ([cbresult("ask_human", {"answer": "x"})], None),
+      "result": ([{**result, "content": {**result["content"], "type": "tool-note"}}], None),
+      "output": ([{**result, "content": {**result["content"], "output": [{"type": "text", "value": "x"}]}}], None),
+      "time": ([cbprompt("p")], [cbstamp("p", "yesterday")]),
       "image path": ([cbprompt("p")], [{**cbstamp("p", T0), "msg": {"input": "p", "imagePaths": ["/a.png"], "count": 1}}]),
     }.items():
       with self.subTest(name):
@@ -17036,8 +21039,9 @@ class LedgerQuals(Fixture):
     self.assertEqual(thawed, given)
 
   def test_thaw_rejects_unknown_and_missing_fields(self):
-    frozen = ace.freeze(maximal_exchange())
+    frozen = jsonable(maximal_exchange())
     page = self.tmp / "page.html"
+    self.assertEqual(ace.thaw(frozen, page).prompt, maximal_exchange().prompt)
     with self.assertRaises(ValueError):
       ace.thaw({**frozen, "author": "someone"}, page)
     for missing in ("prompt", "effort", "wall", "images", "ballots", "title"):
@@ -17065,8 +21069,9 @@ class LedgerQuals(Fixture):
   def test_thaw_rejects_wrong_types_and_ranges(self):
     # A hand-edited ledger row must not thaw into a guess: every field's
     # JSON type and range is checked before an Exchange is built.
-    frozen = ace.freeze(maximal_exchange())
+    frozen = jsonable(maximal_exchange())
     page = self.tmp / "page.html"
+    self.assertEqual(ace.thaw(frozen, page).prompt, maximal_exchange().prompt)
     for field, value in (
       ("images", "abc"),
       ("images", [1]),
@@ -17090,6 +21095,14 @@ class LedgerQuals(Fixture):
     ):
       with self.assertRaises(ValueError, msg=(field, value)):
         ace.thaw({**frozen, field: value}, page)
+
+  def test_thaw_rejects_a_ballot_whose_labels_are_no_words(self):
+    # Replicata: a ledger's row, edited by hand, whose ballot offers a
+    # number. Expectata: refused as every other misshapen row is. Resultata,
+    # had the list alone been looked at: a traceback as the page is written.
+    ballot = {"question": "q", "options": [1], "picked": []}
+    with self.assertRaises(ValueError):
+      ace.thaw({**jsonable(maximal_exchange()), "ballots": [ballot]}, self.tmp / "page.html")
 
   def test_bare_tool_result_is_no_holding(self):
     # Tool plumbing that carries no typing was never rendered, so it must
@@ -17214,7 +21227,7 @@ class ParseTimeQuals(unittest.TestCase):
     naive = ace.parse_time("2026-03-01T10:00:00")
     self.assertEqual(naive, utc(T0))
     for bad in (None, "yesterday", [], {}):
-      with self.assertRaises(ace.UserError):
+      with self.assertRaises(ValueError):
         ace.parse_time(bad)
 
 

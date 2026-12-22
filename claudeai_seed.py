@@ -138,7 +138,7 @@ ASK_PREFIX = "Your questions have been answered: "
 ASK_PREVIEW = " selected preview:\n"
 ASK_SUFFIX = ". You can now continue with these answers in mind."
 
-# TODO: The usage text: claudeai_seed.py takes the project directory, the
+# The usage text: claudeai_seed.py takes the project directory, the
 # output page (the ledger is kept beside it), the GitHub login of the
 # human who typed the chats' prompts, and one or more chat files, each a
 # claude.ai chat as its web app fetches it (see this file's docstring).
@@ -149,17 +149,6 @@ USAGE = (
   "LOGIN        nomen GitHub hominis qui rogationes colloquiorum scripsit\n"
   "CHAT.json    colloquium claude.ai, qualem applicatio interretialis petit"
 )
-
-
-def seeded_login(text: str) -> str:
-  """The login text names, lowercased, as sourcery lowercases the login gh
-  reports; anything that is no GitHub login is refused."""
-  if not sourcery.GITHUB_LOGIN.fullmatch(text):
-    # Says the login given is no GitHub login (letters, digits,
-    # and single hyphens, 1 to 39 characters, no hyphen at either end),
-    # quoting it, then the usage text.
-    raise UserError(f"{LATIN_PREFIX}\n" f"Nomen GitHub invalidum: {text!r}\n\n{USAGE}")
-  return text.lower()
 
 
 def unread_chat(path: Path, where: str, shape: object) -> UserError:
@@ -185,10 +174,6 @@ def need(ok: bool, path: Path, where: str, shape: object) -> None:
 
 def keys_ok(obj: dict, required: set[str], optional: set[str] = set()) -> bool:
   return required <= set(obj) <= required | optional
-
-
-def at(value: str) -> dt.datetime:
-  return sourcery.parse_time(value)
 
 
 def thread(chat: dict, path: Path) -> list[dict]:
@@ -272,8 +257,15 @@ def chat_exchanges(path: Path) -> list[Exchange]:
     need(m.get("sender") in MESSAGE_KEYS, path, str(m.get("uuid")), {"sender": m.get("sender")})
     need(keys_ok(m, MESSAGE_KEYS[m["sender"]]), path, str(m.get("uuid")), sorted(m))
   messages = thread(chat, path)
-  need(messages != [] and messages[0]["sender"] == "human", path, "chat_messages", [m["sender"] for m in messages[:1]])
+  need(messages[0]["sender"] == "human", path, "chat_messages", [m["sender"] for m in messages[:1]])
   turns: list[Turn] = []
+
+  def at(value: str) -> dt.datetime:
+    try:
+      return sourcery.parse_time(value)
+    except ValueError as exc:
+      raise unread_chat(path, where, value) from exc
+
   for m in messages:
     where = m["uuid"]
     need(m["truncated"] is False and m["sync_sources"] == [] and m["text"] == "", path, where, {k: m[k] for k in ("truncated", "sync_sources", "text")})
@@ -323,7 +315,7 @@ def chat_exchanges(path: Path) -> list[Exchange]:
       if segment_start is None:
         need(b["type"] == "thinking", path, spot, {"type": b["type"]})
         segment_start = at(b["start_timestamp"])
-      match b["type"]:
+      match b["type"]:  # Python 3.14
         case "thinking":
           last_thought = at(b["stop_timestamp"])
         case "text":
@@ -376,18 +368,18 @@ def chat_exchanges(path: Path) -> list[Exchange]:
   return rows
 
 
-def run(argv: Sequence[str] | None = None) -> int:
-  args = list(sys.argv[1:] if argv is None else argv)
+def run(args: Sequence[str]) -> int:
   try:
-    if len(args) < 4:
+    if len(args) < 4 or "" in args:
       # The usage text (see USAGE), shown when claudeai_seed.py is
-      # given fewer than four arguments.
+      # given fewer than four arguments, or one is empty.
       raise UserError(f"{LATIN_PREFIX}\n{USAGE}")
     repo = sourcery.canonical_repo(Path(args[0]).expanduser())
     remote = sourcery.repo_remote(repo)
     project = sourcery.project_name(repo, remote)
     output = Path(args[1]).expanduser()
-    login = seeded_login(args[2])
+    sourcery.output_target(output)
+    login = sourcery.named_login(args[2], USAGE)
     seeded: list[Exchange] = []
     for chat in args[3:]:
       rows = chat_exchanges(Path(chat).expanduser())
@@ -445,12 +437,7 @@ def run(argv: Sequence[str] | None = None) -> int:
       {**citations, **{row: str(row.source) for row in seeded}},
       "Lineam obsoletam tabulae dele, deinde iterum curre.",
     )
-    # The page is rendered before anything is written, so a refusal found
-    # while rendering it writes nothing.
-    rendered = sourcery.renderer(output)(repo, ledgers, remote)
-    ledger = sourcery.ledger_path(output, login)
-    sourcery.write_output(ledger, sourcery.ledger_text(project, ledgers[login]))
-    sourcery.write_output(output, rendered)
+    ledger = sourcery.write_ledger_and_page(repo, remote, project, output, login, ledgers)
     # TODO: Reports success: each path written (the ledger, then the
     # page); the human the chats' prompts are credited to, by display
     # name and login, so a wrong login shows at once; how many prompts
@@ -470,9 +457,5 @@ def run(argv: Sequence[str] | None = None) -> int:
     return 2
 
 
-def main() -> int:
-  return run()
-
-
 if __name__ == "__main__":
-  raise SystemExit(main())
+  raise SystemExit(run(sys.argv[1:]))
