@@ -112,7 +112,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.22-a"
+VERSION = "2026.12.23-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -494,11 +494,10 @@ def parse_time(value: Any) -> dt.datetime:
       normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
       try:
         parsed = dt.datetime.fromisoformat(normalized)
-      except ValueError as exc:
-        # Says a timestamp is not valid ISO-8601.
+        return (parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed).astimezone(UTC)
+      except (OverflowError, ValueError) as exc:
+        # Says an ISO-8601 timestamp is invalid.
         raise ValueError(f"tempus ISO-8601 invalidum: {value!r}") from exc
-      parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
-      return parsed.astimezone(UTC)
     case _:
       # Says a timestamp is in an unrecognized form.
       raise ValueError(f"forma temporis ignota: {type(value).__name__}")
@@ -777,35 +776,61 @@ CLAUDE_COMMANDS = (
   ),
 )
 
+# What Claude Code answers when a skill that only Claude may run is typed as
+# a command. The command's record has the name, and not the words typed after
+# it, so sourcery refuses the answer: as a command's output (the 2.1.332
+# binary), or as a user row of its own (the cli.js of 2.1.50 and 2.1.100).
+CLAUDE_NOT_FOR_USERS = "This skill can only be invoked by Claude, not directly by users."
 # A command that Claude Code answers itself (/model, /config, ...) records
 # its captured output, or the error it failed with, machine text, as a
-# pseudo-user record.
-CLAUDE_LOCAL_OUTPUT = re.compile(r"<(local-command-std(?:out|err))>.*</\1>\s*", re.DOTALL)
+# pseudo-user record. After the output of a skill that runs as an agent of
+# its own, in the background, stands its launch: the agent's id, the skill's
+# name and the command again, which the command's own record holds whole, in
+# JSON with every "<" escaped (the 2.1.332 binary; no store shows one).
+CLAUDE_LOCAL_OUTPUT = re.compile(
+  rf"<(local-command-std(?:out|err))>(?!{re.escape(CLAUDE_NOT_FOR_USERS)}).*</\1>\s*"
+  r"(?:<forked-skill-launch>[^<]*</forked-skill-launch>\s*)?",
+  re.DOTALL,
+)
 # Or it records both as system records of the kind local_command: the
 # command as typed, bare or in the wrapper above, and then its output.
 CLAUDE_COMMAND_OPENS = ("/", "<command-name>")
 CLAUDE_OUTPUT_OPENS = ("<local-command-stdout>", "<local-command-stderr>")
-# How the output opens of a skill that only Claude may run, typed as a
-# command: its record has the name, and not the words typed after it (the
-# 2.1.332 binary).
-CLAUDE_NOT_FOR_USERS = "<local-command-stdout>This skill can only be invoked by Claude, not directly by users."
-# How a user row, or a text piece of one, opens that is no prompt as typed,
-# and that claude_prompt refuses, no store showing one: a command's wrapper
-# in neither form above; what the human typed in the terminal app after an
-# exclamation mark, a command for the shell (<bash-input>), and what that
-# command printed (<bash-stdout>, <bash-stderr>), by the cli.js of Claude
-# Code 2.0.0 and the VS Code panel's code (webview/index.js, 2.1.355); and
-# the sentence the terminal app writes in place of words typed after a slash
-# and a space, which it drops (the 2.1.332 binary). A prompt typed with such
-# an opening is refused too, since nothing in the row tells the two apart.
-CLAUDE_UNREAD_OPENS = ("<command-message>", "<command-name>", "<bash-", "Commands are in the form `/command [args]`")
+# How a user row, or a text piece of one, opens that Claude Code writes
+# itself and that claude_prompt refuses, no store showing one. By its tag: a
+# command's wrapper in neither form above; what the human typed in the
+# terminal app after an exclamation mark, a command for the shell
+# (<bash-input>), and what that command printed (<bash-stdout>,
+# <bash-stderr>), by the cli.js of Claude Code 2.0.0 and the VS Code panel's
+# code (webview/index.js, 2.1.355); a prompt typed after an ampersand and the
+# answer to it, and the notice of an agent that ended (2.0.76); that of a
+# task that ended, on a row that names no origin (2.0.76 and 2.1.50); and
+# another agent's message (2.1.50 and 2.1.100). By its sentence: in place of
+# words typed after a slash and a space (also in the 2.1.332 binary), of a
+# slash command it does not know (2.1.100 keeps the words typed after it in a
+# notice of its own), or of one only Claude may run; and after a prompt that
+# a hook stopped, which drops no typed words (the cli.js of 2.0.76, 2.1.50
+# and 2.1.100). A row that names a promptSource, or a queued prompt, is not
+# held to this: once the machines' are set aside by their origin
+# (claude_origin_is_machine), it is a prompt as sent, which may open so. In
+# the stores every prompt sent names one (2,681 of them, 2026-12-23), and
+# none of the 164 rows does that Claude Code wrote for a command, its output
+# or an interrupt. 2.0.76, 2.1.50 and 2.1.100 write no promptSource, so a
+# prompt of theirs that opens so is refused too.
+CLAUDE_UNREAD_OPENS = (
+  "<command-message>", "<command-name>", "<bash-", "<background-task-", "<agent-notification>", "<task-notification>",
+  "<teammate-message ", "Commands are in the form `/command [args]`", "Unknown skill: ", "Unknown slash command: ",
+  "Operation stopped by hook", CLAUDE_NOT_FOR_USERS,
+  "This slash command can only be invoked by Claude, not directly by users.",
+)
 
 # Record flags that mark machine-generated pseudo-messages: subagent traffic,
 # meta records, compaction summaries, and transcript-only continuation notes.
 CLAUDE_SKIP_FLAGS = ("isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly")
 
 # The marker Claude Code records in the user role for an interrupt, dropped
-# only when it is the entire prompt.
+# only when it is the entire prompt and its row names no promptSource. A
+# queued prompt that is the marker and nothing else is dropped with it.
 CLAUDE_CANNED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 
 # How Claude Code records a model picked in the menu of its VS Code panel, or
@@ -872,26 +897,29 @@ CLAUDE_RECORDS = frozenset({
 
 # The kinds ("subtype") of system record the stores show that hold no words
 # a person typed: the marks of a compaction, API errors, a switch to another
-# model after a refusal, and, in a cloud session's transcript, the session's
-# move. Two more kinds pass by their words: informational, Claude Code's
-# notices (see CLAUDE_TYPED_NOTICE), and local_command, a slash command or
-# its output (see CLAUDE_COMMAND_OPENS and CLAUDE_NOT_FOR_USERS). A record
-# of any other kind is refused like a record of an unseen type.
+# model after a refusal, the hooks run as a turn ends (in the desktop app's
+# sessions; one may repeat the condition typed after /goal, whose own record
+# is read), and, in a cloud session's transcript, the session's move. Two
+# more kinds pass by their words: informational, Claude Code's notices (see
+# CLAUDE_TYPED_NOTICE), and local_command, a slash command or its output
+# (see CLAUDE_COMMAND_OPENS and CLAUDE_LOCAL_OUTPUT). A record of any other
+# kind is refused like a record of an unseen type, and so is one of none:
+# Claude Code 1.0.60 writes its system records so, and one form of them holds
+# a prompt that a hook blocked.
 CLAUDE_SYSTEM_KINDS = frozenset({
-  "compact_boundary", "api_error", "model_refusal_fallback", "upgrade_relay_marker",
+  "compact_boundary", "api_error", "model_refusal_fallback", "stop_hook_summary", "upgrade_relay_marker",
 })
 # The kinds no store has shown that the Claude Code 2.1.332 binary can write,
 # admitted ahead of the stores (2026-12-22) because its code shows every
 # field to hold numbers, ids, paths, fixed words, model names, a model's
-# summary, a hook's command and output, or words whose own record is read or
-# knowingly passed over: a scheduled task's prompt, and the condition typed
-# after /goal, which a hook repeats. Left out, since they hold words no
-# other record does: voice_call_talk (what a person said in a voice call)
-# and file_snapshot (a plan's file, which a person may have edited).
+# summary, or a scheduled task's prompt, whose own record is read or
+# knowingly passed over. Left out, since they hold words no other record
+# does: voice_call_talk (what a person said in a voice call) and
+# file_snapshot (a plan's file, which a person may have edited).
 CLAUDE_FORESEEN_SYSTEM_KINDS = frozenset({
   "agents_killed", "away_summary", "bridge_status", "cloud_session_status", "memory_saved",
   "model_consent_fallback", "model_fallback", "model_refusal_no_fallback", "permission_retry",
-  "rewind_stand_in", "scheduled_task_fire", "stop_hook_summary", "turn_duration",
+  "rewind_stand_in", "scheduled_task_fire", "turn_duration",
 })
 # The notices (system records of the kind informational) in which that
 # binary's code repeats words typed that no other record holds, or says that
@@ -911,10 +939,10 @@ CLAUDE_TYPED_NOTICE = re.compile(
   r"|\AClaude ended this conversation\.|\ADidn't run a queued '!' command: "
 )
 # The levels of a notice that is none of those, whatever its words. That
-# binary writes each of those at the level warning (so do the cli.js of
-# 2.0.76, 2.1.50 and 2.1.100, which have fewer), and at one of these what a
-# command says as it runs, which may open with its name too, as what
-# /doctor, /steward and /ship say does.
+# binary writes each of those that reaches a transcript at the level warning
+# (so do the cli.js of 2.0.76, 2.1.50 and 2.1.100, which have fewer), and at
+# one of these what a command says as it runs, which may open with a
+# command's name too, as what /doctor, /steward and /ship say does.
 CLAUDE_HARMLESS_LEVELS = ("notice", "suggestion")
 
 # The shape of a call-started record, which Claude Code 2.1.351 began
@@ -1109,10 +1137,11 @@ CLAUDE_PLAN_APPROVED = (
 )
 # The fixed texts that stand for the result of a call that Claude Code cut
 # off or never ran, nothing typed in them (webview/index.js and the binaries
-# of 2.1.332 and 2.1.355; the stores show the first, for a question). A text
-# of 2.1.355 that opens "[From the app, not the user: a chat message closed
-# these questions" is left out, since it goes on to give what the human had
-# chosen so far.
+# of 2.1.332 and 2.1.355; the stores show the first, for a question, and the
+# eighth, for a Bash call whose subagent was stopped while it ran, in a row
+# that calls it rejected). A text of 2.1.355 that opens "[From the app, not
+# the user: a chat message closed these questions" is left out, since it
+# goes on to give what the human had chosen so far.
 CLAUDE_CUT_CALLS = frozenset({
   "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. "
   "Check whether it took effect before relying on it or running it again.]",
@@ -1319,7 +1348,7 @@ def claude_denial_text(result: str, path: Path, line_number: int) -> str:
       # with no quotes, so any there are the human's.
       quoted = re.fullmatch(r' "(.*)"\s*', typed, re.DOTALL)
       return quoted[1] if quoted else typed.strip()
-  if CLAUDE_UNTYPED_END.search(result):
+  if CLAUDE_UNTYPED_END.search(result) or result in CLAUDE_CUT_CALLS:
     return ""
   # Says a tool denial is in an unrecognized form and to add it
   # deliberately to CLAUDE_TYPED_MARKERS or CLAUDE_UNTYPED_TAILS.
@@ -1399,6 +1428,14 @@ CLAUDE_UNANSWERED = (
 )
 
 
+# What stands after '"QUESTION"="' in the text of AskUserQuestion's result
+# that the model reads, when the question has an answer there: anything but
+# the end of an empty one, which the next question or the text's last
+# sentence follows. The cli.js of 2.0.76, 2.1.50 and 2.1.100 writes an empty
+# answer too; the 2.1.332 binary leaves it out.
+CLAUDE_TOLD = r'(?!"(?:, "|\. You can now continue ))'
+
+
 def claude_wordless(field: str, value: Any, answers: Mapping[str, Any]) -> bool:
   """Whether what stands beside AskUserQuestion's `answers` holds no word
   the human typed (by the 2.1.332 binary's code; no store shows any): how
@@ -1435,16 +1472,21 @@ def claude_recovered(record: Mapping[str, Any], path: Path, line_number: int) ->
     case {"questions": list() as questions, "answers": dict() as answers, **others} if (
       all(claude_wordless(field, value, answers) for field, value in others.items())
       and all(text in [question.get("question") for question in questions if isinstance(question, dict)] for text in answers)
+      and not any(
+        re.search(re.escape(f'"{question.get("question")}"="') + CLAUDE_TOLD, claude_result_text(record, path, line_number))
+        for question in questions if isinstance(question, dict) and not answers.get(str(question.get("question")))
+      )
     ):
       unanswered = {text for text, note in (others.get("annotations") or {}).items() if "unanswered" in note}
       return claude_ballots(
         questions, {text: answer for text, answer in answers.items() if text not in unanswered}, path, line_number)
     case {"questions": _}:
       # Says question answers are in an unrecognized form, answer a
-      # question not asked, or stand beside something else, which may be
-      # words the human typed (Claude Code has room there for notes on a
-      # pick) — the answers structure seems to have changed and
-      # claude_recovered needs updating.
+      # question not asked, leave out one that the result's text gives, or
+      # stand beside something else, which may be words the human typed
+      # (Claude Code has room there for notes on a pick) — the answers
+      # structure seems to have changed and claude_recovered needs
+      # updating.
       raise UserError(
         f"{LATIN_PREFIX}\n"
         f"Responsa interrogationum in forma ignota: {path}:{line_number}\n"
@@ -1523,12 +1565,12 @@ def claude_result_text(record: Mapping[str, Any], path: Path, line_number: int) 
     ):
       return "".join(piece["text"] for piece in pieces)
     case _:
-      # Says a rejected tool call's result is in an unrecognized
-      # form (not one tool result holding text) — the format seems to
-      # have changed and claude_recovered needs updating.
+      # Says the result of a tool call is in an unrecognized form (not
+      # one tool result holding text) — the format seems to have
+      # changed and claude_recovered needs updating.
       raise UserError(
         f"{LATIN_PREFIX}\n"
-        f"Fructus instrumenti recusati in forma ignota: {path}:{line_number}\n"
+        f"Fructus instrumenti in forma ignota: {path}:{line_number}\n"
         "Forma mutata videtur; claude_recovered renovandum est."
       )
 
@@ -1709,9 +1751,10 @@ def claude_unwrapped(content: Any) -> Any:
       return content
 
 
-def claude_prompt(content: Any, path: Path, line_number: int) -> str:
+def claude_prompt(content: Any, unread: tuple[str, ...], path: Path, line_number: int) -> str:
   """Return the human-typed text of a user record from its content, as
-  claude_unwrapped gives it, or "" if none survives."""
+  claude_unwrapped gives it, or "" if none survives. A text that opens with
+  one of `unread` is refused (see CLAUDE_UNREAD_OPENS)."""
   # Says a user record's content is in an unknown form, and may hold the
   # human's words: the format seems to have changed, so claude_prompt needs
   # updating.
@@ -1721,12 +1764,12 @@ def claude_prompt(content: Any, path: Path, line_number: int) -> str:
     "Forma mutata videtur; claude_prompt renovandum est."
   )
   match content:
-    case str() if not content.startswith(CLAUDE_UNREAD_OPENS):
+    case str() if not content.startswith(unread):
       return content
     case list():
       for item in content:
         match item:
-          case {"type": "text", "text": str() as text} if not text.startswith(CLAUDE_UNREAD_OPENS):
+          case {"type": "text", "text": str() as text} if not text.startswith(unread):
             pass
           case {"type": "image" | "tool_result"}:
             pass
@@ -1955,7 +1998,7 @@ def claude_record_known(record: Mapping[str, Any]) -> bool:
     case {"type": "attachment", "attachment": {"type": str() as kind}}:
       return kind == "queued_command" or kind in CLAUDE_MUTE_ATTACHMENTS | CLAUDE_FORESEEN_ATTACHMENTS
     case {"type": "system", "subtype": "local_command", "content": str() as words}:
-      return words.startswith(CLAUDE_OUTPUT_OPENS) and not words.startswith(CLAUDE_NOT_FOR_USERS)
+      return CLAUDE_LOCAL_OUTPUT.fullmatch(words) is not None
     case {"type": "system", "promptSubmitEnding": ending}:
       # A notice that a hook ended a typed prompt, which has a record of its
       # own only if it was kept.
@@ -2309,13 +2352,20 @@ def claude_exchanges(
       tallies[session] = (added + grew[0], deleted + grew[1])
     if role == "user":
       content = attachment.get("prompt") if attachment is not None else message.get("content")
-      if attachment is None and isinstance(content, str) and content.startswith(CLAUDE_OUTPUT_OPENS):
+      # Whether the row names a promptSource, as that of every prompt
+      # sent does; and, if it names none, whether it may be one that
+      # Claude Code writes itself, which a queued prompt is not (see
+      # CLAUDE_UNREAD_OPENS).
+      prompted = "promptSource" in record
+      own = attachment is None and not prompted
+      if own and isinstance(content, str) and content.startswith(CLAUDE_OUTPUT_OPENS):
         if not CLAUDE_LOCAL_OUTPUT.fullmatch(content):
-          # Says the wrapper of a local command's output is malformed
+          # Says a local command's output is in an unknown form (its
+          # wrapper malformed, or an answer in CLAUDE_NOT_FOR_USERS)
           # and the Claude transcript format should be inspected.
           raise UserError(
             f"{LATIN_PREFIX}\n"
-            f"Involucrum effluxus imperii localis malformatum: {path}:{line_number}\n"
+            f"Effluxus imperii localis in forma ignota: {path}:{line_number}\n"
             "Forma transcripti Claude inspicienda est."
           )
         if session not in commanded or commanded[session].get("promptId") != record.get("promptId"):
@@ -2332,10 +2382,11 @@ def claude_exchanges(
       if claude_origin_is_machine(typed_source, path, line_number):
         hold(session, timestamp)
         continue
-      wrapped, content = content, claude_unwrapped(content)
-      text = claude_prompt(content, path, line_number)
-      if content != wrapped:
+      wrapped, unwrapped = content, claude_unwrapped(content)
+      if unwrapped != wrapped:
         commanded[session] = record
+      content = unwrapped if own else wrapped
+      text = claude_prompt(content, CLAUDE_UNREAD_OPENS if own else (), path, line_number)
       ballots: tuple[Ballot, ...] = ()
       denial_key = None
       if text == "" and attachment is None:
@@ -2387,7 +2438,7 @@ def claude_exchanges(
         )
       redelivery = delivery in delivered
       delivered[delivery] = (text, images)
-      if CLAUDE_CANNED.fullmatch(text) or claude_model_picked(record):
+      if not prompted and (CLAUDE_CANNED.fullmatch(text) or claude_model_picked(record)):
         hold(session, timestamp)
         continue
       if text == "" and images == () and "document" not in pieces and not any(b.picked for b in ballots):
@@ -4523,16 +4574,16 @@ def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) ->
 
 
 def antigravity_task_result(detail: list[tuple[int, int | bytes]]) -> bool:
-  """Check the fields and wire values of a task result (114.2.10.3).
-  The task's display and inbox contain different text."""
-  result = pb_message(detail, 3)
-  return len(detail) == 1 and sorted((n, type(v).__name__) for n, v in result) in (
-    [(1, "bytes"), (2, "bytes")],
-    [(1, "bytes"), (2, "bytes"), (4, "bytes")],
-    [(1, "bytes"), (2, "bytes"), (4, "bytes"), (5, "int")],
-    [(1, "bytes"), (2, "bytes"), (3, "int"), (4, "bytes")],
-    [(1, "bytes"), (2, "bytes"), (3, "int"), (4, "bytes"), (5, "int")],
-  )
+  """Whether a notice shows a finished command (114.2.10.3) and nothing
+  else, by the schema agy 1.6.3 embeds (TerminalBlock): the command (1),
+  where it ran (2), its exit code (3) or none, and its output (4), alone or
+  with how many of its lines are left out (5), or no output, as when it
+  printed nothing. The task's display and inbox contain different text."""
+  return len(detail) == 1 and sorted((n, type(v).__name__) for n, v in pb_message(detail, 3)) in [
+    [(1, "bytes"), (2, "bytes"), *code, *output]
+    for code in ([], [(3, "int")])
+    for output in ([], [(4, "bytes")], [(4, "bytes"), (5, "int")])
+  ]
 
 
 def antigravity_call(call: list[tuple[int, int | bytes]]) -> bool:
@@ -5911,7 +5962,10 @@ def claude_compaction_form(path: Path) -> bool:
   # Fields that hold no words take any value the 2.1.347 binary names for
   # them (survey of 2026-12-16): its build kinds, the API's service tiers
   # and speeds, any region, its two kinds of iteration, and the two shapes
-  # it writes usage in, the second ending after fallback_credit.
+  # it writes usage in, the second ending after fallback_credit. An
+  # iteration names a model, or null, while Claude Code asks for a fallback
+  # model with the compaction, and has no such field when it does not, as
+  # in etherpad's log from 2026-12-23 (UTC) on (2.1.355).
   # An answered call keeps the one stop reason the stores show: the
   # 2.1.348 binary follows a summary cut off at the output limit with up
   # to three requests asking again, whose rows no store shows. An aborted
@@ -5925,10 +5979,10 @@ def claude_compaction_form(path: Path) -> bool:
                 gitBranch=str)
   tokens = dict(input_tokens=int, output_tokens=int, cache_read_input_tokens=int, cache_creation_input_tokens=int)
   cache = {"ephemeral_5m_input_tokens": int, "ephemeral_1h_input_tokens": int}
-  iteration = dict(**tokens, cache_creation=cache, type=("message", "compaction"), model=(None, str))
+  iteration = dict(**tokens, cache_creation=cache, type=("message", "compaction"))
   short = dict(**tokens, output_tokens_details={"thinking_tokens": int},
-               server_tool_use={"web_search_requests": int, "web_fetch_requests": int}, iterations=ListOf(iteration, 1),
-               fallback_credit=None)
+               server_tool_use={"web_search_requests": int, "web_fetch_requests": int},
+               iterations=ListOf((iteration, dict(iteration, model=(None, str))), 1), fallback_credit=None)
   service = dict(cache_creation=cache, service_tier=("standard", "priority", "batch"), inference_geo=str,
                  speed=("standard", "fast"))
   came = dict(requestId=str, isAborted=False, isAnswered=True, stop_reason="end_turn", usage=(dict(short, **service), short))
@@ -8070,8 +8124,8 @@ def read_ledger(path: Path, repo: Path, remote: str) -> dict[Exchange, str]:
     # checkout: set origin's URL to the repository's home, or, when it
     # has no public home, rename the directory as the ledger names the
     # project (named). If the ledger is in fact another project's,
-    # put the page in another directory: every page in this one would
-    # meet the same ledger. Then rerun.
+    # move the page out of the ledger's directory (named) into another:
+    # every page there would meet the same ledger. Then rerun.
     raise UserError(
       f"{LATIN_PREFIX}\n"
       f"Tabula ad aliud inceptum pertinet: {head['repo']!r}, non {project!r} ({repo}): {path}\n"
@@ -8084,7 +8138,7 @@ def read_ledger(path: Path, repo: Path, remote: str) -> dict[Exchange, str]:
       f"linea cuiusque tabulae pro {head['repo']!r} scribe {project!r}; sin minus, hic corrige: "
       "URL ipsius 'origin' ad sedem repositorii constitue, aut, si sedem publicam non habet, "
       f"directorium renomina {head['repo']!r}. Si vero re vera ad aliud inceptum pertinet, "
-      "paginam in alio directorio pone.\n"
+      f"paginam ex {path.parent} in aliud directorium transfer.\n"
       "Deinde iterum curre.\nNihil scriptum est."
     )
   return {exchange: cited[exchange] for exchange in weave(cited)}
