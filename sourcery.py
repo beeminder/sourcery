@@ -112,7 +112,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.23-a"
+VERSION = "2026.12.24-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -513,19 +513,6 @@ def time_in(record: Mapping[str, Any], place: str) -> dt.datetime:
     raise UserError(f"{LATIN_PREFIX}\n" f"Tempus in recordo deest vel legi non potest: {place}\n{exc}") from exc
 
 
-def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-  """JSON object hook. A repeated key could hide the first value."""
-  obj = dict(pairs)
-  if len(obj) != len(pairs):
-    # Says a JSON key is repeated.
-    raise ValueError("clavis JSON repetita")
-  return obj
-
-
-# An id as Antigravity and Claude Code write theirs, as a pattern.
-UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-
-
 @dataclasses.dataclass(frozen=True)
 class ListOf:
   """A shape for matches_json: a list of at least `least` items, each of
@@ -879,8 +866,8 @@ CLAUDE_LAST_UNMARKED = (2, 1, 333)
 # and in all, which the binary saves from its consecutiveDenials and
 # totalDenials counters whenever either changes and reads back only as
 # two whole numbers. From 2.1.351 on, call-started marks a tool call's
-# start, and passes only as a copy of a call its file holds (see
-# CLAUDE_CALL_STARTED). Four more types, attachment, system,
+# start, with the input it runs with, which a person may have changed:
+# see claude_start_read. Four more types, attachment, system,
 # queue-operation and the session's custom-title, which is read, pass by
 # their kind or shape, each by arms of its own in claude_record_known.
 # Typed prompts once hid in attachment records nobody had classified, so a
@@ -944,26 +931,6 @@ CLAUDE_TYPED_NOTICE = re.compile(
 # one of these what a command says as it runs, which may open with a
 # command's name too, as what /doctor, /steward and /ship say does.
 CLAUDE_HARMLESS_LEVELS = ("notice", "suggestion")
-
-# The shape of a call-started record, which Claude Code 2.1.351 began
-# writing as a tool call starts: the call's id, name and input, and the
-# rows of the prompt that began its turn (promptUuid) and of the last
-# record before it (lastRowUuid). All ten in the stores (one session,
-# 2026-12-17; none for some calls) copy a call of an assistant record of
-# their file exactly, three written before that record, which followed
-# within 1.4 s. The binary holds its code compiled, so it cannot show
-# whether the input is the call as the model wrote it or as it ran after
-# the permission step, where Claude Code's VS Code panel puts a person's
-# answers to an AskUserQuestion call or a plan the person edited
-# (updatedInput, in its webview/index.js). So a call-started record
-# passes only in this shape and as such a copy, checked once the whole
-# file is read; any other is refused like a record of an unseen type. A
-# run that reads a session in the gap before the copied call is written
-# stops, and so does every run once a session ends in that gap.
-CLAUDE_CALL_STARTED = dict(
-  type="call-started", sessionId=str, timestamp=str, toolUseId=str, name=str, input=dict, promptUuid=str,
-  lastRowUuid=str,
-)
 
 # The operations of a queue-operation record the stores show (22,920
 # records, 2026-12-16). A queue record can hold the words of a message the
@@ -1093,7 +1060,8 @@ CLAUDE_THINKING_KINDS = frozenset({"narration", "thinking"})
 # read whatever the tool, and the rest is plumbing, as is every MCP tool's
 # result (the server's output). SendUserMessage and Brief, the tool the
 # reply is read from, are known by name. A result of any other tool is
-# refused: a new tool might ask the human for words.
+# refused, but for those of CLAUDE_FORESEEN_TOOLS: a new tool might ask the
+# human for words.
 #
 # ArtifactData (Claude Code 2.1.332) reads and writes the shared database of
 # a published artifact's page. Its rows were stored through the page by
@@ -1108,32 +1076,86 @@ CLAUDE_TOOLS = frozenset({
   "SendUserMessage", "Brief",
 })
 
+# Built-in tools of the Claude Code 2.1.337 binary that the stores show no main
+# thread calling (subagents call two of them, StructuredOutput and
+# SubagentHandback), admitted ahead of the stores (2026.12.24-a) because its
+# code shows that their results hold no words a person typed: what files,
+# searches and servers hold, the state of tasks, timers and worktrees, or an
+# agent's report. The last seven are names that tools of the two lists had
+# before (by that binary's table of them). Left out are those whose results may
+# hold a person's words: what shows them a card or a form (McpTaskShowQuestion,
+# Poll, SetGoal, SendFeedback, propose_skills, the Suggest... and onboarding
+# tools), what reads messages, comments, pages or other conversations
+# (FetchInboxMessage, ReadNotifications, ArtifactComments, ReadWidgetContext,
+# ReadCloudSession, SendToProject), and those whose trace did not close (REPL,
+# RemoteTrigger, Projects, ClaudeDesign, WrapUp, Yield, ...).
+CLAUDE_FORESEEN_TOOLS = frozenset({
+  "ArtifactCheck", "CronCreate", "CronDelete", "CronList", "EnterWorktree", "ExitWorktree", "GetTask", "Glob",
+  "Grep", "ListConnectors", "ListMcpResourcesTool", "LSP", "McpTaskCheck", "NotebookEdit", "PowerShell",
+  "ReadMcpResourceDirTool", "ReadMcpResourceTool", "RefreshMcpTools", "ReportFindings", "SearchMcpRegistry",
+  "StructuredOutput", "SubagentHandback", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "WaitForMcpServers",
+  "Task", "KillShell", "KillBash", "ListPeers", "ListMcpResources", "ReadMcpResource", "ReadMcpResourceDir",
+})
+
 # What Claude Code ≥2.1.285 records as a rejected tool call's toolUseResult;
 # the rejection's text, any typed reason with it, is the tool result itself.
 CLAUDE_REJECTED = "User rejected tool use"
 # The tools that ask the human for something. The result of one, no
 # rejection, is refused in any form that claude_nothing_unread does not know.
 CLAUDE_ASKING = frozenset({"AskUserQuestion", "ExitPlanMode"})
-# The tools whose command the human can reword in the card that asks to run
-# it, in the VS Code panel. The row of its result then says so in
-# executedInput, whose sources name what changed the call: the answer in the
-# card ("permission-answer"), or a mod or a hook, whose words are no typing
-# (webview/index.js and extension.js, 2.1.355; no store shows one).
-CLAUDE_COMMANDING = frozenset({"Bash", "Monitor"})
+# What changed the input of a call before it ran, as the row of its result
+# names it (executedInput, by its sources), when no person did: a mod or a
+# hook, whose words are no typing. The other source, "permission-answer", is
+# the answer in the card that asks the human: a command, a plan or a file
+# they reworded there (the 2.1.337 binary, and the VS Code panel's code,
+# 2.1.355; no store shows one). It is no matter for AskUserQuestion once it
+# has run, since its result then holds the answers given in its card.
 CLAUDE_UNTYPED_CHANGES = ("mod", "settings-hook")
+# The change of folder that Claude Code may put before a Bash command as it
+# starts the call. The model opened the command with it: Claude Code leaves it
+# out of the call it records while the shell is in that folder, and puts it
+# back if the shell has moved by the time the command starts (HPn and Kun in
+# the 2.1.337 binary, whose form of a folder, Ivr, this is).
+CLAUDE_FOLDER_CHANGE = re.compile(r"\Acd (?:/|[A-Za-z]:[\\/])[^\s\"'`$;&|<>*?(){}[\]!#]* && ")
 # The fields by which Claude Code marks the row of a call's result as holding
 # a person's words: that it does, and the words typed in the terminal app's
-# card (the 2.1.332 binary; no store shows either).
-CLAUDE_WORDED = ("holdsPersonsWords", "userFeedback")
+# card (the 2.1.332 binary); and one of the 2.1.357 binary's, whose code
+# cannot be read, only the name. No store shows any.
+CLAUDE_WORDED = ("holdsPersonsWords", "userFeedback", "feedbackTyped")
+# What a request that Claude Code sends a model to compact a conversation
+# holds where a person typed something for the summary: the heading over the
+# words that follow /compact, over those of the terminal app's rewind menu and
+# over what a hook adds; and what stands there before the menu's (the 2.1.337
+# binary, which puts neither in any other request, such as one that asks
+# again when no summary came). Claude Code logs each such request beside the
+# transcripts, in a session's subagents/model-calls/calls.jsonl.record, as
+# records like a transcript's. The words typed after /compact are read in the
+# command's own record. Those of the menu stand in the request alone when the
+# summary was cut off. None of the 451 requests in the stores on 2026-12-24
+# holds either.
+CLAUDE_INSTRUCTIONS = ("Additional Instructions:", "User context: ")
 # ExitPlanMode's result when the human approves the plan as the model wrote
 # it, in Claude Code's template (both approvals in the stores, 2.1.335),
 # filled with the plan and its path from toolUseResult, which holds those
-# and isAgent alone. The 2.1.347 binary echoes a plan the human edited under
-# another heading and keeps words typed with an approval apart.
+# and isAgent, any other field empty but for hasTaskTool. The 2.1.347 binary
+# echoes a plan the human edited under another heading and keeps words typed
+# with an approval apart.
 CLAUDE_PLAN_APPROVED = (
   "User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\n"
   "Your plan has been saved to: {path}\nYou can refer back to it if needed during implementation.\n\n"
   "## Approved Plan:\n{plan}"
+)
+# All the forms of that result: the template; it with a hint, where the
+# session has the Agent tool (hasTaskTool); a subagent's; and that of a plan
+# with nothing in it. No store shows the last three (the 2.1.337 binary).
+CLAUDE_PLAN_APPROVALS = (
+  CLAUDE_PLAN_APPROVED,
+  CLAUDE_PLAN_APPROVED.replace("\n\n## ", (
+    "\n\nIf this plan can be broken down into multiple independent tasks, consider spawning named teammates with the "
+    "Agent tool (pass a `name`) to parallelize the work.\n\n## "
+  )),
+  'User has approved the plan. There is nothing else needed from you now. Please respond with "ok"',
+  "User has approved exiting plan mode. You can now proceed.",
 )
 # The fixed texts that stand for the result of a call that Claude Code cut
 # off or never ran, nothing typed in them (webview/index.js and the binaries
@@ -1141,7 +1163,9 @@ CLAUDE_PLAN_APPROVED = (
 # eighth, for a Bash call whose subagent was stopped while it ran, in a row
 # that calls it rejected). A text of 2.1.355 that opens "[From the app, not
 # the user: a chat message closed these questions" is left out, since it
-# goes on to give what the human had chosen so far.
+# goes on to give what the human had chosen so far. They are looked for
+# where the row does not say that the call was cut off (see
+# CLAUDE_CUT_KINDS), and always for a tool that asks the human.
 CLAUDE_CUT_CALLS = frozenset({
   "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. "
   "Check whether it took effect before relying on it or running it again.]",
@@ -1198,6 +1222,14 @@ CLAUDE_CUT_CALLS = frozenset({
   "Tool permission request failed: AbortError: Tool permission stream closed before response received",
   "Tool permission request failed: AbortError: Stream closed",
 })
+# The kinds (toolDenialKind) by which the row of a call's result says that it
+# was cut off, nobody having refused it, so that its text, which calls it
+# rejected, is Claude Code's however it is worded. A person's refusal in a
+# card gets another: user-rejected, or permission-rule when the app that
+# showed the card does not say that a person refused (the 2.1.337 binary).
+# Not for a tool that asks the human (see CLAUDE_ASKING), whose text may give
+# what they had chosen.
+CLAUDE_CUT_KINDS = ("interrupted", "cancelled")
 # How the result of a call that never ran opens: its input was malformed, its
 # tool not loaded, or its tool one that a subagent has not got. The texts of
 # this kind left out say that Claude Code threw away the human's answer, or
@@ -1460,13 +1492,20 @@ def claude_wordless(field: str, value: Any, answers: Mapping[str, Any]) -> bool:
       return not value
 
 
-def claude_recovered(record: Mapping[str, Any], path: Path, line_number: int) -> tuple[str, tuple[Ballot, ...]]:
-  """Return (typed, ballots): the human's typed words plus one Ballot per
-  answered multiple-choice question (see claude_ballots)."""
+def claude_recovered(
+  record: Mapping[str, Any], called: Sequence[Any], path: Path, line_number: int
+) -> tuple[str, tuple[Ballot, ...]]:
+  """Return (typed, ballots) for a record that carries results of the tools
+  `called`: the human's typed words plus one Ballot per answered
+  multiple-choice question (see claude_ballots)."""
   result = record.get("toolUseResult")
   match result:
     case str() if CLAUDE_DENIAL_FAMILY.search(result):
       return claude_denied(result, path, line_number)
+    case str() if (
+      result == CLAUDE_REJECTED and record.get("toolDenialKind") in CLAUDE_CUT_KINDS and CLAUDE_ASKING.isdisjoint(called)
+    ):
+      return "", ()
     case str() if result == CLAUDE_REJECTED:
       return claude_denied(claude_result_text(record, path, line_number), path, line_number)
     case {"questions": list() as questions, "answers": dict() as answers, **others} if (
@@ -1575,16 +1614,12 @@ def claude_result_text(record: Mapping[str, Any], path: Path, line_number: int) 
       )
 
 
-def claude_called(record: Mapping[str, Any], made: Mapping[Any, Sequence[tuple[Any, Any]]]) -> list[Any]:
-  """The tools whose results a user record carries, by name, from the calls
-  `made` in its file (see claude_exchanges); None for a call the file does
-  not hold. Any shape is let by, as in claude_calls."""
+def claude_answered(record: Mapping[str, Any]) -> list[Any]:
+  """The ids of the calls whose results a user record carries. Any shape is
+  let by, as in claude_calls."""
   match record:
     case {"type": "user", "message": {"content": list() as items}}:
-      return [
-        name for item in items if isinstance(item, dict) and item.get("type") == "tool_result"
-        for name, _ in made.get(item.get("tool_use_id"), [(None, None)])
-      ]
+      return [item.get("tool_use_id") for item in items if isinstance(item, dict) and item.get("type") == "tool_result"]
     case _:
       return []
 
@@ -1592,18 +1627,19 @@ def claude_called(record: Mapping[str, Any], made: Mapping[Any, Sequence[tuple[A
 def claude_unread(record: Mapping[str, Any], called: Sequence[Any], path: Path, line_number: int) -> bool:
   """Whether a record that carries results of the tools `called` may hold
   words the human typed that claude_recovered does not read: the result of a
-  tool that asks the human, in an unknown form (see claude_nothing_unread); a
-  command changed by anything but a mod or a hook (see CLAUDE_COMMANDING); or
-  one marked as holding a person's words (see CLAUDE_WORDED) from which none
-  were read."""
+  tool that asks the human, in an unknown form (see claude_nothing_unread);
+  one of a call whose input anything but a mod or a hook changed (see
+  CLAUDE_UNTYPED_CHANGES), but for AskUserQuestion's when it holds the
+  answers; or one marked as holding a person's words (see CLAUDE_WORDED) from
+  which none were read."""
   asked = not CLAUDE_ASKING.isdisjoint(called) and claude_denial_key(record, "") is None
   changed = record.get("executedInput")
   sources = changed.get("sources") if isinstance(changed, dict) else None
   return (
     asked and not claude_nothing_unread(record, path, line_number)
-    or "executedInput" in record and not CLAUDE_COMMANDING.isdisjoint(called)
+    or "executedInput" in record and not ("AskUserQuestion" in called and isinstance(record.get("toolUseResult"), dict))
     and not matches_json(sources, ListOf(CLAUDE_UNTYPED_CHANGES, least=1))
-    or any(record.get(mark) for mark in CLAUDE_WORDED) and claude_recovered(record, path, line_number) == ("", ())
+    or any(record.get(mark) for mark in CLAUDE_WORDED) and claude_recovered(record, called, path, line_number) == ("", ())
   )
 
 
@@ -1611,13 +1647,16 @@ def claude_nothing_unread(record: Mapping[str, Any], path: Path, line_number: in
   """Whether the result of a tool that asks the human (see CLAUDE_ASKING),
   no rejection, is in a form known to hold no typed words but those
   claude_recovered reads: answers; the approval of a plan as written (see
-  CLAUDE_PLAN_APPROVED); a call cut off (see CLAUDE_CUT_CALLS); or one
+  CLAUDE_PLAN_APPROVALS); a call cut off (see CLAUDE_CUT_CALLS); or one
   that never ran (see CLAUDE_NEVER_RAN)."""
   match record.get("toolUseResult"):
     case {"questions": _}:
       return True
-    case {"plan": str() as plan, "isAgent": bool(), "filePath": str() as plan_path, **rest} if not rest:
-      return claude_result_text(record, path, line_number) == CLAUDE_PLAN_APPROVED.format(path=plan_path, plan=plan)
+    case {"plan": str() | None as plan, "isAgent": bool(), "filePath": str() as plan_path, **rest} if not any(
+      value for field, value in rest.items() if field != "hasTaskTool"
+    ):
+      said = claude_result_text(record, path, line_number)
+      return said in [form.format(path=plan_path, plan=plan) for form in CLAUDE_PLAN_APPROVALS]
     case str() as result:
       said = result.removeprefix("Error: ")
       return said in CLAUDE_CUT_CALLS or CLAUDE_NEVER_RAN.match(said) is not None
@@ -1642,11 +1681,25 @@ def claude_flagged_human(
   (see claude_unread)."""
   if attachment is not None:
     return claude_origin_kind(attachment) in CLAUDE_HUMAN_ORIGINS
-  typed, ballots = claude_recovered(record, path, line_number)
+  typed, ballots = claude_recovered(record, called, path, line_number)
   return (
     claude_origin_kind(record) in CLAUDE_HUMAN_ORIGINS or typed != "" or any(b.picked for b in ballots)
     or claude_unread(record, called, path, line_number)
   )
+
+
+def claude_log_unread(record: Mapping[str, Any]) -> bool:
+  """Whether a record of Claude Code's log of its own requests may hold
+  words a person typed: any but a request marked as the machine's that
+  shows none (see CLAUDE_INSTRUCTIONS), what was asked of the API and what
+  came back (ids, settings, counts and flags), or a model's words."""
+  match record:
+    case {"type": "user", "isMeta": True, "message": {"content": str() as words}}:
+      return any(mark in words for mark in CLAUDE_INSTRUCTIONS) or claude_origin_kind(record) in CLAUDE_HUMAN_ORIGINS
+    case {"type": "assistant"} | {"type": "attachment", "attachment": {"type": "model_call", "source": "compact"}}:
+      return False
+    case _:
+      return True
 
 
 def claude_sent_beside(record: Mapping[str, Any], command: Mapping[str, Any] | None) -> bool:
@@ -1675,8 +1728,53 @@ def claude_sent_beside(record: Mapping[str, Any], command: Mapping[str, Any] | N
 
 
 def claude_tool_known(name: Any) -> bool:
-  """Whether a tool's results are ones the stores show (see CLAUDE_TOOLS)."""
-  return isinstance(name, str) and (name in CLAUDE_TOOLS or name.startswith("mcp__"))
+  """Whether a tool's results are known to hold no words a person typed but
+  those sourcery reads (see CLAUDE_TOOLS and CLAUDE_FORESEEN_TOOLS)."""
+  return isinstance(name, str) and (name in CLAUDE_TOOLS | CLAUDE_FORESEEN_TOOLS or name.startswith("mcp__"))
+
+
+def claude_unmoved(given: Any) -> Any:
+  """The input a call starts with, less the change of folder that may stand
+  before its command (see CLAUDE_FOLDER_CHANGE)."""
+  match given:
+    case {"command": str() as command}:
+      return {**given, "command": CLAUDE_FOLDER_CHANGE.sub("", command)}
+    case _:
+      return given
+
+
+def claude_start_read(
+  start: Mapping[str, Any], calls: Sequence[tuple[Any, Any]], row: Mapping[str, Any], awaited: bool
+) -> bool:
+  """Whether a call-started record holds nothing that a person may have typed
+  and that sourcery does not read elsewhere. Claude Code writes one as a tool
+  call starts: the call's id and name, and the input it starts with. That is
+  the call's own, unless a person changed it in the card that asked them
+  (answers to the agent's questions, a plan or a command reworded, a text
+  beside it), or a mod or a hook did, or Claude Code put back a change of
+  folder (see CLAUDE_FOLDER_CHANGE). So whatever text is in it must be the
+  model's, in one of the `calls` of that id; or stand in what a tool that
+  asks the human gave; or stand where the call holds another, which a mod or
+  a hook then changed: `row` is that of the call's result, if either can be
+  so (see `ended` in claude_exchanges). Claude Code often writes the call's
+  own record later than this one, by up to 18 seconds in the stores: while it
+  is `awaited`, the call of a tool that is known and asks the human nothing
+  passes."""
+  match start:
+    case {"toolUseId": str(), "name": str() as name, "input": dict() as given}:
+      moved, gave = claude_unmoved(given), row.get("toolUseResult")
+      return any(
+        name == called and isinstance(asked, dict) and all(
+          not value or isinstance(value, int | float)
+          or any(known in asked.values() for known in (value, moved[field]))
+          or isinstance(gave, dict) and value in gave.values()
+          or "executedInput" in row and field in asked
+          for field, value in given.items()
+        )
+        for called, asked in calls
+      ) or awaited and not calls and claude_tool_known(name) and name not in CLAUDE_ASKING
+    case _:
+      return False
 
 
 def claude_calls(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -2071,10 +2169,24 @@ def claude_exchanges(
   # Every tool call's name and input, by call id, from every record of the
   # file, whatever its cwd, so that each tool result is known by its tool
   # (see CLAUDE_TOOLS), also when a command that cds into the repo has its
-  # call recorded outside; and the file's call-started records, by line,
-  # each of which must copy one of those calls (see CLAUDE_CALL_STARTED).
+  # call recorded outside.
   made: dict[Any, list[tuple[Any, Any]]] = {}
+  # The file's call-started records, by line, each judged once the file is
+  # read (see claude_start_read); and, by call id, the rows of results that
+  # account for more in one than its call holds: of the tools that ask the
+  # human, whose results hold the answers and the plan, and of calls whose
+  # input was changed as they started (executedInput). Each is a row read for
+  # the repo in which nothing was left unread, so that no person's change is
+  # among them (see claude_unread). A call can start twice, as when a mod runs
+  # it again, and the row then tells of its last start alone. All but two of
+  # the 6,984 records in the stores on 2026-12-24 copied their calls.
   started: list[tuple[int, Mapping[str, Any]]] = []
+  ended: dict[Any, Mapping[str, Any]] = {}
+  # The line of the last prompt read. The reply that made a call is over by
+  # then, and if the call's own record is not in the file it never will be:
+  # Claude Code took the reply back, as when its stream failed, or stopped
+  # before it was written.
+  typed_line = 0
   echoes: list[tuple[int, Any]] = []
   read: set[str] = set()
   # Each session's last custom-title (see Exchange.title). Claude Code
@@ -2171,6 +2283,14 @@ def claude_exchanges(
   # and each is asked after once.
   here = functools.cache(lambda cwd: under_dir(cwd, repo, path, queried))
   for line_number, record in read_jsonl(path):
+    # Claude Code's log of its own requests (see CLAUDE_INSTRUCTIONS) is all
+    # its own, but for what a person may have typed for a summary. A record
+    # there that names no folder may be the repo's.
+    if path.suffix == ".record":
+      if here(str(record.get("cwd") or repo)) and claude_log_unread(record):
+        unseen.append(line_number)
+        unseen_inside = True
+      continue
     match record:
       case {"type": "system", "subtype": "local_command", "content": str() as line} if line.startswith(CLAUDE_COMMAND_OPENS):
         record = {**record, "type": "user", "message": {"content": line}}
@@ -2191,7 +2311,10 @@ def claude_exchanges(
       unseen_inside = unseen_inside or under_dir(record.get("cwd"), repo, path, queried)
     for call in claude_calls(record):
       made.setdefault(call.get("id"), []).append((call.get("name"), call.get("input")))
-    called = claude_called(record, made)
+    answers = claude_answered(record)
+    # The tools whose results the record carries, by name; None for a call
+    # the file does not hold.
+    called = [name for call in answers for name, _ in made.get(call, [(None, None)])]
     # A message typed while the agent was mid-turn is recorded not as a
     # user record but as a queued_command attachment; other attachment
     # kinds (todo reminders, file-edit notices, ...) are machine chatter.
@@ -2390,7 +2513,7 @@ def claude_exchanges(
       ballots: tuple[Ballot, ...] = ()
       denial_key = None
       if text == "" and attachment is None:
-        text, ballots = claude_recovered(record, path, line_number)
+        text, ballots = claude_recovered(record, called, path, line_number)
         denial_key = claude_denial_key(record, text)
       if not all(map(claude_tool_known, called)):
         # Says a tool result read for the project is of a tool
@@ -2411,6 +2534,8 @@ def claude_exchanges(
           f"Fructus instrumenti verba hominis fortasse tenet, quae sourcery ibi non legit: {path}:{line_number}\n"
           "claude_unread renovandum est."
         )
+      if "executedInput" in record or not CLAUDE_ASKING.isdisjoint(called):
+        ended.update(dict.fromkeys(answers, record))
       read.update(map(claude_squash, claude_echoables(record, content, text, path, line_number)))
       # A late answer's words are the harness's (its last-prompt echo
       # echoes them, so they count as read); the human's act is the
@@ -2459,6 +2584,7 @@ def claude_exchanges(
       added, deleted = tallies.pop(session, (0, 0))
       item = Message(role, timestamp, text, images=images, ballots=ballots,
                      active=pending.pop(session, 0.0), added=added, deleted=deleted)
+      typed_line = line_number
     else:
       text = "\n\n".join(claude_reply_blocks(message.get("content"), path, line_number))
       if text == "":
@@ -2489,11 +2615,9 @@ def claude_exchanges(
       elif (session, command) not in arrived:
         read.add(claude_squash(words))
         undelivered.append((session, Message("user", sent, words)))
-  for line_number, record in started:
-    if not (
-      matches_json(record, CLAUDE_CALL_STARTED)
-      and (record["name"], record["input"]) in made.get(record["toolUseId"], [])
-    ):
+  for line_number, record in reversed(started):
+    call = str(record.get("toolUseId"))
+    if not claude_start_read(record, made.get(call, []), ended.pop(call, {}), line_number > typed_line):
       unseen.append(line_number)
   if unseen and (sessions_read or unseen_inside):
     # Says this record, in a Claude transcript holding records
@@ -2502,7 +2626,7 @@ def claude_exchanges(
     # claude_exchanges needs updating.
     raise UserError(
       f"{LATIN_PREFIX}\n"
-      f"Recordum Claude generis ignoti, fortasse verba hominis tenens: {path}:{unseen[0]}\n"
+      f"Recordum Claude generis ignoti, fortasse verba hominis tenens: {path}:{min(unseen)}\n"
       "Forma transcripti Claude mutata videtur; claude_exchanges renovandum est."
     )
   # Claude Code echoes each typed prompt in a last-prompt record; an echo
@@ -2673,24 +2797,29 @@ def codex_prompt(
   return request.removesuffix("\n"), ()
 
 
-def codex_include_session(payload: Mapping[str, Any], path: Path) -> bool:
-  source = payload.get("source")
-  originator = payload.get("originator")
-  match source:
-    case dict() if "subagent" in source:
-      return False  # machine-spawned subagent thread
-    case "exec" if originator == "codex_vscode":
-      return False  # machine side thread (UI titling and similar)
-    case "vscode" | "cli" | "exec" | None:
+# What begins a Codex session whose prompts are read as a person's, as its
+# session_meta names it (`source`): the VS Code panel, the terminal app or
+# codex exec, whose prompt is part of a shell command; or nothing, in older
+# rollouts. A session that anything else began is refused once its folder is
+# the repo's, unless Codex began it for itself (see codex_machine_run): a
+# client of the app server's names itself there (SessionSource in
+# codex-rs/protocol/src/protocol.rs), and who writes its prompts, a person or
+# a program, nothing shows.
+CODEX_SOURCES = ("vscode", "cli", "exec", None)
+
+
+def codex_machine_run(payload: Mapping[str, Any]) -> bool:
+  """Whether a session is one that Codex runs for itself, by what its
+  session_meta says began it: a subagent's thread, as which it also saves
+  its approval reviewer's; that reviewer's, or the one that tidies its
+  memories, by the names that 0.181.0-alpha.15 has for them within (no store
+  shows either); or a side thread of the VS Code panel's, for a title in the
+  UI, say."""
+  match payload.get("source"), payload.get("originator"):
+    case ({"subagent": _} | {"internal": "guardian" | "memory_consolidation"}, _) | ("exec", "codex_vscode"):
       return True
     case _:
-      # Says this Codex session has an unrecognized source marker
-      # and to add it deliberately in codex_include_session.
-      raise UserError(
-        f"{LATIN_PREFIX}\n"
-        f"Fons sessionis Codex ignotus: {source!r} in {path}\n"
-        "Adde hunc fontem consulto in codex_include_session."
-      )
+      return False
 
 
 # Codex stores pasted images as ready-made data: URIs.
@@ -2775,7 +2904,11 @@ CODEX_MUTE_EXTENSIONS = frozenset({"web.search", "clock.sleep", "image_gen.gener
 # image_generation_end (Codex 0.171, 2026-11-30) is an image the model had
 # its image tool make, with the prompt the model wrote for it and the paths
 # of any images it gave the tool to work from, the first form's
-# image_gen.generation Extension.
+# image_gen.generation Extension. raw_response_completed (Codex 0.176) is
+# the tokens one request to the API used, in the stores those of its
+# automatic approval reviewer (guardian_usage_item in
+# core/src/guardian_review.rs). thread_goal_updated passes by an arm of its
+# own in codex_known.
 CODEX_RECORDS = frozenset({
   "session_meta", "turn_context", "response_item", "event_msg", "compacted", "world_state",
   "token_usage_record", "inter_agent_communication_metadata",
@@ -2784,7 +2917,7 @@ CODEX_EVENTS = frozenset({
   "user_message", "agent_message", "agent_reasoning", "patch_apply_end", "item_completed",
   "token_count", "task_started", "task_complete", "thread_settings_applied", "turn_aborted",
   "sub_agent_activity", "web_search_end", "context_compacted", "mcp_tool_call_end",
-  "image_generation_end",
+  "image_generation_end", "raw_response_completed",
 })
 # The response_item types the stores show (the model's input and output)
 # beside message, which passes by an arm of its own in codex_known, and the
@@ -2806,6 +2939,28 @@ CODEX_MESSAGE_PIECES = {
 # 2026-12-15): none, or the detail Codex asks the model to see it at, one
 # of ImageDetail's (codex-rs/protocol/src/models.rs).
 CODEX_IMAGE_EXTRAS = ({}, *({"detail": detail} for detail in ("auto", "low", "high", "original")))
+# An "entry" is what a client, the VS Code panel say, has Codex put beside a
+# prompt (AdditionalContextEntry). One that Codex calls untrusted reaches the
+# model as a tool output that answers no call and bears the entry's name in
+# the namespace "agent" (from 0.171 on), or, while Codex's
+# UntrustedAsToolOutput feature is off, as a user-role piece between tags of
+# its name, of the kind additional_content.NAME
+# (codex-rs/core/src/context/world_state/additional_context.rs). These are
+# the panel's that hold nothing typed into the chat, whatever their words, by
+# its code (its table of entries, in out/extension.js, 26.1218): the id of
+# the Page open, that a comment on one began the task, where a presentation
+# goes, which outline it follows, the skills picked (by either of their two
+# names), the repo's branch, the source file, the editor's file, selection
+# and tabs, and the browser's tabs that are open, and the ids of the sessions
+# of MCP apps. Left out, so that a run stops at them, are the person's edits
+# to a reply and the Page they selected, which holds comments (but see
+# CODEX_NOTES), what an MCP app holds, an automation's instructions, and a
+# review's.
+CODEX_OWN_ENTRIES = frozenset({
+  "codex_apps_open_page", "codex_apps_page_task_chat_reference", "codex_apps_artifact_platform",
+  "codex_apps_artifact_outline", "codex_apps_selected_capabilities", "selected_capabilities", "codex_git_state",
+  "latex_document", "ide_context", "browser_tabs", "mcp_app_sessions",
+})
 # The notes the stores show Codex putting in the user role, each by the
 # start and end markers around its body that Codex compares, piece by
 # piece, to tell its notes from typed words (is_contextual_user_fragment
@@ -2822,16 +2977,42 @@ CODEX_IMAGE_EXTRAS = ({}, *({"detail": detail} for detail in ("auto", "low", "hi
 # compared, so words in a later piece, or after a note in its own piece,
 # went unread; all 2,863 note pieces in the stores end with their end
 # marker (2026-12-17). A piece may also be one of the notes written out
-# word for word (CODEX_NOTE_MESSAGES). Every other user-role message the
-# model receives is the model's copy of a prompt the session records (see
-# codex_heard).
+# word for word (CODEX_NOTE_MESSAGES), or one Codex marks as its own
+# (CODEX_OWN_KINDS). Every other user-role message the model receives is the
+# model's copy of a prompt the session records (see codex_heard).
 CODEX_INJECTIONS = (
   ("<environment_context>", "</environment_context>"),
   ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
   ("<recommended_plugins>", "</recommended_plugins>"),
-  ("<external_codex_apps_open_page>", "</external_codex_apps_open_page>"),
   ("<turn_aborted>", "</turn_aborted>"),
+  *((f"<external_{name}>", f"</external_{name}>") for name in sorted(CODEX_OWN_ENTRIES)),
 )
+# The kinds by which Codex marks a piece of a user-role message as its own,
+# whatever its words. Since 0.153.0 every user-role message in the stores
+# names a kind for each of its pieces (content_item_kinds in its
+# internal_chat_message_metadata_passthrough; all 1,576 rollouts,
+# 2026-12-24), and Codex itself goes by these "rather than text markers" to
+# tell what the human said, where there is one for each piece
+# (is_user_authorization_message in
+# codex-rs/core/src/context/contextual_user_message.rs, 0.181.0-alpha.15).
+# By that source these are the instructions of AGENTS.md files, the
+# environment, the plugins it recommends, that a turn was stopped, the file
+# of a skill picked, how a subagent stands, a model's summary, and the
+# entries of CODEX_OWN_ENTRIES. A piece of any other kind is judged by its
+# words, as one of no kind is: it may be the human's (user.text), a shell
+# command they typed (shell.user_command), their answer to a question
+# (user.answered_question), a goal they set (user.goal, or user.goal.omitted
+# where its words are left out), a goal of either's (goal.internal_context),
+# their edits to a reply (additional_content.codex_apps_writing_block_edits)
+# or what they said aloud (realtime_conversation.delegation).
+CODEX_OWN_KINDS = frozenset({
+  "agents_md.instructions", "environments.environment_context", "plugins.recommendations", "generic.turn_aborted",
+  "skills.selected_skill_instructions", "multi_agent.subagent_notification", "compaction.summary",
+  *(f"additional_content.{name}" for name in CODEX_OWN_ENTRIES),
+})
+# And those of what Codex puts in place of an image it could not send (see
+# CODEX_IMAGE_PLACEHOLDERS).
+CODEX_IMAGE_KINDS = frozenset({"images.preparation_error", "images.unsupported", "images.unavailable"})
 # What follows a prompt's words in the model's copy of it, in the stores:
 # nothing, or, in Codex 0.107 (2026-02), the labels <image> and </image>
 # it put around an attached image, whose own piece holds no text. A
@@ -2845,10 +3026,12 @@ CODEX_COPY_TAILS = ("", "<image></image>")
 # the model set every such goal itself, by a create_goal call in a script
 # for its exec tool, the objective a string literal in the script, so the
 # note is accounted for only when a script of the session's that calls
-# create_goal holds its objective so written (see codex_heard). A goal set
-# any other way may be the human's words.
+# create_goal holds its objective so written (see codex_noted). A goal set
+# any other way may be the human's words. The note's wrapper closes once, at
+# its end, so that no words between two notes pass as part of one.
 CODEX_GOAL_NOTE = re.compile(
-  r'<codex_internal_context source="goal">\n.*?\n<objective>\n(.*?)\n</objective>\n.*</codex_internal_context>',
+  r'<codex_internal_context source="goal">\n(?:(?!</codex_internal_context>).)*?\n<objective>\n(.*?)\n</objective>\n'
+  r"(?:(?!</codex_internal_context>).)*</codex_internal_context>",
   re.DOTALL,
 )
 # How a script calls create_goal: by its bare name while the goal tools sat
@@ -2860,7 +3043,7 @@ CODEX_GOAL_CALLS = ("tools.create_goal(", "tools.goals__create_goal(")
 # The note in which Codex 0.177.4 hands the model a thread goal's objective
 # (in codex-rs/ext/goal/src, tool.rs when create_goal sets it and
 # steering.rs each time Codex continues it on its own): a tool output that
-# answers no call and names itself (see CODEX_NOTES), its text the
+# answers no call and names itself (see CODEX_SELF_NAMED), its text the
 # objective, which Codex calls untrusted, whole unless past 10,000 tokens.
 # Like a goal note, it is accounted for only when a script of the
 # session's that calls create_goal, recorded before it, holds the
@@ -2872,28 +3055,20 @@ CODEX_GOAL_OBJECTIVE = ("agent", "goal_objective")
 # tags named for the key goal_objective
 # (codex-rs/core/src/context/world_state/additional_context.rs).
 CODEX_GOAL_OBJECTIVE_MESSAGE = re.compile(r"<external_goal_objective>(.*)</external_goal_objective>", re.DOTALL)
-# The budget lines of a goal note as Codex fills them in
-# (codex-rs/ext/goal/src/steering.rs): the tokens used, the token budget
-# or "none", and the tokens remaining or "unbounded"; and the template's
-# slots they fill.
-CODEX_GOAL_BUDGET = re.compile(
-  r"\n- Tokens used: [0-9]+\n- Token budget: (?:[0-9]+|none)\n- Tokens remaining: (?:[0-9]+|unbounded)\n"
+# A note in which Codex continues a goal without its objective, in the same
+# wrapper: since Codex 0.169 its template goals/continuation.md
+# (codex-rs/ext/goal/templates), the budget filled in, the objective coming
+# as a note of its own (see CODEX_GOAL_OBJECTIVE). Codex writes every word,
+# and reworded it three times in the 28 updates this machine saw from 0.144
+# to 0.178, so no wording is asked for, only that the wrapper closes once,
+# that nothing in it is tagged as an objective, by a tag whose name has
+# always ended so, and that a script of the model's calls create_goal before
+# it. A goal the human sets comes in a wrapper of its own ("user_goal"), and
+# leaves a thread_goal_updated event, whose objective no script then holds.
+CODEX_GOAL_CONTINUED = re.compile(
+  r'<codex_internal_context source="goal">(?:(?!objective>|</codex_internal_context>).)*</codex_internal_context>',
+  re.DOTALL,
 )
-CODEX_GOAL_BUDGET_SLOTS = (
-  "\n- Tokens used: {{ tokens_used }}\n- Token budget: {{ token_budget }}\n- Tokens remaining: {{ remaining_tokens }}\n"
-)
-# SHA-256 of each note in which Codex continues a goal without its
-# objective, its budget lines put back as CODEX_GOAL_BUDGET_SLOTS: since
-# Codex 0.169, goals/continuation.md (codex-rs/ext/goal/templates) in the
-# goal wrapper, the objective coming as a note of its own (see
-# CODEX_GOAL_OBJECTIVE). Every word is Codex's. The one note the stores
-# show (powersums, 2026-12-15) leaves out the template's
-# paragraph on update_plan, as Codex does unless its config turns that
-# tool on (tools.update_plan.enabled, off by default:
-# resolve_update_plan_enabled in codex-rs/core/src/config/mod.rs).
-CODEX_GOAL_CONTINUATIONS = frozenset({
-  "9049fa767010ea4df8e8b11fb43efda69ea255d0513bc72071d44fc2cd63e22e",
-})
 # The statuses Codex gives a thread goal, as it writes them (ThreadGoalStatus
 # in codex-rs/protocol/src/protocol.rs, 0.177.4).
 CODEX_GOAL_STATUSES = frozenset({"active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"})
@@ -2908,29 +3083,26 @@ CODEX_GOAL_STATUS_NOTES = frozenset(
   f'<codex_internal_context source="user_goal">\nUser set goal status: "{status}".\n</codex_internal_context>'
   for status in CODEX_GOAL_STATUSES
 )
-# The notes Codex hands the model as tool outputs that answer no call and
-# name themselves (from Codex 0.171, 2026-11-28), each as namespace, name,
-# and text: those the stores show, no Page open beside the chat and no
-# companion Page selected, and those of fixed text the VS Code extension
-# 26.1212 sends (its table of entries in out/extension.js, survey of
-# 2026-12-16): no edits by the human to a reply's writing blocks (in the
-# stores 27 times as a user-role message, outside any page's repo), the
-# task a Page comment started, and the three platforms for a
-# presentation. Any other tool output that names itself is refused: a
-# Page's editor view or the human's edits to a reply would be one, and so
-# would words sent from another thread.
+# The two entries of the VS Code panel's that can hold the human's words, as
+# they are when they hold none, each as namespace, name and text: no Page
+# selected beside the chat (in the stores), and no edits by the human to a
+# reply's writing blocks (in the stores 27 times as a user-role message,
+# outside any page's repo). A tool output that names itself, but is neither
+# one of these nor named in CODEX_SELF_NAMED, is refused: a Page's editor
+# view or the human's edits to a reply would be one, and so would words sent
+# from another thread.
 CODEX_NOTES = (
-  ("agent", "codex_apps_open_page", '{"page_id":null}'),
   ("agent", "codex_apps_selected_page_part_1_of_1",
    'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}'),
   ("agent", "codex_apps_writing_block_edits",
    "The user manually edited these writing blocks. Treat the following snapshots as the current versions of those"
    " blocks, superseding the earlier assistant output.\n[]"),
-  ("agent", "codex_apps_page_task_chat_reference", "Page comment task"),
-  ("agent", "codex_apps_artifact_platform", "Create the presentation in Google Slides."),
-  ("agent", "codex_apps_artifact_platform", "Create and save a native presentation Page in Spaces."),
-  ("agent", "codex_apps_artifact_platform", "Create the presentation as a PowerPoint (.pptx) file."),
 )
+# How any other tool output that answers no call may name itself, as namespace
+# and name, whatever its text: as a goal's objective, which is then compared
+# with the goals the model set, or an entry that holds nothing typed. A tuple,
+# so that a name of any type is compared, not hashed.
+CODEX_SELF_NAMED = (CODEX_GOAL_OBJECTIVE, *(("agent", name) for name in sorted(CODEX_OWN_ENTRIES)))
 # The notes of fixed text the model may receive in the user role, each the
 # whole of a piece (see codex_heard): every one of CODEX_NOTES as the
 # user-role message it is while Codex's UntrustedAsToolOutput feature is
@@ -2970,9 +3142,8 @@ CODEX_IMAGE_PLACEHOLDERS = frozenset({
 # tools a program offers the model; by the code of 0.140 to 0.142, the
 # versions that wrote one, an agent's message to another
 # (inter_agent_communication). The rest stays refused: thread_goal_updated
-# (a goal may be typed) in every form but the one codex_known admits,
-# its objective held by an earlier script of the model's (see
-# codex_goal_set); entered_review_mode and EnteredReviewMode (a
+# (a goal may be typed) unless an earlier script of the model's holds its
+# objective (see codex_known); entered_review_mode and EnteredReviewMode (a
 # review's instructions may be), FunctionCallOutput (what another thread
 # or a program sends the model as a turn's input), HookPrompt (what a hook
 # says), DynamicToolCall (a client tool's result, which may be the human's
@@ -2998,53 +3169,34 @@ def codex_kind_in(kind: Any, kinds: frozenset[str]) -> bool:
 
 def codex_known(record_type: Any, payload: Mapping[str, Any]) -> bool:
   """Whether a record is of a type, kind, and form the stores show (see
-  CODEX_RECORDS, CODEX_EVENTS, CODEX_RESPONSE_ITEMS, CODEX_NOTES), or of a
+  CODEX_RECORDS, CODEX_EVENTS, CODEX_RESPONSE_ITEMS, CODEX_NOTES), or one
+  that names itself as Codex's own does (CODEX_SELF_NAMED), or of a
   kind Codex's source is shown to write without a person's words
   (CODEX_FORESEEN_RECORDS, CODEX_FORESEEN_EVENTS,
   CODEX_FORESEEN_RESPONSE_ITEMS)."""
   match record_type, payload:
-    # Codex 0.176 writes its automatic approval reviewer's usage in the
-    # parent rollout (guardian_usage_item in core/src/guardian_review.rs).
-    # Its usage_metadata is always null here, but can hold arbitrary JSON
-    # in the protocol. Only the observed accounting fields pass.
-    case "event_msg", {
-      "type": "raw_response_completed", "response_id": str(), "usage_metadata": None,
-      "guardian": {"parent_turn_id": str(), "model": str(), "incomplete_error": bool()} as guardian,
-      "token_usage": dict() as usage,
-    }:
-      return (len(payload) == 5 and len(guardian) == 3 and usage.keys() == {
-        "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-        "output_tokens", "reasoning_output_tokens", "total_tokens",
-      } and all(type(count) is int for count in usage.values()))
-    # Codex 0.177.4 records a change to a thread goal, the human pausing
-    # it, say (ThreadGoalUpdatedEvent in codex-rs/protocol/src/protocol.rs):
-    # ids, the objective, the status, counts, and the event's turn and the
-    # goal's token budget when there are such. Only the objective can hold
-    # words, and codex_exchanges requires a script of the model's that
-    # calls create_goal, recorded before the event, to hold it as a
-    # string literal (see codex_goal_set).
-    case "event_msg", {"type": "thread_goal_updated", "threadId": str(), "goal": {
-      "threadId": str(), "objective": str(), "status": str() as status,
-    } as goal}:
-      counts = goal.keys() - {"threadId", "objective", "status"}
-      return (
-        payload.keys() - {"turnId"} == {"type", "threadId", "goal"}
-        and type(payload.get("turnId", "")) is str
-        and counts - {"tokenBudget"} == {"tokensUsed", "timeUsedSeconds", "createdAt", "updatedAt"}
-        and all(type(goal[count]) is int for count in counts)
-        and status in CODEX_GOAL_STATUSES
+    # Codex 0.177.4 records a change to a thread goal, the human pausing it,
+    # say (ThreadGoalUpdatedEvent in codex-rs/protocol/src/protocol.rs).
+    # Whose goal it is, its objective tells, which codex_exchanges requires
+    # a script of the model's that calls create_goal, recorded before the
+    # event, to hold as a string literal (see codex_goal_set). Any other
+    # text in it but an id or the status may be the human's.
+    case "event_msg", {"type": "thread_goal_updated", "goal": {"objective": _, **goal}, **event}:
+      return all(
+        field in ("threadId", "turnId", "status") or value is None or isinstance(value, int | float)
+        for field, value in [*goal.items(), *event.items()]
       )
     case "event_msg", _:
       return codex_kind_in(payload.get("type"), CODEX_EVENTS | CODEX_FORESEEN_EVENTS)
-    case "response_item", {"type": "message", "role": "user", "content": pieces}:
-      return codex_said(pieces) is not None
+    case "response_item", {"type": "message", "role": "user", "content": _}:
+      return codex_said(payload) is not None
     case "response_item", {"type": "message", "role": str() as role, "content": list() as pieces}:
       return role in CODEX_MESSAGE_PIECES and all(
         isinstance(piece, dict) and codex_kind_in(piece.get("type"), CODEX_MESSAGE_PIECES[role]) for piece in pieces
       )
     case "response_item", {"type": "function_call_output", "name": name}:
       return (payload.get("namespace"), name, payload.get("output")) in CODEX_NOTES or (
-        (payload.get("namespace"), name) == CODEX_GOAL_OBJECTIVE and isinstance(payload.get("output"), str)
+        isinstance(payload.get("output"), str) and (payload.get("namespace"), name) in CODEX_SELF_NAMED
       )
     case "response_item", _:
       return (
@@ -3071,64 +3223,71 @@ def codex_kept(text: str) -> str:
   return text if text.strip() else ""
 
 
-def codex_said(pieces: Any) -> tuple[str, ...] | None:
+def codex_said(payload: Mapping[str, Any]) -> tuple[str | None, ...] | None:
   """The words of a user-role message the model received, its text pieces
-  in order (see codex_heard). None when it holds no list of pieces, or a
-  piece in a form no store shows, which may hold words sourcery would
-  not read: every piece in the stores is text, its type and a string,
-  or an image, its type, a URL and the fields of one of
-  CODEX_IMAGE_EXTRAS. A text piece that is one of
-  CODEX_IMAGE_PLACEHOLDERS stands for an image."""
-  match pieces:
-    case list():
-      said = []
-      for piece in pieces:
-        match piece:
-          case {"type": "input_text", "text": str() as text, **extra} if not extra and text in CODEX_IMAGE_PLACEHOLDERS:
-            pass
-          case {"type": "input_text", "text": str() as text, **extra} if not extra:
-            said.append(text)
-          case {"type": "input_image", "image_url": str(), **extra} if extra in CODEX_IMAGE_EXTRAS:
-            pass
-          case _:
-            return None
-      return tuple(said)
+  in order (see codex_heard), None in place of one that Codex marks as its
+  own (see CODEX_OWN_KINDS). None for the message when it holds no list of
+  pieces, or a piece in a form no store shows, which may hold words sourcery
+  would not read: every piece in the stores is text, its type and a string,
+  or an image, its type, a URL and the fields of one of CODEX_IMAGE_EXTRAS.
+  A text piece that is one of CODEX_IMAGE_PLACEHOLDERS, or that Codex marks
+  so (see CODEX_IMAGE_KINDS), stands for an image. Codex's marks count only
+  when there is one for each piece."""
+  match payload:
+    case {
+      "content": list() as pieces, "internal_chat_message_metadata_passthrough": {"content_item_kinds": list() as kinds},
+    } if len(kinds) == len(pieces):
+      pass
+    case {"content": list() as pieces}:
+      kinds = [None] * len(pieces)
     case _:
       return None
+  said: list[str | None] = []
+  for piece, kind in zip(pieces, kinds, strict=True):
+    match piece:
+      case {"type": "input_text", "text": str() as text, **extra} if not extra and (
+        text in CODEX_IMAGE_PLACEHOLDERS or codex_kind_in(kind, CODEX_IMAGE_KINDS)
+      ):
+        pass
+      case {"type": "input_text", "text": str() as text, **extra} if not extra:
+        said.append(None if codex_kind_in(kind, CODEX_OWN_KINDS) else text)
+      case {"type": "input_image", "image_url": str(), **extra} if extra in CODEX_IMAGE_EXTRAS:
+        pass
+      case _:
+        return None
+  return tuple(said)
+
+
+def codex_noted(piece: str, goal_scripts: Sequence[tuple[int, str]], line: int) -> bool:
+  """Whether a text piece of a user-role message the model received, at
+  line, is a note that Codex injects: by its markers (CODEX_INJECTIONS), or
+  word for word (CODEX_NOTE_MESSAGES), or about a goal that a script of the
+  model's before it set, holding the objective the note names (see
+  codex_goal_set, CODEX_GOAL_NOTE, CODEX_GOAL_OBJECTIVE_MESSAGE), or, when
+  it names none (CODEX_GOAL_CONTINUED), any."""
+  goal = CODEX_GOAL_NOTE.fullmatch(piece) or CODEX_GOAL_OBJECTIVE_MESSAGE.fullmatch(piece)
+  return (
+    any(piece.startswith(start) and piece.endswith(end) for start, end in CODEX_INJECTIONS)
+    or piece in CODEX_NOTE_MESSAGES
+    or goal is not None and codex_goal_set(goal[1], goal_scripts, line)
+    or CODEX_GOAL_CONTINUED.fullmatch(piece) is not None and any(at < line for at, _ in goal_scripts)
+  )
 
 
 def codex_heard(
-  pieces: Sequence[str], prompted: Sequence[str], goal_scripts: Sequence[tuple[int, str]], line: int
+  pieces: Sequence[str | None], prompted: Sequence[str], goal_scripts: Sequence[tuple[int, str]], line: int
 ) -> bool:
   """Whether a user-role message the model received, at line, its text
-  pieces given, is accounted for: notes Codex injects, a piece each (see
-  CODEX_INJECTIONS, CODEX_NOTE_MESSAGES), the model's copy of a prompt
-  the session records (the prompt's words, as codex_kept keeps them, and
-  then one of CODEX_COPY_TAILS), a goal note or objective that a script
-  of the model's before it holds (see codex_goal_set, CODEX_GOAL_NOTE,
-  CODEX_GOAL_OBJECTIVE_MESSAGE), or a goal note holding no objective (see
-  CODEX_GOAL_CONTINUATIONS)."""
-  said = "".join(pieces)
-  goal = CODEX_GOAL_NOTE.fullmatch(said) or CODEX_GOAL_OBJECTIVE_MESSAGE.fullmatch(said)
-  notes = bool(pieces) and all(
-    any(piece.startswith(start) and piece.endswith(end) for start, end in CODEX_INJECTIONS)
-    or piece in CODEX_NOTE_MESSAGES for piece in pieces
+  pieces given as codex_said gives them, is accounted for: notes of Codex's
+  own, a piece each (None, or see codex_noted), or the model's copy of a
+  prompt the session records, whatever pieces Codex marks as its own stand
+  beside it (the prompt's words, as codex_kept keeps them, and then one of
+  CODEX_COPY_TAILS)."""
+  said = "".join(piece for piece in pieces if piece is not None)
+  notes = bool(pieces) and all(piece is None or codex_noted(piece, goal_scripts, line) for piece in pieces)
+  return notes or any(
+    codex_kept(said.removesuffix(tail)) == codex_kept(prompt) for prompt in prompted for tail in CODEX_COPY_TAILS
   )
-  return notes or codex_goal_continued(said) or (
-    any(
-      codex_kept(said.removesuffix(tail)) == codex_kept(prompt) for prompt in prompted for tail in CODEX_COPY_TAILS
-    )
-  ) or (
-    goal is not None and codex_goal_set(goal[1], goal_scripts, line)
-  )
-
-
-def codex_goal_continued(said: str) -> bool:
-  """Whether a user-role message is a note in which Codex continues a goal
-  without its objective (see CODEX_GOAL_CONTINUATIONS): the template, its
-  one budget filled in."""
-  template, budgets = CODEX_GOAL_BUDGET.subn(CODEX_GOAL_BUDGET_SLOTS, said)
-  return budgets == 1 and hashlib.sha256(template.encode()).hexdigest() in CODEX_GOAL_CONTINUATIONS
 
 
 def codex_goal_set(objective: Any, goal_scripts: Sequence[tuple[int, str]], line: int) -> bool:
@@ -3218,6 +3377,7 @@ def codex_exchanges(
   cwd: Any = ""
   attributed = False  # whether the session's cwd was ever the repo's: session_seen hears of it then
   stray = False  # whether a session_meta names an app not in CODEX_FOLDER_ORIGINATORS, or none
+  sources: list[Any] = []  # what began the session, as each session_meta names it (see CODEX_SOURCES)
   model = ""
   effort = ""
   messages: list[Message] = []
@@ -3235,7 +3395,7 @@ def codex_exchanges(
   # pieces codex_said cannot read is heard as None and accounted for by
   # nothing.
   prompted: list[str] = []
-  heard: list[tuple[int, tuple[str, ...] | None]] = []
+  heard: list[tuple[int, tuple[str | None, ...] | None]] = []
   objectives: list[tuple[int, Any]] = []
   goal_scripts: list[tuple[int, str]] = []
   for line_number, record in read_jsonl(path):
@@ -3263,8 +3423,9 @@ def codex_exchanges(
       )
     match record_type:
       case "session_meta":
-        if not codex_include_session(payload, path):
+        if codex_machine_run(payload):
           return [], set()  # nothing in an excluded thread is held for the repo
+        sources.append(payload.get("source"))
         if not isinstance(payload.get("cwd"), str):
           # Says this Codex session names no working
           # directory, by which sourcery tells which project's
@@ -3301,7 +3462,7 @@ def codex_exchanges(
       case "event_msg" if payload.get("type") == "thread_goal_updated" and isinstance(payload.get("goal"), dict):
         objectives.append((line_number, payload["goal"].get("objective")))
       case "response_item" if payload.get("type") == "message" and payload.get("role") == "user":
-        heard.append((line_number, codex_said(payload.get("content"))))
+        heard.append((line_number, codex_said(payload)))
       case "event_msg":
         kind = payload.get("type")
         # A patch that failed to apply changed nothing, so only a
@@ -3341,6 +3502,15 @@ def codex_exchanges(
       case _:
         continue
   if attributed:
+    strange = [source for source in sources if source not in CODEX_SOURCES]
+    if strange:
+      # Says this Codex session has an unrecognized source marker and to add it
+      # deliberately in CODEX_SOURCES or codex_machine_run.
+      raise UserError(
+        f"{LATIN_PREFIX}\n"
+        f"Fons sessionis Codex ignotus: {strange[0]!r} in {path}\n"
+        "Adde hunc fontem consulto in CODEX_SOURCES vel codex_machine_run."
+      )
     unheard = [
       line for line, said in heard if said is None or not codex_heard(said, prompted, goal_scripts, line)
     ] + [line for line, objective in objectives if not codex_goal_set(objective, goal_scripts, line)]
@@ -4165,82 +4335,80 @@ ANTIGRAVITY_FORESEEN_STEPS = {
   116: 129, 117: 130, 119: 132, 120: 134, 121: 135, 122: 136, 123: 137, 124: 138, 125: 139, 126: 141,
   128: 142, 129: 144, 130: 145, 133: 149, 134: 150, 135: 151, 137: 153, 139: 156, 140: 157,
 }
-# Kinds of step 101 (CORTEX_STEP_TYPE_SYSTEM_MESSAGE, payload field 114.3)
-# surveyed as machine notifications; any other kind (e.g. a user-queued
-# message) is refused, but for agent_message (antigravity_system_message).
-ANTIGRAVITY_SYSTEM_KINDS = frozenset({"task_notification"})
-# The tools whose calls the stores show delivering an agent_message
-# (quotidian, 2026-12-11): a parent's invoke_subagent, whose prompt opens
-# the subagent's conversation, and send_message, by which either side
-# replies. In ~/.gemini/bin/agy (utils.DeliverMessages) a message gets the
-# kind agent_message only when its source_metadata names a tool call of a
-# conversation other than the recipient; the CLI sends a person's words to
-# a subagent as a user step (14) instead (HandleSubagentUserInput). The
-# binary's other senders of such messages (a cancelled subagent's notice to
-# its parent, an idle nudge, the swarm's) are refused until a store shows
-# them.
-ANTIGRAVITY_MESSAGE_TOOLS = frozenset({"invoke_subagent", "send_message"})
-# The options the CLI's tool schema offers an invoke_subagent call beside
-# the arguments the stores show (gen_metadata, 2026-12-16): the child's
-# workspace mode and its model, each one of the values the schema names.
-ANTIGRAVITY_LAUNCH_OPTIONS = tuple(
-  dict(workspace, **model)
-  for workspace in ({}, {"Workspace": ("inherit", "branch", "share")})
-  for model in ({}, {"Model": ("inherit", "flash_lite", "flash", "pro")})
+# The application's own notices to an agent (step 101,
+# CORTEX_STEP_TYPE_SYSTEM_MESSAGE, payload field 114), by how they open
+# (the constants of ~/.gemini/bin/agy, 1.6.4, 2026-12-24): what a server
+# restart stopped, background work left running, a subagent that failed,
+# went idle or was cancelled, and a recording made of the browser. The CLI
+# names a message's kind (114.3) by its sender (utils.DeliverMessages): a
+# task_notification comes from a task an agent started, such as a command
+# in the background or a timer, and an agent_message from a tool call in
+# another conversation, words its model wrote. A message of neither has no
+# kind, as these notices have none, but nor has what a person says in a
+# voice call, or what anybody sends with the CLI's command agentapi
+# send-message. So one with no kind passes only as one of these, its sender
+# the system or the conversation it is about. Never add the opening of a
+# text that quotes the human, as the one that starts [BROWSER_HOST_FACTS
+# does. A person's words to a subagent come as a user step (14) instead
+# (HandleSubagentUserInput).
+ANTIGRAVITY_NOTICES = re.compile(
+  r"\[Notice\] |The browser recording has been generated "
+  r"|(?:The subagent|Subagent) .+ (?:encountered an error|has gone idle|went idle|has been explicitly canceled)\b"
 )
-# The CLI's kindless notice when a research subagent exhausted its quota
-# (Sourcery, 2026-12-11). The title names the same agent and the source
-# must identify that child and the parent receiving the notice.
-ANTIGRAVITY_QUOTA = re.compile(
-  r"encountered an error and has either stopped or failed to start execution: "
-  r"RESOURCE_EXHAUSTED \(code 429\): Individual quota reached\. Please upgrade your subscription "
-  r"to increase your limits\. Resets in [0-9]+h[0-9]+m[0-9]+s\."
-)
-# The CLI also sends these server-restart notices without a message kind,
-# paired with the priority (inbox field 5 and its name) each version used.
-# Their default inbox format can carry arbitrary text, so all three copies
-# must match one of these notices and its priority.
-ANTIGRAVITY_RESTARTS = (
-  (
-    2, "MESSAGE_PRIORITY_NORMAL",
-    "[Notice] All your background tasks have been stopped due to server restart. "
-    "Interrupted subagents are being resumed automatically and may report back on their own. "
-    "Please resume your work and restart tasks as needed.",
-  ),
-  (
-    1, "MESSAGE_PRIORITY_LOW",
-    "[Notice] All your subagents and background tasks have been stopped due to server restart. "
-    "If you want a subagent to continue working, it needs to be revived by sending it a new message. "
-    "If resuming work, please check on status and restart as needed.",
-  ),
-)
+# The kinds (114.3) of a system message that is the machine's whatever its
+# words: one from a task an agent started (see above), and those the CLI
+# gives the notes it writes itself, as hidden steps, by the constants of
+# their code (agy 1.6.4, its packages prehooks, planexecute and retrieve): a
+# fixed sentence about a message the human sent while the agent worked, which
+# is a step of its own; the agent's memories that may help; the instructions
+# a folder holds; what a supervising model says of how long the agent looks
+# around; and, in its plan mode, the plan or the report that one model hands
+# the other. No store shows any but the first. Two more stay refused,
+# fork_notice and side_question_boundary, since each heads a copy of another
+# conversation, prompts and all.
+ANTIGRAVITY_OWN_KINDS = frozenset({
+  "task_notification", "steer_framing", "ambient_memory", "directory_customizations", "exploration_budget_v2",
+  "plan_mode_review", "plan_mode_handoff", "plan_mode_handback",
+})
 # Generic tool names (step 132, metadata field 4.2) surveyed as carrying no
 # words from the human; any other tool (e.g. ask_custom_permission) is
 # refused, but for ANTIGRAVITY_ASK and ANTIGRAVITY_FORESEEN_TOOLS.
 # schedule sets a timer whose Prompt the model writes; it fires back into
 # the conversation as a task_notification system message (powersum,
-# 2026-12-06). invoke_subagent and send_message pass model-written prompts
-# and replies between parent and subagent conversations as agent_message
-# system messages (quotidian, 2026-12-11).
+# 2026-12-06). invoke_subagent, whose prompt opens the subagent's
+# conversation, and send_message, by which either side replies, pass
+# model-written words between parent and subagent conversations as
+# agent_message system messages (quotidian, 2026-12-11).
 ANTIGRAVITY_TOOLS = frozenset({
   "read_file", "write_file", "edit_file", "run_command", "manage_task", "update_focus", "update_steps",
-  "schedule", *ANTIGRAVITY_MESSAGE_TOOLS,
+  "schedule", "invoke_subagent", "send_message",
 })
 # The one generic tool whose step holds words from the human: it puts the
 # model's questions to them, and the step's completed interaction holds
 # their answers (quotidian, 2026-12-18), which antigravity_answers reads.
 ANTIGRAVITY_ASK = "ask_question"
 # Generic tools no store shows called, admitted ahead of the stores
-# (2026.12.06-b). Every .db store shows the CLI offering the model the same
-# 18 tools (their definitions, in gen_metadata); these take arguments the
-# model writes and return what the CLI says: defining subagents, listing
-# and killing them, listing plugin accounts, and searching the web or the
-# marketplace. The remaining tools that start another agent whose
-# conversation format no store has shown stay refused, as does step type
-# 127 (invoke subagent): swarm and run_workflow. ask_custom_permission (a
-# permission the human is asked for) stays refused.
+# (2026.12.06-b). The CLI offers the model the same 18 tools in each of the
+# human's conversations in a .db (their definitions, in gen_metadata) and six
+# of them in each subagent's; these take arguments the model writes and return
+# what the CLI says: defining subagents, listing and killing them, listing
+# plugin accounts, and searching the web or the marketplace. The remaining
+# tools that start another agent whose conversation format no store has shown
+# stay refused, as does step type 127 (invoke subagent): swarm and
+# run_workflow. ask_custom_permission (a permission the human is asked for)
+# stays refused. The other names are tools agy 1.6.4 has beside those, by the
+# constants and the calls of each one's code (2026-12-24): the model writes
+# their arguments too, and they turn plan mode on and off, make images and
+# sound, and read files, resources and the agent's memory or change that
+# memory. The rest of its tools stay refused: ask_fg_permission, desktop and
+# webview_browser (the human answers a card), post_message, read_board and
+# swarm_wait (a swarm's), search_transcript (what other conversations hold),
+# call_mcp_tool (an MCP app's input), computer_sandbox_read (untraced) and
+# finish (the words of a reply).
 ANTIGRAVITY_FORESEEN_TOOLS = frozenset({
   "define_subagent", "list_plugin_accounts", "manage_subagents", "search_marketplace", "search_web",
+  "enter_plan_mode", "exit_plan_mode", "generate_image", "generate_music", "generate_speech", "list_directory",
+  "search_files", "list_resources", "read_resource", "memory_read", "memory_search", "memory_write", "memory_delete",
 })
 # Tables surveyed in Antigravity's SQLite (.db) conversation store; an
 # unlisted table may hold transcript data and is refused.
@@ -4315,13 +4483,14 @@ ANTIGRAVITY_META_FIELDS = frozenset({
 ANTIGRAVITY_FORESEEN_META = frozenset({(26, "bytes")})
 # The exception to the refusal above is a .db subagent. Its extra fields
 # (quotidian, 2026-12-11): agent_script (4), parent_conversation_id (5),
-# subagent_spec (8), static_config (10) and nesting_depth (17, 1). Admitted
-# only on .db files carrying the full surveyed subagent mark (5, 8, 17=1,
-# and a single root 6 matching 5 and differing from the subagent itself),
-# whose steps are still validated and refused if any USER_INPUT appears.
-ANTIGRAVITY_SUBAGENT_META_FIELDS = frozenset({
-  (4, "bytes"), (5, "bytes"), (8, "bytes"), (10, "bytes"), (17, 1),
-})
+# subagent_spec (8), static_config (10) and nesting_depth (17), a whole
+# number from 1: 1 for a subagent of the human's own conversation, which is
+# then both its parent and its root (6), and more for a subagent of a
+# subagent, whose parent is not its root (no store shows one). Admitted only
+# on .db files carrying the full mark (5, 6, 8 and 17, the first two naming
+# another conversation), whose steps are still validated and refused if any
+# USER_INPUT appears.
+ANTIGRAVITY_SUBAGENT_META_FIELDS = frozenset({(4, "bytes"), (5, "bytes"), (8, "bytes"), (10, "bytes")})
 # A step's status: 2 running (live in-flight capture); 3 complete; 5 cleared
 # by the application while compacting a long conversation, a cleared
 # prompt keeping in a .db the text items of 19.3 (powersums) and in a .pb
@@ -4387,10 +4556,26 @@ ANTIGRAVITY_STEP_FIELDS = frozenset({
 # Only these step types may carry a nested trajectory, user input or
 # system message. On any other step those payloads would go unread.
 ANTIGRAVITY_STEP_PAYLOADS = {85: 6, ANTIGRAVITY_USER: 19, ANTIGRAVITY_SYSTEM_MESSAGE: 114}
-# A system message's fields (payload 114) that the stores show: the text
-# the model reads (1), its display (2), its kind (3) and its inbox copy (4).
-# Any other, such as media (6), is a shape this tool has not seen.
-ANTIGRAVITY_SYSTEM_FIELDS = frozenset({1, 2, 3, 4})
+# The fields a system message (payload 114) may hold, by the schema of agy
+# 1.6.4, each with those of the message it holds, or None for a value: the
+# text the model reads (1), its display (2), its kind (3), its inbox copy
+# (4), which names its source (12) and, in that, the tool call that sent it
+# (1), and the keys and values that the CLI adds to notes of its own (5).
+# Left out, so that a message holding one is refused: a step it delivers
+# (4.9), which may be a person's; a sidecar, which a person sets up
+# (4.12.2); how a program runs the CLI (4.12.11); a display inside its
+# display (2.10.5); and media (6).
+ANTIGRAVITY_SYSTEM_FIELDS = {
+  1: None,
+  2: dict.fromkeys((1, 2, 4, 5, 6, 7, 8, 9, 11)) | {
+    10: dict.fromkeys((1, 2, 4)) | {3: dict.fromkeys((1, 2, 3, 4, 5))},
+  },
+  3: None,
+  4: dict.fromkeys((1, 2, 3, 4, 5, 6, 10, 11, 13)) | {
+    12: dict.fromkeys((3, 4, 5, 6, 9, 10)) | {1: dict.fromkeys((1, 2, 3, 4))},
+  },
+  5: None,
+}
 # The forms of the human's response to a request of the agent's
 # (CascadeUserInteraction, 147.2) that the schema of agy 1.6.1 gives a
 # single yes-or-no flag (1) and nothing else: opening a browser URL (6),
@@ -4552,168 +4737,40 @@ def antigravity_time(stamp: int | bytes | None) -> dt.datetime:
   return dt.datetime.fromtimestamp(seconds, tz=UTC) + dt.timedelta(microseconds=nanos // 1000)
 
 
-def antigravity_restart(payload: list[tuple[int, int | bytes]], session: str) -> bool:
-  """Recognize the CLI's server-restart notices in their model, display and inbox forms."""
-  if sorted(n for n, _ in payload) != [1, 2, 4]:
-    return False
-  display, inbox = pb_message(payload, 2), pb_message(payload, 4)
-  stamp = antigravity_time(pb_get(inbox, 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
-  return (
-    sorted(n for n, _ in display) == [1, 4, 10]
-    and pb_text(display, 1) == "System Message" and pb_get(display, 4) == 1
-    and sorted(n for n, _ in inbox) == [1, 2, 3, 4, 5, 6, 11]
-    and re.fullmatch(UUID, pb_text(inbox, 1) or "") is not None
-    and pb_text(inbox, 2) == session and pb_text(inbox, 3) == "system" and pb_get(inbox, 11) == 1
-    and any(
-      pb_text(payload, 1) == f"[Message] timestamp={stamp} sender=system priority={priority_name} content={notice}"
-      and pb_message(display, 10) == [(1, notice.encode())]
-      and pb_text(inbox, 4) == notice and pb_get(inbox, 5) == priority
-      for priority, priority_name, notice in ANTIGRAVITY_RESTARTS
-    )
+def antigravity_within(fields: list[tuple[int, int | bytes]], known: Mapping[int, Any]) -> bool:
+  """Whether a message holds only fields `known`, as
+  ANTIGRAVITY_SYSTEM_FIELDS gives those of a system message."""
+  return all(
+    number in known
+    and (known[number] is None or antigravity_within(pb_message([(number, value)], number), known[number]))
+    for number, value in fields
   )
-
-
-def antigravity_task_result(detail: list[tuple[int, int | bytes]]) -> bool:
-  """Whether a notice shows a finished command (114.2.10.3) and nothing
-  else, by the schema agy 1.6.3 embeds (TerminalBlock): the command (1),
-  where it ran (2), its exit code (3) or none, and its output (4), alone or
-  with how many of its lines are left out (5), or no output, as when it
-  printed nothing. The task's display and inbox contain different text."""
-  return len(detail) == 1 and sorted((n, type(v).__name__) for n, v in pb_message(detail, 3)) in [
-    [(1, "bytes"), (2, "bytes"), *code, *output]
-    for code in ([], [(3, "int")])
-    for output in ([], [(4, "bytes")], [(4, "bytes"), (5, "int")])
-  ]
-
-
-def antigravity_call(call: list[tuple[int, int | bytes]]) -> bool:
-  """Call ID, tool name, JSON arguments and optionally a thinking signature."""
-  return (
-    sorted(n for n, _ in call) in ([1, 2, 3], [1, 2, 3, 7])
-    and all(isinstance(value, bytes) for _, value in call)
-    and bool(pb_get(call, 1))
-  )
-
-
-def antigravity_launch(step: list[tuple[int, int | bytes]]) -> tuple[str, str]:
-  """The child ID and the agent's name in a completed invoke_subagent
-  result (140.2.3.9.5): its role and type, each one line of text, joined
-  as the CLI joins them in its notices. The model's tool call (5.4) names
-  the same role and type."""
-  call = pb_message(pb_message(step, 5), 4)
-  result = pb_message(pb_message(step, 140), 2)
-  child = pb_message(pb_message(pb_message(result, 3), 9), 5)
-  cid, role, kind = pb_text(child, 1), pb_text(child, 2), pb_text(child, 3)
-  if not (
-    sorted(n for n, _ in child) == [1, 2, 3, 4, 5] and all(isinstance(v, bytes) for _, v in child)
-    and re.fullmatch(UUID, cid)
-    and all(name and name.isprintable() and name.strip() == name for name in (role, kind))
-    and antigravity_call(call)
-    and matches_json(json.loads(pb_text(call, 3), object_pairs_hook=unique_keys),
-                     tuple({"Prompt": str, "Role": role, "TypeName": kind} | o for o in ANTIGRAVITY_LAUNCH_OPTIONS))
-  ):
-    # Says the record of the subagent's launch has an unknown form.
-    raise ValueError("forma initii subagentis ignota")
-  return cid, f"{role} ({kind})"
 
 
 def antigravity_system_message(
-  payload: list[tuple[int, int | bytes]], session: str, conversation_root: str | None,
-  launches: list[list[tuple[int, int | bytes]]],
+  payload: list[tuple[int, int | bytes]], root: str | None, parent: str | None
 ) -> bool:
-  """Check task notifications, messages between agents and quota notices.
-  A task notification can hold just the model text and kind. With an
-  inbox, its kind alone cannot rule out an embedded step (114.4.9)."""
-  fields = sorted(n for n, _ in payload)
-  kind = pb_text(payload, 3)
-  task = kind in ANTIGRAVITY_SYSTEM_KINDS
-  if task and fields == [1, 3]:
-    return pb_text(payload, 1).startswith("[Message] ")
-  display, inbox = pb_message(payload, 2), pb_message(payload, 4)
+  """Whether a system message is a machine's: by its kind (see
+  ANTIGRAVITY_OWN_KINDS), or, having none, by its sender and its opening
+  (see ANTIGRAVITY_NOTICES), in a conversation whose metadata names this
+  root (6) and this parent (5). A root that its source names (114.4.12.6)
+  must be that root. An agent's message must name one, that root or that
+  parent; and one that tells of a launch (invoke_subagent) needs a parent,
+  which only a subagent's metadata names: a conversation that a launch
+  opened, not marked as a subagent's, could put the model's prompt on the
+  page as the human's."""
+  inbox = pb_message(payload, 4)
   source = pb_message(inbox, 12)
-  title = pb_text(display, 1)
-  sender, content = pb_text(inbox, 3), pb_text(inbox, 4)
-  stamp = antigravity_time(pb_get(inbox, 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
-  # Only low-priority command notifications set both hide flags.
-  low = task and pb_get(inbox, 5) == 1
-  priority = "LOW" if low else "HIGH"
-  if not (
-    fields in ([1, 2, 4], sorted(ANTIGRAVITY_SYSTEM_FIELDS))
-    and sorted(n for n, _ in display) == ([1, 4, 10] if low else [1, 10])
-    and sorted(n for n, _ in inbox) == ([1, 2, 3, 4, 5, 6, 10, 11, 12] if low else [1, 2, 3, 4, 5, 6, 10, 12])
-    and (not low or pb_get(display, 4) == pb_get(inbox, 11) == 1)
-    and re.fullmatch(UUID, pb_text(inbox, 1) or "") is not None
-    and pb_text(inbox, 2) == session and (low or pb_get(inbox, 5) == 3)
-    and isinstance(pb_get(source, 5), int) and pb_get(source, 9) == 1
-    and pb_text(source, 6) == conversation_root
-    and pb_message(inbox, 10) == [(1, pb_get(display, 1))]
-    and pb_text(payload, 1) == f"[Message] timestamp={stamp} sender={sender} priority=MESSAGE_PRIORITY_{priority} content={content}"
-  ):
-    return False
-  source_fields = sorted(n for n, _ in source)
-  detail = pb_message(display, 10)
-  if task:
-    # The task is the conversation's own. Its root, checked above against
-    # the metadata, is the conversation itself or, in a subagent, the
-    # parent (powersums, 2026-12-15).
-    if not (pb_text(source, 4) == session and sender == f"{session}/task-{pb_get(source, 5)}"):
-      return False
-    if source_fields == [4, 5, 6, 9]:
-      return not low and (len(detail) == 1 and pb_text(detail, 1) is not None or antigravity_task_result(detail))
-  elif detail != [(1, pb_get(inbox, 4))]:
-    return False
-  if kind is None:
-    # Quotidian's roles include punctuation and digits. The launch
-    # supplies the literal name, so no pattern has to guess its limits.
-    child = pb_text(source, 4)
-    agents = [agent for cid, agent in map(antigravity_launch, launches) if cid == child]
-    if len(agents) != 1:
-      return False
-    agent = agents[0]
-    prefix = f'The subagent {agent} with id "{child}" '
-    return (
-      sender == "system" and title == f"Error from {agent}"
-      and source_fields == [4, 5, 6, 9] and child != session and pb_text(source, 6) == session
-      and content.startswith(prefix) and ANTIGRAVITY_QUOTA.fullmatch(content, len(prefix)) is not None
-    )
-  tool = pb_message(source, 1)
-  call = pb_message(tool, 3)
-  name = pb_text(call, 2)
-  if not (
-    source_fields == [1, 4, 5, 6, 9]
-    and sorted(n for n, _ in tool) == [1, 2, 3]
-    and antigravity_call(call)
-    and pb_text(tool, 1) == pb_text(source, 4)
-    and pb_get(tool, 2) == pb_get(source, 5)
-  ):
-    return False
-  arguments = json.loads(pb_text(call, 3), object_pairs_hook=unique_keys)
-  if task:
-    # run_command's arguments with any of the options its schema offers
-    # (gen_metadata, 2026-12-16) that are numbers or flags: a notice
-    # timeout, whether to bypass the sandbox, and whether the command is
-    # a daemon.
-    command = dict(CommandLine=str, WaitMsBeforeAsync=int, toolSummary=str)
-    return name == "run_command" and antigravity_task_result(detail) and any(
-      matches_json(arguments, command | timeout | sandbox | daemon)
-      for timeout in ({}, {"NotificationTimeoutSeconds": int})
-      for sandbox in ({}, {"BypassSandbox": bool})
-      for daemon in ({}, {"IsDaemon": bool})
-    )
-  # The stores show the parent launching a research subagent and the
-  # child reporting back. The call holds its id (1), name (2), arguments
-  # (3) and optionally a thinking signature (7).
-  if name == "invoke_subagent":
-    root, args = sender, tuple({"Prompt": content, "Role": str, "TypeName": str} | o
-                               for o in ANTIGRAVITY_LAUNCH_OPTIONS)
-  else:
-    root, args = session, {"Message": content, "Recipient": session}
-  return (
-    kind == "agent_message" and name in ANTIGRAVITY_MESSAGE_TOOLS
-    and sender not in ("", "system", session)
-    and sender == pb_text(source, 4)
-    and pb_text(source, 6) == root
-    and matches_json(arguments, args)
+  sender = pb_text(inbox, 3)
+  tool = pb_text(pb_message(pb_message(source, 1), 3), 2)
+  told = pb_text(source, 6)
+  kind, own = pb_text(payload, 3), told in (None, root)
+  return antigravity_within(payload, ANTIGRAVITY_SYSTEM_FIELDS) and (
+    kind in ANTIGRAVITY_OWN_KINDS and own
+    or kind == "agent_message" and told is not None and told in (root, parent)
+    and (tool != "invoke_subagent" or parent is not None)
+    or kind is None and own and sender is not None and sender in ("system", pb_text(source, 4))
+    and ANTIGRAVITY_NOTICES.match(pb_text(inbox, 4) or "") is not None
   )
 
 
@@ -4812,41 +4869,41 @@ def antigravity_answers(step: list[tuple[int, int | bytes]]) -> tuple[str, tuple
   return antigravity_asked(pb_message(pb_message(interaction, 2), 22))
 
 
-# Every paste is described as image.png, and its MIME label (see
-# ANTIGRAVITY_LABELS) may misname a JPEG, as Quotidian's of 2026-12-13
-# does. Require the upload's name and bytes to agree before using its
-# media type on the page.
-# A paste's Media holds the fields every one in the stores holds (MIME
-# type 1, inline data 2, description 4, path 5, thumbnail 6) and may hold
-# those the schema shows to be numbers, enums or a digest: duration 7,
-# page and time spans 11 to 14, frame rate 15, resolution 16, sheet 20,
-# size and digest 23, and where the reference came from 24.
+# A pasted or attached image's MIME label may misname it, as that of
+# Quotidian's JPEG of 2026-12-13 does. Require the upload's name and bytes to
+# agree before using its media type on the page. An image's Media holds the
+# fields every one in the stores holds (MIME type 1, inline data 2, description
+# 4, path 5, thumbnail 6) and may hold those the schema shows to be numbers,
+# enums or a digest: duration 7, page and time spans 11 to 14, frame rate 15,
+# resolution 16, sheet 20, size and digest 23, and where the reference came
+# from 24. Its description is the image file's own name (by the panel's code in
+# agy 1.6.4): image.png for each paste in the stores, as Chromium calls one,
+# screenshot.png or .jpg for the built-in browser's, or that of a file
+# attached.
 ANTIGRAVITY_MEDIA_FIELDS = frozenset({1, 2, 4, 5, 6})
 ANTIGRAVITY_MEDIA_EXTRAS = frozenset({7, 11, 12, 13, 14, 15, 16, 20, 23, 24})
 # Each upload's suffix, media type, and the marks its format opens and
 # closes with. A JPEG opens with its start marker and a segment's marker
 # (FF D8 FF), whatever the segment: Quotidian's first upload opens with its
 # quantization table (DB), most encoders and cameras with JFIF (E0) or
-# Exif (E1).
+# Exif (E1). A WebP opens with its container's mark, the size of all that
+# follows it ({size}, here), and its own; it closes with none. No store shows
+# one, but by the panel's code one attached can stay one.
 ANTIGRAVITY_UPLOADS = {
   ".png": ("png", b"\x89PNG\r\n\x1a\n", b"\0\0\0\0IEND\xaeB\x60\x82"),
   ".jpg": ("jpeg", b"\xff\xd8\xff", b"\xff\xd9"),
+  ".webp": ("webp", b"RIFF{size}WEBP", b""),
 }
-# The MIME label (19.9.1) the stores show on an upload of each suffix. agy
-# before 1.6.1 labelled every paste image/png, a JPEG too (Quotidian,
-# 2026-12-13); 1.6.1 labels a JPEG image/jpeg (Quotidian, 2026-12-18). The
-# page takes an image's type from its upload's suffix and marks, never
-# from the label.
-ANTIGRAVITY_LABELS = {".png": ("image/png",), ".jpg": ("image/png", "image/jpeg")}
 
 
 def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   """CortexStepUserInput.media (19.9 in agy's protobuf schema). The
   powersums .db stores the MIME type (1), empty inline_data (2), the
-  paste's description (4), an absolute path (5) and a JPEG thumbnail
+  image's name (4), an absolute path (5) and a JPEG thumbnail
   (6). Only the file in this conversation's uploads holds the original.
-  The MIME type is one the stores show for the upload's suffix
-  (ANTIGRAVITY_LABELS)."""
+  The page takes the image's type from the upload's suffix and marks (see
+  ANTIGRAVITY_UPLOADS), never from the MIME type: agy before 1.6.1
+  labelled every paste image/png, a JPEG too."""
   if not isinstance(value, bytes):
     # Says prompt media must be a message.
     raise ValueError("19.9: nuntius requiritur")
@@ -4856,9 +4913,8 @@ def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   if (
     len(numbers) != len(set(numbers)) or set(numbers) - ANTIGRAVITY_MEDIA_FIELDS - ANTIGRAVITY_MEDIA_EXTRAS
     or ANTIGRAVITY_MEDIA_FIELDS - set(numbers) or uri is None
-    or pb_text(fields, 1) not in ANTIGRAVITY_LABELS.get(Path(uri).suffix, ())
-    or pb_get(fields, 2) != b"" or pb_text(fields, 4) != "image.png"
-    or not isinstance(pb_get(fields, 6), bytes)
+    or Path(uri).suffix not in ANTIGRAVITY_UPLOADS
+    or pb_get(fields, 2) != b"" or not all(isinstance(pb_get(fields, number), bytes) for number in (4, 6))
   ):
     # Says this prompt attachment has an unknown form.
     raise ValueError(f"19.9: forma adiuncti ignota {numbers}")
@@ -4877,6 +4933,7 @@ def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   except OSError as exc:
     raise unopened(upload, exc) from exc
   mime, start, end = ANTIGRAVITY_UPLOADS[upload.suffix]
+  start = start.replace(b"{size}", max(len(data) - 8, 0).to_bytes(4, "little"))
   if not (data.startswith(start) and data.endswith(end)):
     # Says the file lacks the start or end of an image of the named type.
     raise ValueError(f"19.9: initium aut finis imaginis {mime.upper()} deest: {upload}")
@@ -5015,11 +5072,11 @@ def antigravity_parse(
   own = session.encode("utf-8")
   unknown = seen - ANTIGRAVITY_META_FIELDS - ANTIGRAVITY_FORESEEN_META
   roots = {value for n, value in meta_blob if n == 6} - {own}
-  parent = pb_get(meta_blob, 5)
+  depth = pb_get(meta_blob, 17)
   subagent = (
-    path.suffix == ".db" and unknown <= ANTIGRAVITY_SUBAGENT_META_FIELDS
-    and bool(parent) and parent != own and pb_get(meta_blob, 6) == parent
-    and bool(pb_get(meta_blob, 8)) and pb_get(meta_blob, 17) == 1
+    path.suffix == ".db" and unknown <= ANTIGRAVITY_SUBAGENT_META_FIELDS | {(17, depth)}
+    and all(pb_get(meta_blob, n) not in (None, b"", own) for n in (5, 6))
+    and bool(pb_get(meta_blob, 8)) and isinstance(depth, int) and depth >= 1
     and all(pb_get(meta_blob, n) != b"" for n in (4, 10))
   )
   if (unknown or roots) and not subagent:
@@ -5052,14 +5109,13 @@ def antigravity_parse(
     # A conversation carrying no workspace yields no prompt; reporting it
     # to session_seen lets check_sessions catch a previously read session
     # whose user steps or workspace fields disappeared in a format change.
-    # A launch in a system message can still contradict the metadata.
-    # Quota notices also need the tool steps that launched the helpers.
+    # A launch in a system message can still contradict the metadata, and
+    # answers to the agent's questions can come in an unknown form.
     steps = [step for step in steps if pb_get(step, 1) in (ANTIGRAVITY_SYSTEM_MESSAGE, ANTIGRAVITY_TOOL)]
   if folder is not None and not under_dir(folder, repo, path):
     return [], set()
   messages: list[Message] = []
   holdings: set[Holding] = set()
-  launches = []
   # ask_question is a tool of the human's own conversations: no store
   # shows a subagent putting questions to the human, so in a subagent's
   # conversation the call is refused like any tool not surveyed.
@@ -5142,8 +5198,7 @@ def antigravity_parse(
       msg_kind = pb_text(payload, 3)
       # A system message the application emptied keeps no payload at all.
       emptied = status == ANTIGRAVITY_EMPTIED and payload == []
-      root = pb_text(meta_blob, 6)
-      if not (emptied or antigravity_restart(payload, session) or antigravity_system_message(payload, session, root, launches)):
+      if not (emptied or antigravity_system_message(payload, pb_text(meta_blob, 6), pb_text(meta_blob, 5))):
         # Says a system message is of an unknown form, giving its kind and
         # fields.
         raise ValueError(f"nuntius systematis ignotus: {msg_kind!r}, campi {sorted(n for n, _ in payload)}")
@@ -5151,8 +5206,6 @@ def antigravity_parse(
       if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS | asking:
         # Says a step calls an unknown tool.
         raise ValueError(f"instrumentum ignotum: {tool!r}")
-      if tool == "invoke_subagent" and status == 3:
-        launches.append(step)
       response = pb_message(pb_message(step, 147), 2)
       if tool == ANTIGRAVITY_ASK and status == 3 and pb_get(response, 22) is None and not pb_get(response, 24):
         # Says a finished ask_question call records neither a list of
@@ -5843,256 +5896,6 @@ def wakatime_state(path: Path) -> bool:
   return path.name.endswith(".jsonl.wakatime") and WAKATIME_STATE.fullmatch(bytes_of(path)) is not None
 
 
-# The compaction requests Claude Code may log, SHA-256 of the full UTF-8
-# text. The model call logs of Claude Code 2.1.345 to 2.1.351 show seven,
-# each assembled from the binary's own strings: a base request (b7ec...)
-# and three optional parts. One is a notice that the system requested the
-# summary, with the parenthesis saying where in the message the request
-# starts (8c10..., 2.1.345) or without it (e22a..., 2.1.346). The other two
-# are passages on an earlier summary, first seen, with the notice without
-# its parenthesis, in sourcery's own second compaction under 2.1.347
-# (061c...). The notice's body comes in two wordings, and each binary from
-# 2.1.347 to 2.1.352 holds both. The second drops a sentence and says that
-# any "Additional Instructions" in the request still apply, first seen,
-# with the parenthesis and both passages, in crashla's second compaction
-# under 2.1.351 (b195...). Every combination of these pieces passes, twenty
-# in all (dreeves, 2026-12-14: "ok" to checking the request piece by
-# piece), so a request no store shows passes too when it is one of them.
-# Each is the base with the passages inserted at its characters 1856 (749
-# characters) and 5201 (141) and the notice at 2428 (619 with its
-# parenthesis and 536 without in the first wording, 551 and 468 in the
-# second); diff a log's requests to recover the pieces. The harness can
-# append additional instructions, so neither the user record's flags nor a
-# prefix establishes who wrote its words.
-CLAUDE_COMPACT_PROMPTS = frozenset({
-  "b7ecf2682becae542a4b7201fa755ffdee7743478a1dfaff954d507287e9ea04",
-  "e183109ba15f3a730dc6a225ab2717fcd785b3f75361254559e5b59b6f11d38e",
-  "8c10e99181407687c855536627a64c1ebdb470767644992a77a64203e14d6d4b",
-  "9b927faf3da3beb7c2ae74370abaa687d77c596006e4733c4f47b6c21a150837",
-  "e22ab50b7b979a29bee314179cdd412ab232d2f288ec862c935df2e6f1eea937",
-  "a2c16faab458b441b6e296c80ebb069137b25062921cb6d91b001d7374f8e3b1",
-  "9ad193ed4ba03dfc086d6bde4fc1349bd4dc562fc7d313566c1adc1205560c66",
-  "948d8ad46f26589b65cefe0161e200b776d7dfb9e3d940cddaa214d87d9bbd1a",
-  "d07df32ae49a03f05159375847413b12ca53a87fa6425e118ea10a035b86f082",
-  "aea13164397b728174b0bf16e48aa2f89f86efa96505e608972ca957aa500af0",
-  "2e2656822adc9254273b1501b182507a0fd0f74068b9d43c95bc41f520d08bf9",
-  "061c15484873ccd3203dd0ceda34ea7e88ea1a19bb9c00e3402d4a74c1e1f4fe",
-  "9db22486986ce97cd82cb71176a48509767d92189d4eaebb73cb8c16815b0953",
-  "596aed759373823e88f02aeca3aea87c2c9165d7698517ef23426d6b199b6a64",
-  "5f708ed88ef827c186be46732e4aa26d54837c1661b7520e59b08a48867d9bd0",
-  "b195450592508d5ed0b45faa40b13b135bc3f5610c408045affc6710294b24ed",
-  "5cbb1bbec78fdcfdac5579a52631fc4fb801187d60e5e6907f5cce85480f9d42",
-  "e663b497809ea03b8784ed413dee9666ae9353bd310c18f7dd84ef1e1c45efc3",
-  "32b7a236bf67e9f82ccb117e87bf8040531c4ab08f46586f360d6fc8a3d8d0d4",
-  "db1043474a91e9ec1bfb3df419ec6a68c694e85d71e8e085191ae25dd7dbcf80",
-})
-
-# The efforts a compaction call can carry. A call runs at its session's
-# effort, and Claude Code's session transcripts show max, xhigh, high and
-# medium. The 2.1.346 binary refuses any effort but those and low ("effort
-# must be one of low, medium, high, xhigh, max"). None holds words.
-CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
-# The entry points a compaction may copy from its session, each an app a
-# person types into: the VS Code extension and the desktop app, the two
-# the stores show on session rows (2026-12-16), and the terminal (`cli`: by
-# the cli.js of Claude Code 2.0.0, whose code can be read, a session not
-# in print mode whose output is a terminal). None holds words. Claude
-# Code 2.1.348 names 26 more in its table of entry points (find it by
-# searching extension.js for `ccrHostExempt`), and a host can set any text
-# through CLAUDE_CODE_ENTRYPOINT. Those stay refused: some are how a
-# program starts Claude Code (print mode, its SDKs, the GitHub action, a
-# benchmark, scheduled triggers), the rest are not traced, and sourcery
-# tells whose words a prompt is by each row's origin, never by its
-# session's entry point.
-CLAUDE_ENTRYPOINTS = ("claude-vscode", "claude-desktop", "cli")
-# The slug Claude Code gives a session, naming its plan file
-# (plans/<slug>.md), which the rows of its transcript and of its
-# compaction log carry: three words, or three words, "-of-" and a
-# session's ID. Every row's slug in the stores has one of these forms
-# (2026-12-18), save four of seven words, all written by 2.1.231, and its
-# three words come one from each of three fixed lists, in order, which
-# the extension.js of Claude Code's VS Code extension holds (2.1.351).
-# There qNe draws three new words from them when a session is forked, and
-# Grn keeps the "-of-" ending and ID of the slug forked, so a fork's slug
-# may name another session; every such ID in the stores is the session's
-# own. Neither form holds a word a person typed.
-CLAUDE_SLUG = re.compile(rf"[a-z]+-[a-z]+-[a-z]+(?:-of-{UUID})?")
-
-
-def claude_compaction_calls(path: Path, repo: Path) -> bool:
-  """Whether path is a Claude compaction log, which holds no prompt. A
-  log of unknown form is refused where it may belong to repo, as a
-  transcript's record of unknown type is, and passed over where every
-  row places it in another repo."""
-  try:
-    return claude_compaction_form(path)
-  except OSError as exc:
-    raise unopened(path, exc) from exc
-  except UserError:
-    if claude_compaction_elsewhere(path, repo):
-      return True
-    raise
-
-
-def claude_compaction_elsewhere(path: Path, repo: Path) -> bool:
-  """Whether the compaction log at path belongs to other repos alone: it
-  holds a row, and every row is a JSON object naming a working directory,
-  none of them under repo. A row naming none cannot be placed, so the log
-  may be the repo's."""
-  places = []
-  try:
-    with path.open("rb") as stream:
-      for line in stream:
-        match json.loads(line.decode("utf-8"), object_pairs_hook=unique_keys):
-          case {"cwd": str() as place} if place:
-            places.append(place)
-          case _:
-            return False
-  except ValueError:
-    return False
-  return places != [] and not any(under_dir(place, repo, path) for place in places)
-
-
-def claude_compaction_form(path: Path) -> bool:
-  """Each compaction appends three sidechain records: request metadata,
-  the harness's exact compaction prompt and response accounting."""
-  if path.parts[-3:] != ("subagents", "model-calls", "calls.jsonl.record"):
-    return False
-
-  # Fields that hold no words take any value the 2.1.347 binary names for
-  # them (survey of 2026-12-16): its build kinds, the API's service tiers
-  # and speeds, any region, its two kinds of iteration, and the two shapes
-  # it writes usage in, the second ending after fallback_credit. An
-  # iteration names a model, or null, while Claude Code asks for a fallback
-  # model with the compaction, and has no such field when it does not, as
-  # in etherpad's log from 2026-12-23 (UTC) on (2.1.355).
-  # An answered call keeps the one stop reason the stores show: the
-  # 2.1.348 binary follows a summary cut off at the output limit with up
-  # to three requests asking again, whose rows no store shows. An aborted
-  # call logs only its request ID and the two flags, as one of etherpad's
-  # did 38 seconds after its request, the session compacting again 80
-  # seconds later (2026-12-17, Claude Code 2.1.347); or, its answer begun,
-  # a null stop reason too and the tokens counted so far, as one of
-  # quotidian's did after 95 seconds (2026-12-22, 2.1.355).
-  common = dict(isSidechain=True, agentId="model-calls", sessionId=path.parents[2].name, timestamp=str,
-                uuid=str, userType=("external", "ant"), entrypoint=CLAUDE_ENTRYPOINTS, cwd=str, version=str,
-                gitBranch=str)
-  tokens = dict(input_tokens=int, output_tokens=int, cache_read_input_tokens=int, cache_creation_input_tokens=int)
-  cache = {"ephemeral_5m_input_tokens": int, "ephemeral_1h_input_tokens": int}
-  iteration = dict(**tokens, cache_creation=cache, type=("message", "compaction"))
-  short = dict(**tokens, output_tokens_details={"thinking_tokens": int},
-               server_tool_use={"web_search_requests": int, "web_fetch_requests": int},
-               iterations=ListOf((iteration, dict(iteration, model=(None, str))), 1), fallback_credit=None)
-  service = dict(cache_creation=cache, service_tier=("standard", "priority", "batch"), inference_geo=str,
-                 speed=("standard", "fast"))
-  came = dict(requestId=str, isAborted=False, isAnswered=True, stop_reason="end_turn", usage=(dict(short, **service), short))
-  aborted = dict(requestId=str, isAborted=True, isAnswered=False)
-  begun = dict(aborted, stop_reason=None, usage=dict(tokens, **service))
-  # A subagent's compaction, logged in its session's file, names the
-  # subagent in the run it summarizes, and may ask for thinking shown
-  # otherwise; the binary names these four displays, and thinking with a
-  # token budget. The runs summarized, any number, come before the
-  # request's own.
-  summarized = {"first": str, "last": str, "count": int}
-  displays = ("updates", "omitted", "summarized", "highlights")
-  sent = {
-    "model": str, "max_tokens": int,
-    "thinking": ({"type": "adaptive", "display": displays},
-                 {"type": ("adaptive", "enabled"), "display": displays, "budget_tokens": int}),
-    "output_config": {"effort": str}, "betas": ListOf(str), "turns": [{"role": "user", "uuid": str}],
-    "from": {"runs": list, "edited": []},
-    "digest": str,
-  }
-  shapes = [
-    dict(type="attachment", attachment=dict(type="model_call", source="compact", sent=sent)),
-    dict(type="user", isMeta=True, promptId=str, message=dict(role="user", content=str)),
-    dict(type="attachment", attachment=dict(type="model_call", source="compact", came=(came, aborted, begun))),
-  ]
-  # A row's data-flow marks (see CLAUDE_RECORDS): dataFlowOn, true or
-  # false, and on the prompt row isUntagged, true. Every row in the
-  # stores held its marks until, on 2026-12-17 (UTC), each session
-  # written since stopped writing them, under 2.1.347 and 2.1.348 alike.
-  # They hold no words, so each row may hold its own marks or none.
-  marks = [dict(dataFlowOn=bool), dict(dataFlowOn=bool, isUntagged=True), dict(dataFlowOn=bool)]
-  # A call is a chain of its three rows: the request starts it with no
-  # parent, and each later row names the row before it. Two compactions
-  # running at once interleave their rows, as two subagents' did in
-  # sourcery's own session (2026-12-16), so a row joins the call whose
-  # last row it names. The IDs in calls still open are distinct, so no row
-  # can take over another call's place. A call may lack its response,
-  # because it is still running or because it never ended, which nothing
-  # here tells apart: in the stores a response holds only a request ID,
-  # two flags, a stop reason and token counts, and the reply the binary can
-  # add to it (`came.content`) is the model's and stays refused. No call
-  # may lack its prompt, which could hold words a person typed; in the
-  # stores Claude Code writes the prompt within 22 ms of the request and
-  # the response 51 to 110 seconds later (52 calls, 2026-12-17). Every row
-  # present is checked, and a line that lacks its line break or is no JSON
-  # is refused, even a last one still being written. The file must hold a
-  # row, and line numbers are absolute.
-  calls = {}  # the ID of the last row of each call still open: that call
-  live = set()  # the IDs of the rows of calls still open
-  number = 0
-  try:
-    with path.open("rb") as stream:
-      for number, line in enumerate(stream, 1):
-        row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_keys)
-        match row:
-          case {"parentUuid": None}:
-            call = dict(header=dict(common, parentUuid=None), ids=[], first=number)
-          case {"parentUuid": str() as parent} if parent in calls:
-            call = calls.pop(parent)
-          case _:
-            raise ValueError
-        header = call["header"]
-        part = len(call["ids"]) + 1
-        # A call's rows may all carry the session's slug (CLAUDE_SLUG).
-        # Any other slug stays outside the exact shape.
-        match part, row:
-          case 1, {"slug": str() as slug} if CLAUDE_SLUG.fullmatch(slug):
-            header["slug"] = slug
-        shape = header | shapes[part - 1]
-        if (not line.endswith(b"\n") or not matches_json(row, (shape, shape | marks[part - 1]))
-            or not row["uuid"] or row["uuid"] in live):
-          raise ValueError
-        # A session can span an upgrade. Each call belongs to one release,
-        # 2.1.345 or later.
-        if claude_release(row["version"]) < (2, 1, 345):
-          raise ValueError
-        if part == 1:
-          call["version"] = row["version"]
-          request = row["attachment"]["sent"]
-          runs = request["from"]["runs"]
-          if not (len(runs) >= 2 and all(matches_json(r, (summarized, dict(summarized, agentId=str))) for r in runs[:-1])
-                  and matches_json(runs[-1], {"first": str, "last": str, "count": 1, "agentId": "model-calls"})
-                  and request["output_config"]["effort"] in CLAUDE_EFFORTS
-                  and runs[-1]["first"] and runs[-1]["first"] == request["turns"][0]["uuid"] == runs[-1]["last"]):
-            raise ValueError
-        if row["version"] != call["version"]:
-          # Says the Claude Code versions in one compaction call disagree.
-          raise UserError(
-            f"{LATIN_PREFIX}\n"
-            f"Versiones Claude Code in uno compendio dissentiunt:\n{path}:{call['first']}\n{path}:{number}"
-          )
-        if part == 2 and hashlib.sha256(row["message"]["content"].encode()).hexdigest() not in CLAUDE_COMPACT_PROMPTS:
-          raise ValueError
-        header["parentUuid"] = row["uuid"]
-        call["ids"].append(row["uuid"])
-        live.add(row["uuid"])
-        calls[row["uuid"]] = call
-        if part == len(shapes):
-          del calls[row["uuid"]]
-          live.difference_update(call["ids"])
-      # Cite the row to come when the file holds none or a call lacks its prompt.
-      if number == 0 or any(len(call["ids"]) < 2 for call in calls.values()):
-        number += 1
-        raise ValueError
-  except ValueError as exc:
-    # Says this Claude Code compaction record has an unknown form.
-    raise UserError(f"{LATIN_PREFIX}\n" f"Forma recordi compendii Claude Code ignota: {path}:{number}") from exc
-  return True
-
-
 def unread_file(path: Path, agent: str, forms: str) -> UserError:
   """The refusal of a file in an agent's transcript store that is in none
   of the forms sourcery reads there. Codex began compressing its rollouts,
@@ -6394,28 +6197,30 @@ def collect(
       # to: one whose folder a whole line names, or any when none names a
       # folder, since the cut line may be the session's first prompt.
       inside = reading["queried"].values()
-      if path.suffix == ".jsonl" and (any(inside) or not inside):
+      if path.suffix != ".zst" and (any(inside) or not inside):
         refuse_cut_line(path)
     if settled(stamp, looked):
       keep(path, reading)
     gather(held(path, reading))
 
   # Claude Code keeps its transcripts as .jsonl files among other files
-  # of every kind (workflow artifacts, memory notes); one named past
-  # ".jsonl" (compressed, say) is a transcript sourcery would not read,
-  # unless it is the WakaTime plugin's state or Claude's compaction log.
+  # of every kind (workflow artifacts, memory notes), and its log of the
+  # requests it makes to compact a conversation as a .jsonl.record file of
+  # the same records (see CLAUDE_INSTRUCTIONS). One named past ".jsonl" in
+  # another way (compressed, say) is a transcript sourcery would not read,
+  # unless it is the WakaTime plugin's state.
   for root in roots.claude:
     if require_dir(root):
       for path in store_files(root):
-        if ".jsonl." in path.name and not (wakatime_state(path) or claude_compaction_calls(path, repo)):
-          raise unread_file(path, "Claude Code", ".jsonl")
-        if path.suffix == ".jsonl":
+        if path.name.endswith((".jsonl", ".jsonl.record")):
           consult(
             path,
             lambda file, report, queried: claude_exchanges(path, repo, file, report, queried),
             session_file,
             lambda session, held, stray: seen("Claude Code", session, path, held, stray),
           )
+        elif ".jsonl." in path.name and not wakatime_state(path):
+          raise unread_file(path, "Claude Code", ".jsonl, .jsonl.record")
   for root in roots.codex:
     if require_dir(root):
       for directory in codex_session_dirs(root):
