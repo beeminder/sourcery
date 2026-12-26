@@ -14407,6 +14407,75 @@ class CliQuals(Fixture):
     finally:
       ace.antigravity_key = original_key
 
+  def test_conversation_closed_while_a_run_reads_it_is_read_whole(self):
+    # Replicata: Antigravity holds a conversation open, its last prompt in
+    # the .db-wal alone, and closes it while a run is at work, so that
+    # SQLite moves that prompt into the .db and takes the .db-wal and the
+    # .db-shm away: once the run has copied the .db, or the .db-wal, in both
+    # cases right after one more prompt; or once the run has copied the .db
+    # a second time, SQLite having emptied the .db-wal into it the first; or
+    # once it has read the conversation, before it comes to the two files in
+    # its list of the folder. Expectata: exit 0, every prompt on the page.
+    # Resultata (2026.12.24-a): exit 2, refusing a file that was no longer
+    # there; and with that refusal alone gone, exit 0 without the last
+    # prompts, and nothing said.
+    copy2, read = shutil.copy2, ace.antigravity_exchanges
+    for number, (plan, prompts) in enumerate((
+      ([(".db", ["later"])], ["first", "last", "later"]), ([(".db-wal", ["later"])], ["first", "last", "later"]),
+      ([(".db", ["later"]), (".db", ["latest"])], ["first", "last", "later", "latest"]), ([("read", [])], ["first", "last"]),
+    )):
+      with open_ag_db(self.antigravity_root, "conv-1", [aguser("first", T0)], workspace=self.repo.as_uri()) as path:
+        live = sqlite3.connect(path)
+      live.execute("PRAGMA journal_mode=WAL")
+
+      def add(words):
+        step = ace.pb_get(ace.wire(aguser(words, f"2026-03-01T11:00:0{prompts.index(words)}.000Z")), 2)
+        with live:
+          live.execute("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)",
+                       (prompts.index(words), *(ace.pb_get(ace.wire(step), n) for n in (1, 4, 5)), step))
+
+      def reached(moment):
+        if [moment] == [when for when, _ in plan[:1]]:
+          for words in plan.pop(0)[1]:
+            add(words)
+          live.execute("PRAGMA wal_checkpoint(TRUNCATE)") if plan else live.close()
+
+      def copying(source, target):
+        copy2(source, target)
+        reached(Path(source).suffix)
+
+      def reading(*given):
+        found = read(*given)
+        reached("read")
+        return found
+
+      add("last")
+      wal, page = path.with_suffix(".db-wal"), self.tmp / str(number) / "sourcery.html"
+      self.assertTrue(wal.is_file())
+      page.parent.mkdir()
+      with self.subTest(plan=plan[:]), unittest.mock.patch.object(shutil, "copy2", copying), \
+           unittest.mock.patch.object(ace, "antigravity_exchanges", reading):
+        self.generate(page)
+        self.assertEqual((plan, wal.exists()), ([], False))
+        rows = ledger_rows(page.with_name(f"sourcery.{LOGIN}.jsonl"))
+        self.assertEqual([row["prompt"] for row in rows[1:]], prompts)
+
+  def test_write_ahead_log_that_cannot_be_read_refused(self):
+    # Replicata: a conversation whose last prompt is in the .db-wal alone,
+    # which this user may not read, or in whose place is a folder.
+    # Expectata: exit 2 naming the .db-wal, nothing written. Resultata, had
+    # any trouble with it been taken for its absence: exit 0 without the
+    # prompt, and nothing said.
+    with open_ag_db(self.antigravity_root, "conv-1", [aguser("first", T0)], workspace=self.repo.as_uri()) as path:
+      wal = path.with_suffix(".db-wal")
+    args = [str(self.repo), str(self.tmp / "out.html")]
+    wal.write_bytes(b"")
+    wal.chmod(0)
+    self.assertIn(str(wal), self.refused(args))
+    wal.unlink()
+    wal.mkdir()
+    self.assertIn(str(wal), self.refused(args))
+
   def test_antigravity_original_reaches_ledger_and_page_and_may_not_go_missing(self):
     # Replicata: the .db holds a thumbnail and the path of the upload.
     # Export once, then lose the upload. Expectata: the original in both
@@ -14423,6 +14492,142 @@ class CliQuals(Fixture):
       self.assertNotIn(str(upload), html)
       upload.unlink()
       self.assertIn(str(upload), self.refused([str(self.repo), str(page)]))
+
+  def test_what_the_application_clears_from_a_prompt_stays_on_the_page(self):
+    # Replicata: a run while a conversation is whole. Then the application
+    # clears its first steps, a few or all, which leaves a prompt its words
+    # and takes its images, and a comment typed on an artifact
+    # (ClearTrajectoryStep in the CLI's binary, agy 1.6.4), and sourcery
+    # runs again. Expectata: the page and the ledger as they were, to the
+    # byte, also where one prompt or every one is an image alone, with an
+    # empty item for its words (19.3) or with none, or where two
+    # conversations hold the same prompts; and with such a comment among
+    # them, every prompt as it was. Nothing deleted. Resultata
+    # (2026.12.24-a): the images gone from both and not a word said, and a
+    # prompt of an image alone gone whole.
+    def turns(cid):
+      black = agmedia(agupload(self.antigravity_root, cid))
+      white = agmedia(agupload(self.antigravity_root, cid, "media_1797018926891_12345678.png", AG_WHITE))
+      return {
+        "look": [aguser("look", T0, extra=white + black), agplanner(T0, T0, T1, text="first")],
+        "image": [aguser("", T1, extra=black), agplanner(T1, T1, T2, text="second")],
+        "image, no item": [aguser(None, T1, extra=pbb(2, "") + black), agplanner(T1, T1, T2, text="second")],
+        "comment": [aguser(None, T1, click="typed on a plan"), agplanner(T1, T1, T2, text="second")],
+        "last": [aguser("last", T2), agplanner(T2, T2, T3, text="third")],
+      }
+
+    typed = {"look": ("look", [AG_WHITE, AG_BLACK]), "image": ("", [AG_BLACK]), "image, no item": ("", [AG_BLACK]),
+             "comment": ("typed on a plan", []), "last": ("last", [])}
+    for number, (cids, *prompts) in enumerate((
+      (["conv-1"], "look", "last"), (["conv-1"], "look", "image", "last"), (["conv-1"], "look", "image, no item", "last"),
+      (["conv-1"], "image"), (["conv-1"], "look", "comment", "last"), (["conv-1", "conv-2"], "look", "image", "last"),
+    )):
+      page = self.tmp / str(number) / "sourcery.html"
+      page.parent.mkdir()
+      for cleared in range(2 * len(prompts) + 1):
+        with self.subTest(cids=cids, prompts=prompts, cleared=cleared), contextlib.ExitStack() as stack:
+          for cid in cids:
+            steps = [step for prompt in prompts for step in turns(cid)[prompt]]
+            stack.enter_context(open_ag_db(
+              self.antigravity_root, cid, [*map(agcleared, steps[:cleared]), *steps[cleared:]], workspace=self.repo.as_uri()
+            ))
+          out, html = self.generate(page)
+          self.assertEqual(counts_in(out), [[len(prompts), f"{LOGIN}: {len(prompts)}"], [0]])
+          ledger = page.with_name(f"sourcery.{LOGIN}.jsonl")
+          self.assertEqual([(row["prompt"], row["images"]) for row in ledger_rows(ledger)[1:]], [*map(typed.get, prompts)])
+          if cleared == 0:
+            whole = html, ledger.read_bytes()
+          if "comment" not in prompts:
+            self.assertEqual((html, ledger.read_bytes()), whole)
+
+  def test_only_a_cleared_prompts_own_row_gives_it_an_image(self):
+    # Replicata: a prompt with no image, and three with one that are like it
+    # in two of agent, time and words: one of Claude Code's, one typed
+    # later, and one of other words typed at the same instant in another
+    # conversation. After a run, the application clears both
+    # conversations, and sourcery runs again. Expectata: the page and the
+    # ledger as they were, to the byte. Resultata, had two of the three been
+    # enough: another prompt's image on the first.
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+    write_jsonl(self.claude_root / "p" / "s.jsonl", [cu([{"type": "text", "text": "look"}, picture], cwd=str(self.repo))])
+    black, white = (
+      agmedia(agupload(self.antigravity_root, cid, image=image)) for cid, image in (("conv-1", AG_BLACK), ("conv-2", AG_WHITE))
+    )
+    first, second = [aguser("look", T0), aguser("look", T1, extra=black)], [aguser("other", T0, extra=white)]
+    page, ledger = self.tmp / "sourcery.html", self.tmp / f"sourcery.{LOGIN}.jsonl"
+    found = []
+    for state in (lambda whole: whole, agcleared):
+      with open_ag_db(self.antigravity_root, "conv-1", [*map(state, first)], workspace=self.repo.as_uri()), \
+           open_ag_db(self.antigravity_root, "conv-2", [*map(state, second)], workspace=self.repo.as_uri()):
+        self.generate(page)
+      found.append((page.read_bytes(), ledger.read_bytes()))
+    self.assertEqual(sorted((row["provider"], row["prompt"], len(row["images"])) for row in ledger_rows(ledger)[1:]), [
+      ("Antigravity", "look", 0), ("Antigravity", "look", 1), ("Antigravity", "other", 1), ("Claude Code", "look", 1),
+    ])
+    self.assertEqual(*found)
+
+  def test_image_that_a_whole_prompts_record_lacks_goes(self):
+    # Replicata: the runner's ledger gives an image to a prompt whose record
+    # stands whole in the store with none, or with another, as a mistake of
+    # a reader's since mended would: a prompt of Claude Code's and two of
+    # Antigravity's. Expectata: the next run writes the ledger and the page
+    # as the stores have them. Resultata, had the ledger lent its images to
+    # any prompt: a wrong image that no run takes away.
+    write_jsonl(self.claude_root / "p" / "s.jsonl", [cu("claude prompt", cwd=str(self.repo))])
+    media = agmedia(agupload(self.antigravity_root))
+    page, ledger = self.tmp / "sourcery.html", self.tmp / f"sourcery.{LOGIN}.jsonl"
+    with open_ag_db(self.antigravity_root, "conv-1", [aguser("plain", T1), aguser("look", T2, extra=media)],
+                    workspace=self.repo.as_uri()):
+      self.generate(page)
+      right = page.read_bytes(), ledger.read_bytes()
+      head, *rows = ledger.read_text(encoding="utf-8").splitlines()
+      wrong = [json.dumps(json.loads(row) | {"images": [AG_WHITE]}) for row in rows]
+      ledger.write_text("".join(f"{line}\n" for line in (head, *wrong)), encoding="utf-8")
+      self.generate(page)
+    self.assertEqual((page.read_bytes(), ledger.read_bytes()), right)
+
+  def test_prompt_of_an_image_alone_emptied_in_a_sealed_store_keeps_its_reply(self):
+    # Replicata: a run while a .pb conversation is whole, one of its prompts
+    # an image alone; then the application empties that prompt and its
+    # reply, of which it leaves no words in a .pb, and sourcery runs again.
+    # Expectata: the page and the ledger as they were, to the byte.
+    # Resultata, had the prompt taken its image back from the ledger as one
+    # of a .db does, whose replies keep their words: the reply gone.
+    ws, media = self.repo.as_uri(), agmedia(agupload(self.antigravity_root))
+    page, ledger = self.tmp / "sourcery.html", self.tmp / f"sourcery.{LOGIN}.jsonl"
+    found = []
+    for steps, named in (
+      ([aguser("", T0, workspace=ws, extra=media), agnotify(T0, T0, T1, "early reply")], ["conv-1"]),
+      ([aguser(None, T0, status=5), agstep(82, T0, None, None, model=None, status=5)], []),
+    ):
+      write_ag(self.antigravity_root, "conv-1", agconv([*steps, aguser("later prompt", T2, workspace=ws)]))
+      self.generate(page, *named)
+      found.append((page.read_bytes(), ledger.read_bytes()))
+    self.assertEqual([(row["prompt"], row["reply"], row["images"]) for row in ledger_rows(ledger)[1:]],
+                     [("", "early reply", [AG_BLACK]), ("later prompt", "", [])])
+    self.assertEqual(*found)
+
+  def test_ledger_of_two_rows_of_a_cleared_prompt_lends_the_image_of_either(self):
+    # Replicata: a merge of two branches leaves the ledger with two rows of
+    # one prompt, the first read while it was whole, with its image, and the
+    # other once the application had cleared it, by a sourcery that then
+    # dropped the image; in either order. The store holds the prompt
+    # cleared. Expectata: one row, with the image. Resultata, had the row
+    # without an image counted as the ledger's copy: the image gone from the
+    # page and the ledger, and nothing said.
+    steps = [aguser("look", T0, extra=agmedia(agupload(self.antigravity_root))), agplanner(T0, None, None, text="reply")]
+    page, ledger = self.tmp / "sourcery.html", self.tmp / f"sourcery.{LOGIN}.jsonl"
+    with open_ag_db(self.antigravity_root, "conv-1", steps, workspace=self.repo.as_uri()):
+      self.generate(page)
+    head, whole = ledger.read_text(encoding="utf-8").splitlines(keepends=True)
+    plain = json.dumps(json.loads(whole) | {"images": []}) + "\n"
+    self.assertNotEqual(plain, whole)
+    with open_ag_db(self.antigravity_root, "conv-1", [*map(agcleared, steps)], workspace=self.repo.as_uri()):
+      for name, rows in {"whole first": [whole, plain], "whole last": [plain, whole]}.items():
+        with self.subTest(name):
+          ledger.write_text("".join([head, *rows]), encoding="utf-8")
+          self.generate(page)
+          self.assertEqual([(row["prompt"], row["images"]) for row in ledger_rows(ledger)[1:]], [("look", [AG_BLACK])])
 
   def test_antigravity_jpeg_upload_with_png_paste_label_the_stores_show_passes(self):
     # Replicata: Quotidian step 389 labels a paste image.png and image/png,
@@ -18283,6 +18488,30 @@ def agtask(created, conv, root, *, owner=None, sender=None, recipient=None, inde
   return pbm(2, pbv(1, 101), pbv(4, 3), agmeta(created, model=None), payload)
 
 
+def agcleared(whole):
+  """What the application leaves of a step of a .db once it has cleared it,
+  by the CLI's code (ClearTrajectoryStep, agy 1.6.4): its type, its
+  metadata and the status 5; of a prompt (19) the text items; of a reply
+  (20) its words and id; of a generic tool (140) how its result is shown;
+  of a system message (114) that has an inbox copy, a mark that hides it
+  and, of the source, two conversations' ids, a step's number and a kind.
+  Of an error (24) it leaves a few short texts, which this does not, since
+  no reader looks at them; and of any other step the stores show, nothing."""
+  def only(fields, *numbers):
+    return b"".join((pbv if isinstance(value, int) else pbb)(n, value) for n, value in fields if n in numbers)
+
+  step = ace.pb_message(ace.wire(whole), 2)
+  message = ace.pb_message(step, 114)
+  source = only(ace.pb_message(ace.pb_message(message, 4), 12), 4, 5, 6, 9)
+  left = {
+    14: pbm(19, only(ace.pb_message(step, 19), 3)),
+    15: pbm(20, only(ace.pb_message(step, 20), 1, 15)),
+    101: pbm(114, pbm(2, pbv(4, 1)), pbm(4, pbb(12, source) if source else b"")) if ace.pb_get(message, 4) else b"",
+    132: pbm(140, pbm(2, only(ace.pb_message(ace.pb_message(step, 140), 2), 3))),
+  }.get(ace.pb_get(step, 1), b"")
+  return pbm(2, only(step, 1, 5), pbv(4, ace.ANTIGRAVITY_EMPTIED), left)
+
+
 @contextlib.contextmanager
 def open_ag_db(
   root, cid, wrapped_steps, workspace=None, live_wal=False, extra_sql=(), step_overrides=None, meta=b"",
@@ -19111,6 +19340,154 @@ class AntigravityQuals(Fixture):
       exchanges, held = ace.antigravity_exchanges(path, self.repo)
     self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
     self.assertEqual(held, {("Antigravity", utc(T0))})
+
+  def cleared(self, message, *, status=5, workspace=True, parent=None, root=None, first="p"):
+    """What the reader gives a conversation, conv-1, of one prompt, one
+    reply and, between them, a system message of this status that holds the
+    bytes `message`. With `parent`, the conversation is a subagent's, whose
+    root is `root`, and holds no prompt."""
+    step = pbm(2, pbv(1, 101), pbv(4, status), agmeta(T1, model=None), message)
+    steps = [*([] if parent else [aguser(first, T0)]), step, agplanner(T1, None, None, text="r")]
+    meta = pbb(5, parent) + pbm(8, pbb(1, "research")) + pbv(17, 1) if parent else b""
+    with open_ag_db(self.tmp, "conv-1", steps, workspace=self.repo.as_uri() if workspace else None, meta=meta,
+                    root_cid=root) as path:
+      return ace.antigravity_exchanges(path, self.repo)
+
+  def test_cleared_system_messages_without_words_pass(self):
+    # Replicata: the application clears the first steps of a long
+    # conversation (status 5; powersums, 2026-12-25), and all it leaves of a
+    # system message is a mark that hides it and, of its source, the ids of
+    # the sending conversation and of its root, the sending step's number
+    # and a kind; or less of that, but the root's id; or no source, as of a
+    # restart's notice, which names none (ClearTrajectoryStep in the CLI's
+    # binary, agy 1.6.4); or, as another release might, a flag, a number, a
+    # time or an id more.
+    # Also in a subagent's conversation, whose root is its parent or not,
+    # and in one of no workspace. Expectata: the exchange around it reaches
+    # the page. Resultata (2026.12.24-a): every run of the repo refused,
+    # with no words of anybody's in what it stopped at.
+    hidden = pbm(2, pbv(4, 1))
+    def forms(sender, root):
+      source = {4: pbb(4, sender), 5: pbv(5, 9), 6: pbb(6, root), 9: pbv(9, 1)}
+      return {
+        "nothing": b"", "nothing in it": pbm(114), "no source": pbm(114, hidden, pbm(4)),
+        "its source": pbm(114, hidden, pbm(4, pbm(12, *source.values()))),
+        **{f"its source without {n}": pbm(114, hidden, pbm(4, pbm(12, *(v for k, v in source.items() if k != n))))
+           for n in (4, 5, 9)},
+        "of its source the root": pbm(114, hidden, pbm(4, pbm(12, source[6]))),
+        "a flag more": pbm(114, pbm(2, pbv(4, 1), pbv(11, 1)), pbm(4)),
+        **{f"{n} more in the inbox": pbm(114, hidden, pbm(4, field, pbm(12, *source.values()))) for n, field in {
+          "an id": pbb(1, "12345678-abcd-4321-9abc-123456789abc"), "a recipient": pbb(2, "conv-1"),
+          "a priority": pbv(5, 3), "a time": agstamp(6, T1), "a flag": pbv(11, 1), "a strategy": pbv(13, 2),
+        }.items()},
+        **{f"{n} more in its source": pbm(114, hidden, pbm(4, pbm(12, *source.values(), pbv(n, 1)))) for n in (3, 10)},
+      }
+    for sender in ("conv-1", "sub-1"):
+      for name, message in forms(sender, "conv-1").items():
+        with self.subTest(name, sender=sender):
+          exchanges, held = self.cleared(message)
+          self.assertEqual([(e.prompt, e.reply) for e in exchanges], [("p", "r")])
+          self.assertEqual(held, {("Antigravity", utc(T0))})
+          self.assertEqual(self.cleared(message, workspace=False), ([], set()))
+    for root, told in (("parent-1", "parent-1"), ("root-1", "root-1"), ("root-1", "parent-1")):
+      for name, message in forms("parent-1", told).items():
+        with self.subTest(name, root=root, told=told):
+          self.assertEqual(self.cleared(message, parent="parent-1", root=root), ([], set()))
+
+  def test_cleared_system_messages_that_hold_more_refused(self):
+    # Replicata: a cleared system message that still holds what may be a
+    # person's words, or a mark of who sent it that sourcery does not know;
+    # one whose source names a third conversation as its root, or none,
+    # which every source in the stores names, as where a launch opened a
+    # conversation not marked as a subagent's, whose prompt is then a
+    # model's; and what is left of a cleared one in a step that is not
+    # cleared. Expectata: each refused, naming the file, also in a
+    # subagent's conversation and in one of no workspace. Resultata, had
+    # the status alone been looked at: passed, and nothing said.
+    hidden, words = pbm(2, pbv(4, 1)), "typed words"
+    def forms(root):
+      source = pbm(12, pbb(4, root), pbv(5, 9), pbb(6, root), pbv(9, 1))
+      return pbm(114, hidden, pbm(4, source)), {
+        "the text": pbm(114, pbb(1, words), hidden, pbm(4, source)),
+        **{f"{n} on the page": pbm(114, pbm(2, pbv(4, 1), field), pbm(4, source)) for n, field in {
+          "a title": pbb(1, words), "a text": pbb(2, words), "a prefix": pbb(5, words), "an icon": pbb(6, words),
+          "a key": pbb(7, words), "progress": pbm(8, pbb(3, words)), "parts": pbm(9, pbb(1, words)),
+          "a block": pbm(10, pbb(1, words)), "a field no schema has": pbb(12, words),
+        }.items()},
+        "an unseen kind": pbm(114, hidden, pbb(3, "user_queued_message"), pbm(4, source)),
+        **{f"{n} in the inbox": pbm(114, hidden, pbm(4, field, source)) for n, field in {
+          "a sender": pbb(3, "user"), "the text": pbb(4, words), "a step": pbm(9, aguser(words, T1)),
+          "a title": pbm(10, pbb(1, words)), "a field no schema has": pbb(14, words),
+        }.items()},
+        **{f"{n} in its source": pbm(114, hidden, pbm(4, pbm(12, pbb(4, root), pbb(6, root), field))) for n, field in {
+          "a call": pbm(1, pbb(1, root), pbm(3, pbb(2, "run_command"), pbb(3, words))),
+          "a sidecar": pbm(2, pbb(1, words)), "how it was run": pbv(11, 1), "a field no schema has": pbb(12, words),
+        }.items()},
+        "keys and values": pbm(114, hidden, pbm(4, source), pbm(5, pbb(1, "said"), pbb(2, words))),
+        "media": pbm(114, hidden, pbm(4, source), pbm(6, pbb(1, "image/png"))),
+        "a field no schema has": pbm(114, hidden, pbm(4, source), pbb(7, words)),
+        "another conversation's root": pbm(114, hidden, pbm(4, pbm(12, pbb(4, "conv-2"), pbv(5, 9), pbb(6, "conv-2"), pbv(9, 1)))),
+        "no root": pbm(114, hidden, pbm(4, pbm(12, pbb(4, root), pbv(5, 9), pbv(9, 1)))),
+      }
+    def refused(message, **place):
+      with self.assertRaises(ace.UserError) as caught:
+        self.cleared(message, **place)
+      self.assertIn("conv-1.db", str(caught.exception))
+    for root, place in (("conv-1", {}), ("conv-1", {"workspace": False}), ("parent-1", {"parent": "parent-1", "root": "parent-1"}),
+                        ("root-1", {"parent": "parent-1", "root": "root-1"})):
+      left, cases = forms(root)
+      self.cleared(left, **place)  # passes, so that what each case adds is what it is refused for
+      for name, message in cases.items():
+        with self.subTest(name, **place):
+          refused(message, **place)
+    for status in sorted((ace.ANTIGRAVITY_STATUSES | ace.ANTIGRAVITY_LIVE) - {ace.ANTIGRAVITY_EMPTIED}):
+      for name, message in {"its source": forms("conv-1")[0], "no source": pbm(114, hidden, pbm(4)), "nothing": b""}.items():
+        with self.subTest(name, status=status):
+          refused(message, status=status)
+    launch = ace.pb_message(ace.wire(agcleared(agmessage(T1, "conv-1", "parent-1", tool="invoke_subagent"))), 2)
+    for root in (None, False):
+      for name, message in {"naming its root": pbb(114, ace.pb_get(launch, 114)),
+                            "naming none": pbm(114, hidden, pbm(4, pbm(12, pbb(4, "parent-1"), pbv(5, 9), pbv(9, 1))))}.items():
+        with self.subTest("a launch", root=root, message=name):
+          refused(message, first="words a model wrote", root=root)
+
+  def test_conversation_the_application_cleared_reads_as_it_did_whole(self):
+    # Replicata: the application clears a conversation's steps from the
+    # first on, a few or all (powersums: 458 of 2523, and 1597 of 3577):
+    # prompts, replies, tool calls that were granted and asked for a
+    # permission, messages from a command, from another conversation and
+    # from the CLI, with a source and with none, and machine steps.
+    # Expectata: wherever the clearing stopped, the same prompts, replies,
+    # models and times as when all was whole. Resultata (2026.12.24-a):
+    # refused from the first message that had an inbox copy.
+    notice = "[Notice] All your background tasks have been stopped due to server restart."
+    kept = (pbb(1, "12345678-abcd-4321-9abc-123456789abc"), pbb(2, "conv-1"), pbb(3, "system"), pbb(4, notice),
+            pbv(5, 1), agstamp(6, T1), pbv(11, 1))
+    steps = [
+      aguser("first prompt", T0),
+      agtool("run_command", T0, T0, T1, extra=AG_GRANTS + agdecision(pbv(1, 1))),
+      agtask(T1, "conv-1", "conv-1"),
+      agtool("invoke_subagent", T1, T1, T1),
+      agmessage(T1, "conv-1", "sub-1"),
+      agsysmsg("task_notification", T1),
+      *(agstep(101, T1, None, None, model=None, payload=pbm(114, pbb(1, notice), pbm(2, pbb(1, "Notice")), pbm(4, *kept, source)))
+        for source in (b"", pbm(12, pbb(4, "conv-1"), pbb(6, "conv-1"), pbv(9, 1)))),
+      agstep(23, T1, T1, T2, model=None),
+      agplanner(T1, T1, T2, text="first reply", model=1535, extra=pbb(15, "resp-1")),
+      aguser("second\nprompt ", T2),
+      agstep(17, T2, None, None, model=None, payload=pbm(24, pbm(3, pbb(1, "overloaded")))),
+      agplanner(T2, T2, T3, text="second reply", model=1535),
+    ]
+    def read(cleared):
+      with open_ag_db(self.tmp, "conv-1", [*map(agcleared, steps[:cleared]), *steps[cleared:]],
+                      workspace=self.repo.as_uri()) as path:
+        exchanges, held = ace.antigravity_exchanges(path, self.repo)
+      return [dataclasses.astuple(e) for e in exchanges], held
+    whole = read(0)
+    self.assertEqual([row[4:6] for row in whole[0]], [("first prompt", "first reply"), ("second\nprompt ", "second reply")])
+    for cleared in range(1, len(steps) + 1):
+      with self.subTest(cleared=cleared):
+        self.assertEqual(read(cleared), whole)
 
   def tasked(self, *, low=False, tool="run_command", index=9, sender="conv-1/task-9", session="conv-1",
              inbox_extra=b"", source_extra=b"", display_extra=b"", extra=b"", model="done",

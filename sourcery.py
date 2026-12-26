@@ -112,7 +112,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.24-a"
+VERSION = "2026.12.25-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -4493,11 +4493,14 @@ ANTIGRAVITY_FORESEEN_META = frozenset({(26, "bytes")})
 ANTIGRAVITY_SUBAGENT_META_FIELDS = frozenset({(4, "bytes"), (5, "bytes"), (8, "bytes"), (10, "bytes")})
 # A step's status: 2 running (live in-flight capture); 3 complete; 5 cleared
 # by the application while compacting a long conversation, a cleared
-# prompt keeping in a .db the text items of 19.3 (powersums) and in a .pb
-# nothing; 6 cancelled and 7 failed, both seen only on the agent's own
-# steps, whose words and spans still count; and 12 interrupted, which no
-# store shows and which the schema (CortexStepStatus, agy 1.5.32) sets
-# beside them. Any other status is a shape this tool has not seen.
+# prompt keeping in a .db the text items of 19.3 alone (powersums), without
+# its images (see `pictured` in antigravity_parse), and in a .pb nothing,
+# and a cleared system message none of its words (see
+# ANTIGRAVITY_CLEARED_FIELDS); 6 cancelled and 7 failed, both seen only on
+# the agent's own steps, whose words and spans still count; and 12
+# interrupted, which no store shows and which the schema (CortexStepStatus,
+# agy 1.5.32) sets beside them. Any other status is a shape this tool has
+# not seen.
 ANTIGRAVITY_EMPTIED = 5
 ANTIGRAVITY_ENDED = frozenset({3, ANTIGRAVITY_EMPTIED, 6, 7, 12})
 ANTIGRAVITY_STATUSES = ANTIGRAVITY_ENDED | {2}
@@ -4575,6 +4578,18 @@ ANTIGRAVITY_SYSTEM_FIELDS = {
     12: dict.fromkeys((3, 4, 5, 6, 9, 10)) | {1: dict.fromkeys((1, 2, 3, 4))},
   },
   5: None,
+}
+# The fields a system message may still hold once the application has
+# cleared it (ANTIGRAVITY_EMPTIED). None holds words. By the code of agy
+# 1.6.4 (ClearTrajectoryStep), a message without an inbox copy keeps nothing,
+# and one with it is marked hidden (2.4) and keeps, of its source, four
+# fields where they were set: the ids of the conversation that sent it
+# (4.12.4) and of that one's root (4.12.6), the number of the sending step
+# (4.12.5) and a kind of content (4.12.9). The other fields here are a whole
+# message's flags, numbers, time and ids, which another release may keep.
+ANTIGRAVITY_CLEARED_FIELDS = {
+  2: dict.fromkeys((4, 11)),
+  4: dict.fromkeys((1, 2, 5, 6, 11, 13)) | {12: dict.fromkeys((3, 4, 5, 6, 9, 10))},
 }
 # The forms of the human's response to a request of the agent's
 # (CascadeUserInteraction, 147.2) that the schema of agy 1.6.1 gives a
@@ -4748,7 +4763,7 @@ def antigravity_within(fields: list[tuple[int, int | bytes]], known: Mapping[int
 
 
 def antigravity_system_message(
-  payload: list[tuple[int, int | bytes]], root: str | None, parent: str | None
+  payload: list[tuple[int, int | bytes]], status: int | bytes | None, root: str | None, parent: str | None
 ) -> bool:
   """Whether a system message is a machine's: by its kind (see
   ANTIGRAVITY_OWN_KINDS), or, having none, by its sender and its opening
@@ -4758,19 +4773,24 @@ def antigravity_system_message(
   parent; and one that tells of a launch (invoke_subagent) needs a parent,
   which only a subagent's metadata names: a conversation that a launch
   opened, not marked as a subagent's, could put the model's prompt on the
-  page as the human's."""
+  page as the human's. Of a message that the application has cleared (by
+  its step's status) neither the words are left nor its kind: it passes if
+  it holds nothing more (see ANTIGRAVITY_CLEARED_FIELDS) and its source, if
+  it has one, names that root or that parent."""
   inbox = pb_message(payload, 4)
   source = pb_message(inbox, 12)
   sender = pb_text(inbox, 3)
   tool = pb_text(pb_message(pb_message(source, 1), 3), 2)
   told = pb_text(source, 6)
   kind, own = pb_text(payload, 3), told in (None, root)
+  kin = told is not None and told in (root, parent)
   return antigravity_within(payload, ANTIGRAVITY_SYSTEM_FIELDS) and (
     kind in ANTIGRAVITY_OWN_KINDS and own
-    or kind == "agent_message" and told is not None and told in (root, parent)
-    and (tool != "invoke_subagent" or parent is not None)
+    or kind == "agent_message" and kin and (tool != "invoke_subagent" or parent is not None)
     or kind is None and own and sender is not None and sender in ("system", pb_text(source, 4))
     and ANTIGRAVITY_NOTICES.match(pb_text(inbox, 4) or "") is not None
+    or status == ANTIGRAVITY_EMPTIED and (kin or not source)
+    and antigravity_within(payload, ANTIGRAVITY_CLEARED_FIELDS)
   )
 
 
@@ -4961,16 +4981,23 @@ def antigravity_db_load(
   path: Path,
 ) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
   """Load a SQLite .db Antigravity conversation as (session, meta_blobs,
-  steps). Copies the database and any live WAL sidecars into a temporary
-  directory so reading never writes into or locks the store."""
+  steps). Copies the database and its write-ahead log, if there is one, into
+  a temporary directory so reading never writes into or locks the store."""
   with tempfile.TemporaryDirectory() as tmp:
-    copy = Path(tmp) / path.name
+    copy, wal = Path(tmp) / path.name, path.with_name(path.name + "-wal")
+    copied = copy.with_name(wal.name)
     try:
-      shutil.copy2(path, copy)
-      for suffix in ("-wal", "-shm"):
-        sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists():
-          shutil.copy2(sidecar, copy.with_name(copy.name + suffix))
+      # SQLite adds steps to the .db-wal and moves them into the .db from
+      # time to time, and as Antigravity closes the conversation, when it
+      # then deletes the .db-wal. Copies made on either side of such a move
+      # could both lack its steps, so both are made again for as long as the
+      # .db changes under them.
+      stamp = None
+      while stamp != (stamp := stamp_of(path)):
+        shutil.copy2(path, copy)
+        copied.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+          shutil.copy2(wal, copied)
     except OSError as exc:
       raise unopened(path, exc) from exc
     con = sqlite3.connect(copy)
@@ -5035,6 +5062,7 @@ def antigravity_db_load(
 def antigravity_exchanges(
   path: Path, repo: Path, key: bytes | None = None,
   session_seen: Callable[[str, bool], None] = lambda session, held: None,
+  ledger: Sequence[Exchange] = (),
 ) -> tuple[list[Exchange], set[Holding]]:
   try:
     if path.suffix == ".db":
@@ -5042,7 +5070,7 @@ def antigravity_exchanges(
     else:
       assert key is not None, path
       loaded = antigravity_pb_load(path, key)
-    return antigravity_parse(path, repo, *loaded, session_seen)
+    return antigravity_parse(path, repo, *loaded, session_seen, ledger)
   except ValueError as exc:
     # Says an Antigravity transcript has a shape this tool does not
     # understand (what and where) — the store format seems to have
@@ -5057,7 +5085,7 @@ def antigravity_exchanges(
 def antigravity_parse(
   path: Path, repo: Path, session: str, meta_blobs: list[list[tuple[int, int | bytes]]],
   steps: list[list[tuple[int, int | bytes]]],
-  session_seen: Callable[[str, bool], None],
+  session_seen: Callable[[str, bool], None], ledger: Sequence[Exchange],
 ) -> tuple[list[Exchange], set[Holding]]:
   # Every conversation the stores show holds exactly one copy of its
   # metadata, never an empty one: with none, or an empty one, nothing
@@ -5120,6 +5148,14 @@ def antigravity_parse(
   # shows a subagent putting questions to the human, so in a subagent's
   # conversation the call is refused like any tool not surveyed.
   asking = frozenset() if subagent else frozenset({ANTIGRAVITY_ASK})
+  # The images that earlier runs read of this store's prompts, by time and
+  # words: a prompt loses its own when its step is cleared, and takes them
+  # back from here. Not in a .pb, which then loses the reply too: there the
+  # ledger's row stands for both, as long as the prompt is no holding.
+  pictured = {
+    (row.timestamp, row.prompt): row.images
+    for row in ledger if row.images and row.provider == "Antigravity" and path.suffix == ".db"
+  }
   pending = 0.0  # seconds the agent spent in steps since the last emitted message
   for step in steps:
     kind, status = pb_get(step, 1), pb_get(step, 4)
@@ -5183,11 +5219,14 @@ def antigravity_parse(
         # An action on an artifact (approving a plan, say) types
         # nothing unless a comment rides along.
         text = pb_text(click, 4) or ""
+      if status == ANTIGRAVITY_EMPTIED and not images:
+        text = text or ""
+        images = pictured.get((created, text), ())
+        if not text and not images:
+          continue  # cleared with no words left, nor an image in the ledger, so no holding
       if text is None:
-        if status != ANTIGRAVITY_EMPTIED or images:
-          # Says a prompt holds no words.
-          raise ValueError("rogatio sine verbis")
-        continue  # cleared by the application with no words left, so no holding
+        # Says a prompt holds no words.
+        raise ValueError("rogatio sine verbis")
       holdings.add(("Antigravity", created))
       if text != "" or images:
         messages.append(Message("user", created, text, images=images, active=pending))
@@ -5195,13 +5234,10 @@ def antigravity_parse(
       continue
     if kind == ANTIGRAVITY_SYSTEM_MESSAGE:
       payload = pb_message(step, 114)
-      msg_kind = pb_text(payload, 3)
-      # A system message the application emptied keeps no payload at all.
-      emptied = status == ANTIGRAVITY_EMPTIED and payload == []
-      if not (emptied or antigravity_system_message(payload, pb_text(meta_blob, 6), pb_text(meta_blob, 5))):
+      if not antigravity_system_message(payload, status, pb_text(meta_blob, 6), pb_text(meta_blob, 5)):
         # Says a system message is of an unknown form, giving its kind and
         # fields.
-        raise ValueError(f"nuntius systematis ignotus: {msg_kind!r}, campi {sorted(n for n, _ in payload)}")
+        raise ValueError(f"nuntius systematis ignotus: {pb_text(payload, 3)!r}, campi {sorted(n for n, _ in payload)}")
     elif kind == ANTIGRAVITY_TOOL:
       if tool not in ANTIGRAVITY_TOOLS | ANTIGRAVITY_FORESEEN_TOOLS | asking:
         # Says a step calls an unknown tool.
@@ -6106,6 +6142,7 @@ def collect(
   repo: Path, roots: Roots,
   seen: Callable[[str, str, Path, bool, bool], None] = lambda provider, session, path, held, stray: None,
   cache: Cache = NO_CACHE, keep: Callable[[Path, dict[str, Any]], None] = lambda path, reading: None,
+  ledger: Sequence[Exchange] = (),
 ) -> tuple[list[Exchange], set[Holding]]:
   """Every exchange the stores hold for the repo, unwoven, with the
   holdings: every prompt record they still hold, kept or dropped. `seen`
@@ -6113,7 +6150,8 @@ def collect(
   file, whether it holds any holding, and whether it is a stray (see
   check_strays). `cache` holds the readings that
   may be reused, and `keep` hears every reading worth saving (see
-  "reading")."""
+  "reading"). `ledger` is the runner's, for what Antigravity has cleared
+  from its store since a run read it (see antigravity_parse)."""
   exchanges: list[Exchange] = []
   holdings: set[Holding] = set()
 
@@ -6259,8 +6297,10 @@ def collect(
     if not (require_dir(root) and require_dir(conversations)):
       continue
     for path in entries(conversations):
-      # SQLite WAL sidecars beside an existing .db conversation.
-      if path.is_file() and path.suffix in {".db-wal", ".db-shm"} and path.with_suffix(".db").is_file():
+      # SQLite WAL sidecars beside an existing .db conversation. SQLite takes
+      # them away when Antigravity closes it, after the listing maybe, their
+      # steps then in the .db, so whether they are still there is not asked.
+      if path.suffix in {".db-wal", ".db-shm"} and path.with_suffix(".db").is_file():
         continue
       if not (path.is_file() and path.suffix in {".pb", ".db"}):
         raise unread_file(path, "Antigravity", ".pb, .db")
@@ -6268,6 +6308,7 @@ def collect(
       gather(antigravity_exchanges(
         path, repo, key,
         lambda session, held: seen("Antigravity", session, path, held, path.suffix not in ANTIGRAVITY_FOLDER_SUFFIXES),
+        ledger,
       ))
   # Codebuff keeps a project's chats under the name of the directory it ran
   # in, so only the folder of the repo's name is opened. A chat is no stray
@@ -8377,7 +8418,8 @@ def run(argv: Sequence[str], env: Mapping[str, str]) -> int:
     project = project_name(repo, remote)
     roots = discover_roots(env)
     login = github_login()
-    check_ledgers(options.output, login, read_ledgers(options.output, repo, remote)[0], page_credits(options.output), set())
+    ledgers, _ = read_ledgers(options.output, repo, remote)
+    check_ledgers(options.output, login, ledgers, page_credits(options.output), set())
     # Each session the stores hold for the repo, by agent and id: its
     # file, whether it holds any holding (see check_sessions), and whether
     # it is a stray (see check_strays).
@@ -8396,7 +8438,7 @@ def run(argv: Sequence[str], env: Mapping[str, str]) -> int:
     readings: dict[str, Any] = {}
     fresh, holdings = collect(
       repo, roots, seen, Cache(cache_file, saved, runs % AUDIT_CYCLE),
-      lambda path, reading: readings.__setitem__(str(path), reading),
+      lambda path, reading: readings.__setitem__(str(path), reading), ledgers.get(login, []),
     )
     credits = page_credits(options.output)
     ledgers, citations = read_ledgers(options.output, repo, remote)
