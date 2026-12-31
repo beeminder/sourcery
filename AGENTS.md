@@ -47,6 +47,18 @@ I'm tentatively retiring the following rules that started seeming unnecessary wi
 
 # Agent Scratchpad (human edits only above this line)
 
+## Copilot CLI and the count of additions (2026.12.31-a)
+
+This settles the open question below about Copilot's agent sessions. On December 31 dreeves asked for the reader. VS Code can hand a chat to Copilot CLI, which writes `~/.copilot/session-state/ID/events.jsonl`. Sourcery looked only in VS Code's own chat folders. That left no file for a check to refuse. A new place known to hold prompts needs a reader or a refusal as soon as it is found.
+
+The four sessions here held 13 exchanges. Golemetry had two, powersums seven, sourcery one and boggle-solver three. One user.message in Golemetry was the parent's instructions to a reviewer. VS Code itself sends the migration prompt in boggle-solver (workbench.desktop.main.js, search for `Migration telemetry flow`). The person answered three questions after it, once in their own words. The submitted prompt hooks see the expanded skill. A paste sent mid-turn in powersums names its image only by path. A later view of it supplies the bytes. The agent host appends the list of read-only files (`_snapshotReadonlyReminder` in agentHostMain.js). The reader never opens a path from a message.
+
+The new branches in `copilot_cli_files` check for the store, pass its locks and auxiliary folders, take events files and refuse other files except known bookkeeping. In `copilot_cli_prompt` the cases separate selections, file references and the two sorts of image, check the image and remove a matching reminder. In `copilot_cli_answer` they check the speaker and fields, tell boolean, enumerated and labelled choices apart, check the options and take typed words when no choice matches.
+
+In `copilot_cli_exchanges` the header places the session or stops the run. Another repo's session returns there. The two image checks index assets and their names. The event checks refuse unread fields, register a subagent, check its id on launch and on each record and match its completion. They recognize the two prompt hooks, undo the migration expansion and refuse unknown hooks. They check the sender and form of a prompt, account for each hook copy, leave out the subagent's request and the migration button, check the reply and take its visible words. The other checks cover tool names, the call an answer belongs to, a completed ask_user without an answer, permission decisions, asset types, system roles, notification kinds, skills, known machine events and any hook copies left over. An image without a unique matching asset stops the run. Only PNG pastes have been read so far.
+
+The additions count compares the runner's old prompts still in the stores with the fresh ones after weaving, by provider and time with multiplicity, as for deletions. No new branch. Dreeves approved the qual changes for six stores and the one difference in the report when the same page is made twice.
+
 
 ## Store readers never skip what they don't recognize (Anti-Robustness, applied)
 

@@ -13,6 +13,7 @@ Supported stores:
 - Claude Code:  ~/.claude/projects/**/*.jsonl
 - Codex:        ~/.codex/{sessions,archived_sessions}/**/*.jsonl{,.zst}
 - Copilot Chat: VS Code User/workspaceStorage/*/chatSessions/*.{json,jsonl}
+- Copilot CLI:  ~/.copilot/session-state/*/events.jsonl
 - Antigravity:  ~/.gemini/antigravity/conversations/*.{pb,db} (.pb sealed
                 protobuf opened through the system cipher, macOS only; .db
                 SQLite)
@@ -41,6 +42,7 @@ summary as Markdown, quoted; no style, script, rail, roster, or minimap.
 Nonstandard store locations can be supplied with path-separated environment
 variables: AI_CHAT_CLAUDE_ROOTS, AI_CHAT_CODEX_ROOTS, AI_CHAT_VSCODE_USER_ROOTS,
 AI_CHAT_ANTIGRAVITY_ROOTS, AI_CHAT_CODEBUFF_ROOTS.
+AI_CHAT_COPILOT_CLI_ROOTS names the session-state directories of Copilot CLI.
 
 Reading every Claude Code and Codex transcript on the machine is most of a
 run's work, so each page keeps a cache of what every one of them gave the
@@ -112,7 +114,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 # agent changing sourcery sets today's date with the letter after HEAD's
 # when HEAD's version is today's, else with -a, and leaves a version the
 # working tree already moved to today alone.
-VERSION = "2026.12.25-a"
+VERSION = "2026.12.31-a"
 UTC = dt.timezone.utc
 
 # The line every error message still in Latin opens with, written out in each
@@ -210,9 +212,10 @@ class Roots:
   vscode: tuple[Path, ...]
   antigravity: tuple[Path, ...]
   codebuff: tuple[Path, ...]
+  copilot_cli: tuple[Path, ...]
 
   def all(self) -> tuple[Path, ...]:
-    return self.claude + self.codex + self.vscode + self.antigravity + self.codebuff
+    return self.claude + self.codex + self.vscode + self.antigravity + self.codebuff + self.copilot_cli
 
 
 # The name OUTPUT takes when the command line leaves it out: what every
@@ -251,6 +254,7 @@ Environment variables (separated by {os.pathsep!r}) for nonstandard transcript l
   AI_CHAT_VSCODE_USER_ROOTS
   AI_CHAT_ANTIGRAVITY_ROOTS
   AI_CHAT_CODEBUFF_ROOTS
+  AI_CHAT_COPILOT_CLI_ROOTS
 """ + (
     # Says that, so reruns are fast, sourcery keeps what it read from
     # each transcript in ~/.cache/sourcery, a file for each page; that
@@ -471,6 +475,7 @@ def discover_roots(env: Mapping[str, str]) -> Roots:
     vscode=store_roots(env, "AI_CHAT_VSCODE_USER_ROOTS", default_vscode_roots(home)),
     antigravity=store_roots(env, "AI_CHAT_ANTIGRAVITY_ROOTS", (home / ".gemini" / "antigravity",)),
     codebuff=store_roots(env, "AI_CHAT_CODEBUFF_ROOTS", (home / ".config" / "manicode",)),
+    copilot_cli=store_roots(env, "AI_CHAT_COPILOT_CLI_ROOTS", (home / ".copilot" / "session-state",)),
   )
 
 
@@ -4175,6 +4180,316 @@ def workspace_roots(storage: Path) -> tuple[Path | str, ...]:
   return read_workspace_file(named)
 
 
+# ----------------------------------------------------------------- Copilot CLI
+
+# VS Code's agent host hands these chats to Copilot CLI. One directory
+# per session, sometimes empty or holding only bookkeeping. The files
+# folder is the agent's scratch space, not a store of conversations.
+def copilot_cli_files(root: Path) -> Iterator[Path]:
+  if not require_dir(root):
+    return
+  for folder in entries(root):
+    for path in entries(folder):
+      if folder.name == ".session-operation-locks" and path.suffix == ".lock":
+        continue
+      if path.name in {"checkpoints", "files", "research", "detached-shells", "input-request-journal"}:
+        require_dir(path)
+      elif path.name == "events.jsonl":
+        yield path
+      elif path.name not in {"workspace.yaml", ".workspace-fork.lock"} and not re.fullmatch(
+        r"inuse\.\d+\.(lock|hold)", path.name
+      ):
+        raise unread_file(path, "Copilot CLI", "events.jsonl")
+
+
+# Events of copilot-agent that carry no dialogue. In particular the
+# interaction with ask_user is in human_response.recorded, never inferred
+# from the tool's result, and the system messages carry instructions.
+COPILOT_CLI_MUTE = frozenset({
+  "abort", "assistant.turn_end", "assistant.turn_start", "external_tool.completed", "hook.end",
+  "instruction.update", "permission.requested", "session.auto_mode_resolved", "session.info",
+  "session.shutdown", "session.tool_baseline", "session.usage_checkpoint", "session.usage_record",
+  "skill.context_delivered_ref", "subagent.configured", "subagent.selected",
+  "tool_search.activated",
+})
+COPILOT_CLI_TOOLS = frozenset({
+  "apply_patch", "ask_user", "bash", "openBrowserPage", "read_bash", "rg", "runPlaywrightCode",
+  "skill", "task", "tool_search_tool", "view",
+})
+COPILOT_CLI_HOOKS = frozenset({
+  "agentStop", "postToolUse", "preToolUse", "sessionEnd", "sessionStart", "subagentStart", "subagentStop",
+})
+
+# A user.message has a second copy, transformedContent, with the IDE's
+# context and expanded skills. Read only content. Refuse new fields that
+# could hold typing, another speaker's mark or another piece of a reply.
+COPILOT_CLI_USER = frozenset({
+  "content", "attachments", "transformedContent", "delivery", "hasSubmittedTask", "interactionId",
+  "messageId", "parentAgentTaskId", "supportedNativeDocumentMimeTypes", "turnId", "source", "causalDependencies",
+})
+COPILOT_CLI_REPLY = frozenset({
+  "apiCallId", "chunkCount", "chunkIndex", "content", "interactionId", "messageId", "model",
+  "originatingMessageId", "outputTokens", "phase", "providerId", "reasoningBlocks", "reasoningOpaque",
+  "reasoningText", "rte", "serverTools", "toolRequests", "turnId",
+})
+
+# VS Code's workbench generates this entire request, including the
+# customization paths. Its own prompt hook sees the expanded skill.
+COPILOT_CLI_MIGRATION = re.compile(
+  r"/migrate-customizations\n\nSelected harness: Copilot \(agent-host-copilotcli\)\n"
+  r"Migration telemetry flow: [0-9a-f-]+\n\nCustomizations that need migration:\n(?:- .+\n)+"
+  r"\nValid target folders reported by the selected harness:\n- .+(?:\n- .+)*"
+)
+# The agent host's _snapshotReadonlyReminder, appended to steering
+# messages. Remove it only for the very files the message attaches.
+COPILOT_CLI_REMINDER = (
+  "\n\n<reminder>\nThe following attached files are read-only snapshots of content the user shared "
+  "(pasted text, an unsaved editor, or a diff view) and must not be edited:\n"
+)
+COPILOT_CLI_PASTE = re.compile(r"\[Pasted Image\]\(file:///[^)\n]+/workspaceStorage/vscode-chat-images/image-\d+\.png\)")
+
+
+def copilot_cli_unread(data: Mapping[str, Any], known: set[str] | frozenset[str]) -> bool:
+  """An extra counter or flag holds no words. An extra sender mark can
+  change whose words the record holds even if the mark is a number."""
+  return any(
+    key in {"agentId", "source", "sender", "origin", "parentId", "parentSessionId", "role", "kind", "type",
+            "isSystemInitiated"}
+    or isinstance(data[key], (str, list, dict))
+    for key in data.keys() - known
+  )
+
+
+def copilot_cli_prompt(
+  data: Mapping[str, Any], assets: Mapping[str, list[dict]], bad: UserError,
+) -> tuple[str, tuple[str, ...]]:
+  """A paste sent mid-turn has no assetId. The image a later tool reads
+  is stored under the attachment's exact path in the same transcript."""
+  text = data["content"]
+  images = []
+  snapshots = []
+  for item in data.get("attachments", []):
+    match item:
+      case {"type": "selection", "filePath": str(), "text": str()} if not copilot_cli_unread(
+        item, {"type", "filePath", "displayName", "text", "selection"}
+      ):
+        continue
+      case {"type": "file", "taggedFilesEntry": str()} if not copilot_cli_unread(
+        item, {"type", "path", "displayName", "taggedFilesEntry"}
+      ):
+        continue
+      case {"type": "file", "displayName": "Pasted Image", "assetId": str() as key}:
+        text = COPILOT_CLI_PASTE.sub("", text, count=1)
+      case {"type": "file", "displayName": "Pasted Image", "path": str() as path} if "assetId" not in item:
+        key = "Image file at path " + path
+        snapshots.append("- " + path)
+      case _:
+        raise bad
+    asset, = assets[key]
+    raw = base64.b64decode(asset["data"], validate=True)
+    if not (
+      asset["type"] == "image" and asset["mimeType"] == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n")
+      and asset["assetId"] == "sha256:" + hashlib.sha256(raw).hexdigest() and asset["byteLength"] == len(raw)
+    ):
+      raise bad
+    images.append("data:image/png;base64," + asset["data"])
+  suffix = COPILOT_CLI_REMINDER + "\n".join(snapshots) + "\n</reminder>"
+  if snapshots and text.endswith(suffix):
+    text = text.removesuffix(suffix).replace("#attachment:Pasted Image", "", len(snapshots))
+  return text, tuple(images)
+
+
+def copilot_cli_answer(data: Mapping[str, Any], bad: UserError) -> tuple[str, tuple[Ballot, ...]]:
+  """An ask_user response stores each pick by value. A string outside
+  the choices is the person's own answer, including its whitespace."""
+  response = data["response"]
+  props = response["requestedSchema"]["properties"]
+  answers = response["content"]
+  if not (
+    data["actor"] == "human_response" and response["responseKind"] == "ask_user"
+    and set(data) <= {"toolCallId", "requestId", "actor", "response"}
+    and set(response) == {"responseKind", "message", "requestedSchema", "content"}
+    and isinstance(response["message"], str) and props and props.keys() == answers.keys()
+  ):
+    raise bad
+  ballots, typed = [], []
+  for name, spec in props.items():
+    value = answers[name]
+    match spec:
+      case {"type": "boolean"} if type(value) is bool:
+        values = labels = ("true", "false")
+        value = json.dumps(value)
+      case {"type": "string", "enum": list() as options} if "oneOf" not in spec:
+        values = labels = tuple(options)
+      case {"type": "string", "oneOf": list() as options} if "enum" not in spec:
+        values = tuple(option["const"] for option in options)
+        labels = tuple(option["title"] for option in options)
+      case _:
+        raise bad
+    if not (isinstance(value, str) and labels and all(isinstance(s, str) for s in values + labels)
+            and len(set(values)) == len(set(labels)) == len(values)):
+      raise bad
+    picked = tuple(label for key, label in zip(values, labels) if key == value)
+    if not picked:
+      typed.append(value)
+    ballots.append(Ballot(response["message"], labels, picked))
+  return "\n\n".join(typed), tuple(ballots)
+
+
+def copilot_cli_exchanges(
+  path: Path, repo: Path, session_seen: Callable[[str, bool], None],
+) -> tuple[list[Exchange], set[Holding]]:
+  session = path.parent.name
+  records = read_jsonl(path)
+  line, first = next(records, (1, {}))
+  start = first.get("data")
+  match start:
+    case {"producer": "copilot-agent", "sessionId": sid, "context": {"cwd": str() as cwd}} if (
+      first.get("type") == "session.start" and sid == session and Path(cwd).is_absolute()
+      and first.get("parentId") is None
+      and not {"agentId", "source", "origin", "sender", "parentSessionId", "rootSessionId"} & (first.keys() | start.keys())
+    ):
+      pass
+    case _:
+      # Says the Copilot CLI transcript does not identify its session and working directory.
+      raise UserError(f"{LATIN_PREFIX}\nSessio Copilot CLI vel directorium eius incertum: {path}:{line}")
+  if not under_dir(cwd, repo, path):
+    return [], set()
+
+  holdings: set[Holding] = set()
+  messages: list[Message] = []
+  assets: dict[str, list[dict]] = collections.defaultdict(list)
+  agents: dict[str, str] = {}
+  hooks: dict[tuple[str, str | None, str], list[UserError]] = collections.defaultdict(list)
+  calls: dict[str, str] = {}
+  migration = False
+  # A steering message can precede its image. Index all the session's
+  # images first, without ever following a path supplied by the transcript.
+  events = list(records)
+  refuse_cut_line(path)
+  for _, record in events:
+    if record.get("type") == "session.binary_asset" and isinstance(asset := record.get("data"), dict):
+      for key in ("assetId", "description"):
+        if isinstance(asset.get(key), str):
+          assets[asset[key]].append(asset)
+
+  for line, record in events:
+    kind = record.get("type")
+    data = record.get("data")
+    agent = record.get("agentId")
+    # Says this event has an unknown form, citing its kind, transcript
+    # and line. Nothing is exported until it can be read.
+    bad = UserError(
+      f"{LATIN_PREFIX}\nForma recordi Copilot CLI ignota ({kind}): {path}:{line}\n"
+      "Nihil exportatur dum legi possit."
+    )
+    try:
+      if not isinstance(data, dict) or copilot_cli_unread(
+        record, {"type", "data", "timestamp", "id", "parentId", "agentId", "occurredAt"}
+      ):
+        raise bad
+      if kind == "subagent.started":
+        if not isinstance(agent, str) or not agent or agent in agents:
+          raise bad
+        agents[agent] = data["toolCallId"]
+      if "agentId" in record and agent not in agents:
+        raise bad
+      match kind:
+        case "subagent.completed":
+          if agents.pop(agent) != data["toolCallId"]:
+            raise bad
+        case "hook.start":
+          hook = data["hookType"]
+          if hook in ("userPromptSubmitted", "userPromptTransformed"):
+            submitted = data["input"]["prompt"]
+            if migration and submitted.startswith(
+              'The user explicitly invoked the "/VS Code Synced Data:migrate-customizations" skill. '
+            ) and submitted.endswith("\n</skill-context>"):
+              submitted = "/migrate-customizations\n\n" + submitted.removesuffix("\n</skill-context>").rpartition(
+                "\nARGUMENTS: "
+              )[2]
+            hooks[hook, agent, submitted].append(bad)
+          elif hook not in COPILOT_CLI_HOOKS:
+            raise bad
+        case "user.message":
+          text = data["content"]
+          if not (
+            isinstance(text, str) and not copilot_cli_unread(data, COPILOT_CLI_USER)
+            and data["delivery"] in ("idle", "steering")
+            and (data.get("source") == f"agent-{session}" if agent else not {"source", "causalDependencies"} & data.keys())
+          ):
+            raise bad
+          for hook in ("userPromptSubmitted", "userPromptTransformed"):
+            copies = hooks[hook, agent, text]
+            if copies:
+              copies.pop()
+          if agent:
+            continue
+          when = time_in(record, f"{path}:{line}")
+          holdings.add(("Copilot CLI", when))
+          prompt, images = copilot_cli_prompt(data, assets, bad)
+          if not (migration and not images and COPILOT_CLI_MIGRATION.fullmatch(text)):
+            messages.append(Message("user", when, prompt, images=images))
+          migration = False
+        case "assistant.message":
+          if not (
+            not copilot_cli_unread(data, COPILOT_CLI_REPLY) and isinstance(data["content"], str)
+            and isinstance(data.get("model", ""), str)
+            and all(t["name"] in COPILOT_CLI_TOOLS and t.get("type") in (None, "function", "custom")
+                    for t in data.get("toolRequests", []))
+            and all(b["type"] == "custom_tool_call" for b in data.get("serverTools", {}).get("rawContentBlocks", []))
+          ):
+            raise bad
+          if not agent and data["content"]:
+            messages.append(Message("assistant", time_in(record, f"{path}:{line}"), data["content"], data.get("model", "")))
+        case "tool.execution_start" | "external_tool.requested":
+          if data["toolName"] not in COPILOT_CLI_TOOLS:
+            raise bad
+          calls[data["toolCallId"]] = data["toolName"]
+        case "human_response.recorded":
+          if calls[data["toolCallId"]] != "ask_user":
+            raise bad
+          calls[data["toolCallId"]] = "answered"
+          words, ballots = copilot_cli_answer(data, bad)
+          when = time_in(record, f"{path}:{line}")
+          holdings.add(("Copilot CLI", when))
+          messages.append(Message("user", when, words, ballots=ballots))
+        case "tool.execution_complete":
+          if calls.pop(data["toolCallId"]) == "ask_user":
+            raise bad
+        case "permission.completed":
+          result = data["result"]
+          if not (
+            data.get("decisionSource") in ("host_policy", "human_response", None)
+            and not copilot_cli_unread(data, {"decisionSource", "requestId", "toolCallId", "result"})
+            and (result["kind"] == "approved" and not copilot_cli_unread(result, {"kind"})
+                 or result == {"kind": "cancelled", "reason": "Session aborted"})
+          ):
+            raise bad
+        case "session.binary_asset":
+          if data["type"] != "image":
+            raise bad
+        case "system.message":
+          if data["role"] != "system":
+            raise bad
+        case "system.notification":
+          if data["kind"]["type"] not in ("shell_completed", "shell_detached_completed"):
+            raise bad
+        case "skill.invoked":
+          migration = data["name"] == "migrate-customizations" and data["trigger"] == "user-invoked"
+        case _ if kind in COPILOT_CLI_MUTE or kind == "subagent.started":
+          pass
+        case _:
+          raise bad
+    except (KeyError, AttributeError, TypeError, ValueError) as exc:
+      raise bad from exc
+  for copies in hooks.values():
+    if copies:
+      raise copies[0]
+  session_seen(session, bool(holdings))
+  return paired("Copilot CLI", session, messages, path), holdings
+
+
 # ------------------------------------------------------- pairing and weaving
 
 
@@ -4971,11 +5286,13 @@ def antigravity_prompt_item(value: int | bytes) -> str:
   The latter reconstructs the command's leading `/NAME`, which 19.3 omits
   from its text item and 19.2 still holds as part of the full prompt."""
   if not isinstance(value, bytes):
+    # Says this prompt item is in an unknown form.
     raise ValueError("19.3: forma membri ignota")
   fields = wire(value)
   if [n for n, _ in fields] == [1]:
     return pb_text(fields, 1) or ""
   if [n for n, _ in fields] != [2]:
+    # Says this prompt item is in an unknown form.
     raise ValueError("19.3: forma membri ignota")
   scope = pb_message(fields, 2)
   command = pb_message(scope, 27)
@@ -4986,6 +5303,7 @@ def antigravity_prompt_item(value: int | bytes) -> str:
     or not isinstance(pb_get(info, 3), int)
     or any(pb_text(info, n) is None for n in (1, 2, 4))
   ):
+    # Says this prompt item is in an unknown form.
     raise ValueError("19.3: forma membri ignota")
   return f"/{pb_text(info, 1)}"
 
@@ -6319,6 +6637,11 @@ def collect(
           path, workspace_roots(storage), repo,
           lambda session, held: seen("Copilot Chat", session, path, held, False)
         ))
+  for root in roots.copilot_cli:
+    for path in copilot_cli_files(root):
+      gather(copilot_cli_exchanges(
+        path, repo, lambda session, held: seen("Copilot CLI", session, path, held, False)
+      ))
   for root in roots.antigravity:
     conversations = root / "conversations"
     if not (require_dir(root) and require_dir(conversations)):
@@ -6836,6 +7159,7 @@ h1 {
 .exchange.claude { --provider: var(--claude); }
 .exchange.codex { --provider: var(--codex); }
 .exchange.copilot { --provider: var(--copilot); }
+.exchange.copilotcli { --provider: var(--copilot); }
 .exchange.antigravity { --provider: var(--antigravity); }
 .exchange.claudeai { --provider: var(--claude); }
 .exchange.codebuff { --provider: var(--claude); }
@@ -7388,6 +7712,7 @@ PROVIDER_SLUGS = {
   # Codebuff chats wear Claude Code's color too: a color of their own
   # would need the provider palette's validation (see CSS) redone.
   "Codebuff": "codebuff",
+  "Copilot CLI": "copilotcli",
 }
 # page_credits reads a page's provider back from its slug, so no two
 # providers may share one.
@@ -8493,7 +8818,8 @@ def run(argv: Sequence[str], env: Mapping[str, str]) -> int:
     # alone: no ledger line holds either, and no run elsewhere settles
     # them, so their advice is their own.
     sources = {exchange: str(exchange.source) for exchange in fresh}
-    check_readings({login: weave(fresh)}, sources, TWO_READ_HERE)
+    read = weave(fresh)
+    check_readings({login: read}, sources, TWO_READ_HERE)
     check_readings(ledgers, {**citations, **sources}, TWO_IN_A_LEDGER)
     if not any(ledgers.values()):
       raise no_exchanges_error(repo, roots)
@@ -8515,10 +8841,11 @@ def run(argv: Sequence[str], env: Mapping[str, str]) -> int:
     # held of one prompt count as the one prompt they read; and by agent
     # and time, so a prompt the store reads otherwise now, or holds in
     # another session's copy, counts as still there.
-    dropped = sorted((
-      collections.Counter(key[:2] for key in {prompt_key(exchange) for exchange in old if holding(exchange) in holdings})
-      - collections.Counter(key[:2] for key in {prompt_key(exchange) for exchange in fresh})
-    ).elements())
+    before = collections.Counter(key[:2] for key in {prompt_key(row) for row in old if holding(row) in holdings})
+    after = collections.Counter(map(holding, read))
+    dropped = sorted((before - after).elements())
+    # How many prompts this run added to the runner's ledger.
+    print(f"Prompts added: +{(after - before).total()}")
     # Reports how many prompts the runner's ledger held that the store
     # now reads as machine text, each named by agent and time. A send shown
     # while it waited (see `sends` in claude_exchanges) is reported so on
