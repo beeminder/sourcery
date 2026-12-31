@@ -19041,6 +19041,32 @@ class AntigravityQuals(Fixture):
       with self.subTest(name), self.assertRaises(ace.UserError):
         self.parse(agconv([aguser(None, T0, workspace=ws, extra=words)]))
 
+  def test_slash_command_scope_item_without_argument_values_passes(self):
+    # Replicata: a prompt beginning with /goal is stored in 19.2 whole,
+    # followed in 19.3 by a slash command's machine-written scope item
+    # (name, model-facing text, type and icon) and a text item holding the
+    # words after the command, as the powersums store shows on 2026-12-31.
+    # Expectata: the exact words in 19.2 are the prompt; the scope item is
+    # context, not a second prompt. Its argument_values map, which could
+    # carry what the human entered, and any other context scope item still
+    # refuse. Resultata: "19.3: forma membri ignota".
+    ws = self.repo.as_uri()
+    info = pbm(1, pbb(1, "goal"), pbb(2, "machine instructions"), pbv(3, 1), pbb(4, "timer"))
+    scope = pbm(3, pbm(2, pbm(27, info)))
+    for name, words in {
+      "full copy": pbb(2, "/goal keep working") + scope + pbm(3, pbb(1, " keep working")),
+      "items alone": scope + pbm(3, pbb(1, " keep working")),
+    }.items():
+      with self.subTest(name):
+        exchanges, _ = self.parse(agconv([aguser(None, T0, workspace=ws, extra=words)]))
+        self.assertEqual([e.prompt for e in exchanges], ["/goal keep working"])
+    for name, item in {
+      "argument values": pbm(27, info, pbm(2, pbb(1, "task"), pbb(2, "words"))),
+      "unknown slash field": pbm(27, pbm(1, pbb(1, "goal"), pbb(9, "words"))),
+    }.items():
+      with self.subTest(name), self.assertRaises(ace.UserError):
+        self.parse(agconv([aguser(None, T0, workspace=ws, extra=pbb(2, "/goal") + pbm(3, pbm(2, item)))]))
+
   def test_code_acknowledgement_feedback_stays_refused(self):
     # Replicata: a code acknowledgement step (83), whose payload the
     # schema in ~/.gemini/bin/agy gives a written_feedback string (95.4)

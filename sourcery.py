@@ -4522,6 +4522,11 @@ ANTIGRAVITY_LIVE = frozenset({1, 8, 9, 11})
 # thinking, kept out of the reply as its thinking, 3, is) and NOTIFY's 6
 # (a URI of diffs) are admitted ahead of the stores, by the schema.
 ANTIGRAVITY_USER_FIELDS = frozenset({2, 3, 4, 6, 7, 8, 9, 12, 13, 18, 19})
+# A slash command in a prompt's context scope item (UserInputItem.2).
+# SlashCommandInfo holds its name, model-facing instructions, type and icon;
+# SlashCommandScopeItem.argument_values (2) is deliberately not admitted:
+# it may hold what the human entered, and none of the stores show it.
+ANTIGRAVITY_SLASH_COMMAND_FIELDS = frozenset({1, 2, 3, 4})
 ANTIGRAVITY_PLANNER_FIELDS = frozenset({1, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16})
 ANTIGRAVITY_NOTIFY_FIELDS = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
 # An artifact action (19.7, ArtifactComment in the schema in
@@ -4960,6 +4965,31 @@ def antigravity_image_uri(path: Path, session: str, value: int | bytes) -> str:
   return f"data:image/{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
+def antigravity_prompt_item(value: int | bytes) -> str:
+  """Read one UserInputItem (19.3): typed words, or the machine's
+  metadata for a slash command with no separately stored argument values.
+  The latter reconstructs the command's leading `/NAME`, which 19.3 omits
+  from its text item and 19.2 still holds as part of the full prompt."""
+  if not isinstance(value, bytes):
+    raise ValueError("19.3: forma membri ignota")
+  fields = wire(value)
+  if [n for n, _ in fields] == [1]:
+    return pb_text(fields, 1) or ""
+  if [n for n, _ in fields] != [2]:
+    raise ValueError("19.3: forma membri ignota")
+  scope = pb_message(fields, 2)
+  command = pb_message(scope, 27)
+  info = pb_message(command, 1)
+  if (
+    [n for n, _ in scope] != [27] or [n for n, _ in command] != [1]
+    or {n for n, _ in info} != ANTIGRAVITY_SLASH_COMMAND_FIELDS
+    or not isinstance(pb_get(info, 3), int)
+    or any(pb_text(info, n) is None for n in (1, 2, 4))
+  ):
+    raise ValueError("19.3: forma membri ignota")
+  return f"/{pb_text(info, 1)}"
+
+
 def antigravity_pb_load(
   path: Path, key: bytes
 ) -> tuple[str, list[list[tuple[int, int | bytes]]], list[list[tuple[int, int | bytes]]]]:
@@ -5198,12 +5228,9 @@ def antigravity_parse(
       # cleared step may keep only the items, and copies that differ
       # might each lack words the human typed.
       items = [value for n, value in payload if n == 3]
-      if any(not isinstance(item, bytes) or [n for n, _ in wire(item)] != [1] for item in items):
-        # Says an item of 19.3 has an unknown form.
-        raise ValueError("19.3: forma membri ignota")
       copies = {pb_text(payload, 2)} - {None}
       if items:
-        copies.add("".join(pb_text(wire(item), 1) for item in items))
+        copies.add("".join(antigravity_prompt_item(item) for item in items))
       if len(copies) > 1:
         # Says the prompt's two copies differ.
         raise ValueError("19.2 et 19.3 dissentiunt")
