@@ -133,7 +133,6 @@ STOP_REASONS = {"end_turn", "user_canceled", "tool_use"}
 QUIET_TOOLS = {
   "Agent", "Bash", "Edit", "Read", "SendMessage", "TaskCreate", "TaskUpdate", "ToolSearch", "WebFetch",
   "WebSearch", "Write", "Skill",
-  # Jellymail's connector directory search, listing and tool refresh.
   "SearchMcpRegistry", "ListConnectors", "RefreshMcpTools",
 }
 # An answered AskUserQuestion's result text, as these chats show it for

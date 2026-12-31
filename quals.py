@@ -16832,7 +16832,7 @@ class CliQuals(Fixture):
         self.assertIn(where, self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat, f"{name}.json"))))
 
   def test_claudeai_seed_keeps_only_the_edited_prompt_and_its_reply(self):
-    # Replicata: Jellymail's two prompts under one reply, the second
+    # Replicata: two prompts under one reply, the second
     # sent after cancelling the first. Seed first without the edit,
     # then with it and a follow-up. Expectata: the same ledger and
     # page as the corrected conversation alone, even on another run.
@@ -16878,7 +16878,7 @@ class CliQuals(Fixture):
     self.assertEqual([(r["prompt"], r["reply"]) for r in self.seeded_rows()], [("third", "new reply"), ("third", "")])
 
   def test_claudeai_seed_an_edit_must_account_for_the_ledgers_original(self):
-    # Replicata: an old ledger holds both versions, as Jellymail's did.
+    # Replicata: an old ledger holds both versions of an edited prompt.
     # Expectata: a different original at the same instant cannot explain
     # that row away. The exact original can. Resultata (2026-12-31):
     # even a matching export was refused.
@@ -16969,9 +16969,9 @@ class CliQuals(Fixture):
       with self.subTest(name):
         self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat)))
 
-  def test_claudeai_seed_jellymail_connector_tools_and_flag(self):
+  def test_claudeai_seed_connector_tools_and_flag(self):
     # Replicata: the connector directory search, listing and refresh
-    # and the top-level flag in Jellymail. Expectata: same exchanges.
+    # and the top-level boolean flag. Expectata: same exchanges.
     # Resultata (2026-12-31): each stopped the import.
     self.seeded(self.chat_file(claudeai_chat(chat_sample())))
     expected = self.ledger().read_bytes()
