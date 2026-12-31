@@ -16831,6 +16831,162 @@ class CliQuals(Fixture):
       with self.subTest(name):
         self.assertIn(where, self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat, f"{name}.json"))))
 
+  def test_claudeai_seed_keeps_only_the_edited_prompt_and_its_reply(self):
+    # Replicata: Jellymail's two prompts under one reply, the second
+    # sent after cancelling the first. Seed first without the edit,
+    # then with it and a follow-up. Expectata: the same ledger and
+    # page as the corrected conversation alone, even on another run.
+    # Resultata (2026-12-31): refused at the two prompts' shared parent.
+    before = chat_sample()[:2]
+    old = [chat_human(60, "a ben"), chat_assistant(70, [chat_block("thinking", 61, 70)], stop_reason="user_canceled")]
+    new = [chat_human(71, "  a bean\n"), chat_assistant(75, [
+      chat_block("thinking", 72, 74), chat_block("text", 75, text="bean reply"),
+    ]), chat_human(80, "go on"), chat_assistant(81, [])]
+    self.seeded(self.chat_file(claudeai_chat(before + old)))
+    chat = claudeai_chat(before + old + new)
+    messages = chat["chat_messages"]
+    messages[4]["parent_message_uuid"] = messages[1]["uuid"]
+    messages.reverse()
+    edited = self.chat_file(chat)
+    self.seeded(edited)
+    page = self.tmp / "out.html"
+    self.assertEqual(
+      [(r["timestamp"], r["prompt"], r["reply"], r["elapsed"], r["wall"]) for r in self.seeded_rows()[1:]],
+      [(utc(chat_at(71)), "  a bean\n", "bean reply", 3, 4), (utc(chat_at(80)), "go on", "", 0, 0)],
+    )
+    self.assertEqual(ace.page_credits(page), {(LOGIN, ("claude.ai", utc(chat_at(t)))) for t in (0, 71, 80)})
+    saved = self.ledger().read_bytes(), page.read_bytes()
+    for path in (edited, self.chat_file(claudeai_chat(before + new), "corrected.json")):
+      self.seeded(path)
+      self.assertEqual((self.ledger().read_bytes(), page.read_bytes()), saved)
+
+  def test_claudeai_seed_repeated_edits_of_the_first_prompt(self):
+    # Replicata: edit the opening prompt twice after visible replies,
+    # then type the final words again as an ordinary follow-up.
+    # Expectata: only the first two exchanges disappear. Resultata
+    # (2026-12-31): refused at the root.
+    chat = claudeai_chat(chat_sample()[:2] + [
+      chat_human(11, "second"),
+      chat_assistant(14, [chat_block("thinking", 12, 13), chat_block("text", 14, text="old reply")]),
+      chat_human(15, "third"),
+      chat_assistant(18, [chat_block("thinking", 16, 17), chat_block("text", 18, text="new reply")]),
+      chat_human(19, "third"),
+    ], leaf=5)
+    for i in (2, 4):
+      chat["chat_messages"][i]["parent_message_uuid"] = CHAT_ROOT
+    self.seeded(self.chat_file(chat))
+    self.assertEqual([(r["prompt"], r["reply"]) for r in self.seeded_rows()], [("third", "new reply"), ("third", "")])
+
+  def test_claudeai_seed_an_edit_must_account_for_the_ledgers_original(self):
+    # Replicata: an old ledger holds both versions, as Jellymail's did.
+    # Expectata: a different original at the same instant cannot explain
+    # that row away. The exact original can. Resultata (2026-12-31):
+    # even a matching export was refused.
+    both = chat_sample()[:2] + [chat_human(11, "changed"), chat_assistant(12, [])]
+    self.seeded(self.chat_file(claudeai_chat(both)))
+    chat = claudeai_chat(both)
+    chat["chat_messages"][2]["parent_message_uuid"] = CHAT_ROOT
+    text = both[0]["content"][0]
+    original = text["text"]
+    text["text"] = "someone else's words"
+    err = self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat)))
+    self.assertIn(str(self.ledger()), err)
+    text["text"] = original
+    self.seeded(self.chat_file(chat))
+    self.assertEqual([r["prompt"] for r in self.seeded_rows()], ["changed"])
+
+  def test_claudeai_seed_refuses_an_edit_of_another_humans_prompt(self):
+    # Replicata: one person seeded the original and another imports
+    # the edit. Expectata: refuse with the first person's ledger.
+    # Resultata (first draft): both versions appeared, under two names.
+    first = chat_sample()[:2]
+    self.seeded(self.chat_file(claudeai_chat(first)), login="mister-person")
+    chat = claudeai_chat(first + [chat_human(11, "edited"), chat_assistant(12, [])])
+    chat["chat_messages"][2]["parent_message_uuid"] = CHAT_ROOT
+    err = self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat)))
+    self.assertIn(str(self.ledger("mister-person")), err)
+
+  def test_claudeai_seed_another_chat_cannot_account_for_an_edit(self):
+    # Replicata: a different chat has a prompt at the original's time.
+    # The edited chat lacks its original. Expectata: refuse the missing
+    # prompt. Resultata (first draft): the other chat hid the loss.
+    first = chat_sample()[:2]
+    self.seeded(self.chat_file(claudeai_chat(first)))
+    short = self.chat_file(claudeai_chat([chat_human(11, "edited"), chat_assistant(12, [])]))
+    other = self.chat_file(claudeai_chat(first, uuid="other"), "other.json")
+    err = self.refused_by(self.seed_cli, self.seed_argv(short, other))
+    self.assertIn(str(self.ledger()), err)
+
+  def test_claudeai_seed_refuses_ambiguous_edits(self):
+    # Replicata: an apparent edit would lose another prompt or an
+    # answer, or its sender, parent, time, id or current leaf disagrees.
+    # Expectata: refuse before writing, even on a first import. Resultata
+    # (2026-12-31): all branches refused, including genuine edits.
+    def edited(before, at=800):
+      chat = claudeai_chat(before + [chat_human(at, "edited"), chat_assistant(at + 1, [])])
+      chat["chat_messages"][-2]["parent_message_uuid"] = CHAT_ROOT
+      return chat
+    first = chat_sample()[:2]
+    answer = edited(chat_sample()[:4])
+    answer["chat_messages"][-2]["parent_message_uuid"] = answer["chat_messages"][1]["uuid"]
+    absent = edited(chat_sample()[:4])
+    absent["chat_messages"][-2]["parent_message_uuid"] = None
+    retry = claudeai_chat(first + [chat_assistant(11, [])])
+    retry["chat_messages"][2]["parent_message_uuid"] = retry["chat_messages"][0]["uuid"]
+    sibling = claudeai_chat(first + [chat_human(11, "next"), chat_assistant(12, [])])
+    sibling["chat_messages"][-1]["parent_message_uuid"] = sibling["chat_messages"][1]["uuid"]
+    older = edited(first)
+    older["current_leaf_message_uuid"] = older["chat_messages"][1]["uuid"]
+    orphan = edited(first)
+    orphan["chat_messages"][2]["parent_message_uuid"] = "absent"
+    reused = edited(first)
+    reused["chat_messages"][1]["uuid"] = reused["chat_messages"][0]["uuid"]
+    root = edited(first)
+    root["chat_messages"][-1]["uuid"] = root["current_leaf_message_uuid"] = CHAT_ROOT
+    missing = edited(first)
+    missing["chat_messages"][0]["uuid"] = missing["chat_messages"][1]["parent_message_uuid"] = None
+    empty = edited(first)
+    empty["chat_messages"][0]["uuid"] = empty["chat_messages"][1]["parent_message_uuid"] = ""
+    broken = edited(first)
+    broken["chat_messages"][1]["index"] = None
+    gap = edited(first)
+    gap["chat_messages"][-1]["index"] += 1
+    initial = edited(chat_sample()[:2])
+    initial["chat_messages"][0]["parent_message_uuid"] = "absent"
+    following = edited(first)
+    following["chat_messages"][-1]["parent_message_uuid"] = following["chat_messages"][0]["uuid"]
+    unread = edited(chat_sample()[:2])
+    unread["chat_messages"][1]["content"][2]["name"] = "SendUserFile"
+    cases = {
+      "later prompt": edited(first + [chat_human(20, "later")]), "answer": answer, "retry": retry,
+      "older leaf": older, "orphan": orphan, "duplicate id": reused, "unknown tool in old reply": unread,
+      "same time": edited(first, 0), "earlier": edited(first, -1),
+      "root as message": root, "absent id": missing, "missing index": broken, "index gap": gap,
+      "no root": initial, "reply to original": following,
+      "empty id": empty, "null parent after answer": absent, "assistant beside a prompt": sibling,
+    }
+    for name, chat in cases.items():
+      with self.subTest(name):
+        self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(chat)))
+
+  def test_claudeai_seed_jellymail_connector_tools_and_flag(self):
+    # Replicata: the connector directory search, listing and refresh
+    # and the top-level flag in Jellymail. Expectata: same exchanges.
+    # Resultata (2026-12-31): each stopped the import.
+    self.seeded(self.chat_file(claudeai_chat(chat_sample())))
+    expected = self.ledger().read_bytes()
+    for name in ("SearchMcpRegistry", "ListConnectors", "RefreshMcpTools"):
+      with self.subTest(name):
+        chat = claudeai_chat(chat_sample())
+        for block in chat["chat_messages"][1]["content"][2:4]:
+          block["name"] = name
+        self.seeded(self.chat_file(chat))
+        self.assertEqual(self.ledger().read_bytes(), expected)
+    self.seeded(self.chat_file(claudeai_chat(chat_sample()) | {"misty_jelly": False}))
+    self.assertEqual(self.ledger().read_bytes(), expected)
+    unknown = claudeai_chat(chat_sample()) | {"misty_jelly": {"text": "typed"}}
+    self.refused_by(self.seed_cli, self.seed_argv(self.chat_file(unknown)))
+
   def test_claudeai_seed_reads_the_files_write_and_edit_stored(self):
     # Replicata: a reply that writes a.py with Write, then edits it with
     # Edit, its message holding (1) the two blobs claude.ai keeps of them,

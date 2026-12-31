@@ -39,6 +39,9 @@ holds, one chat given twice, and anything in a chat this reader does not
 know.
 
 Readings, mirroring sourcery's Claude Code reader where the data allows:
+- An edit replaces the last prompt and its reply. Both versions are
+  read, so an older ledger entry can be matched to the original. A
+  branch that would also discard another prompt or answer is refused.
 - A prompt is a human message: its one text block, then each pasted text
   attachment, joined by blank lines (as sourcery's Codebuff reader joins
   pasted text), at the message's created_at.
@@ -91,7 +94,7 @@ CHAT_KEYS = {
   "is_temporary", "platform", "current_leaf_message_uuid", "chat_messages", "offers_allowed",
   "unavailable_actions",
 }
-CHAT_OPTIONAL = {"has_assistant_outputs"}
+CHAT_OPTIONAL = {"has_assistant_outputs", "misty_jelly"}
 HUMAN_KEYS = {
   "uuid", "text", "content", "sender", "index", "created_at", "updated_at", "truncated", "attachments",
   "files", "sync_sources", "parent_message_uuid",
@@ -130,6 +133,8 @@ STOP_REASONS = {"end_turn", "user_canceled", "tool_use"}
 QUIET_TOOLS = {
   "Agent", "Bash", "Edit", "Read", "SendMessage", "TaskCreate", "TaskUpdate", "ToolSearch", "WebFetch",
   "WebSearch", "Write", "Skill",
+  # Jellymail's connector directory search, listing and tool refresh.
+  "SearchMcpRegistry", "ListConnectors", "RefreshMcpTools",
 }
 # An answered AskUserQuestion's result text, as these chats show it for
 # one question: PREFIX, "QUESTION"="ANSWER", the picked option's preview
@@ -179,20 +184,17 @@ def keys_ok(obj: dict, required: set[str], optional: set[str] = set()) -> bool:
 def thread(chat: dict, path: Path) -> list[dict]:
   """The chat's messages root to newest: one unbranched chain whose index
   counts up from 0, with nothing past the current leaf but the prompt
-  still being answered, if any (see the docstring)."""
-  children: dict[str, list[dict]] = {}
-  for m in chat["chat_messages"]:
-    children.setdefault(m["parent_message_uuid"], []).append(m)
-  messages: list[dict] = []
-  uuid = ROOT_PARENT
-  while uuid in children:
-    kids = children[uuid]
-    need(len(kids) == 1, path, f"parent_message_uuid {uuid}", sorted(m["uuid"] for m in kids))
-    messages.append(kids[0])
-    uuid = kids[0]["uuid"]
+  still being answered, if any (see the docstring).
+
+  Edits are the one exception to the single chain. The index counts
+  across versions. Check parents while reading the turns, so an answer
+  to a question counts as a prompt too."""
+  messages = sorted(chat["chat_messages"], key=lambda m: m["index"])
+  for i, m in enumerate(messages):
+    need(m["index"] == i, path, f"parent_message_uuid {m['parent_message_uuid']}",
+         {"index": m["index"], "uuid": m["uuid"]})
   uuids = [m["uuid"] for m in messages]
-  need(len(messages) == len(chat["chat_messages"]), path, "chat_messages", sorted({m["uuid"] for m in chat["chat_messages"]} - set(uuids)))
-  need([m["index"] for m in messages] == list(range(len(messages))), path, "index", [m["index"] for m in messages])
+  need(len(set(uuids)) == len(uuids) and ROOT_PARENT not in uuids, path, "uuid", uuids)
   leaf = chat["current_leaf_message_uuid"]
   need(leaf in uuids, path, "current_leaf_message_uuid", leaf)
   past = [m["sender"] for m in messages[uuids.index(leaf) + 1:]]
@@ -234,6 +236,7 @@ class Turn:
   timestamp: dt.datetime
   prompt: str
   ballots: tuple[Ballot, ...] = ()
+  parent: str | None = None  # parent_message_uuid of a human message, absent for an answer
   words: list[str] = dataclasses.field(default_factory=list)
   elapsed: float = 0.0
   ended: dt.datetime | None = None  # end of the last segment with words
@@ -243,9 +246,11 @@ def tool_known(name: str) -> bool:
   return name in QUIET_TOOLS or name == ASK or name in SAY or name.startswith("mcp__")
 
 
-def chat_exchanges(path: Path) -> list[Exchange]:
+def chat_exchanges(path: Path) -> tuple[list[Exchange], list[Exchange]]:
+  """The exchanges to show and those replaced by edits, respectively."""
   chat = sourcery.read_json(path)
   need(isinstance(chat, dict) and keys_ok(chat, CHAT_KEYS, CHAT_OPTIONAL), path, "chat", sorted(chat) if isinstance(chat, dict) else type(chat).__name__)
+  need(isinstance(chat.get("misty_jelly", False), bool), path, "misty_jelly", chat.get("misty_jelly"))
   need(chat["is_multiplayer"] is False and chat["is_temporary"] is False, path, "chat", {"is_multiplayer": chat["is_multiplayer"], "is_temporary": chat["is_temporary"]})
   need(isinstance(chat["settings"], dict) and "effort_level" in chat["settings"], path, "settings", chat["settings"])
   model, effort, title = chat["model"], chat["settings"]["effort_level"], chat["name"]
@@ -256,9 +261,13 @@ def chat_exchanges(path: Path) -> list[Exchange]:
     need(isinstance(m, dict), path, "chat_messages", type(m).__name__)
     need(m.get("sender") in MESSAGE_KEYS, path, str(m.get("uuid")), {"sender": m.get("sender")})
     need(keys_ok(m, MESSAGE_KEYS[m["sender"]]), path, str(m.get("uuid")), sorted(m))
+    need(type(m["index"]) is int and isinstance(m["uuid"], str) and m["uuid"] != "",
+         path, str(m["uuid"]), {"index": m["index"], "uuid": m["uuid"]})
   messages = thread(chat, path)
   need(messages[0]["sender"] == "human", path, "chat_messages", [m["sender"] for m in messages[:1]])
   turns: list[Turn] = []
+  replaced: set[int] = set()
+  previous = ROOT_PARENT
 
   def at(value: str) -> dt.datetime:
     try:
@@ -268,6 +277,14 @@ def chat_exchanges(path: Path) -> list[Exchange]:
 
   for m in messages:
     where = m["uuid"]
+    parent = m["parent_message_uuid"]
+    # An edit starts again at the last prompt's parent. A jump back
+    # any further could drop another prompt or an answer to a question.
+    if parent != previous:
+      need(m["sender"] == "human" and turns and parent is not None and parent == turns[-1].parent,
+           path, f"parent_message_uuid {parent}", where)
+      replaced.add(len(turns) - 1)
+    previous = where
     need(m["truncated"] is False and m["sync_sources"] == [] and m["text"] == "", path, where, {k: m[k] for k in ("truncated", "sync_sources", "text")})
     blocks = m["content"]
     for j, b in enumerate(blocks):
@@ -290,7 +307,7 @@ def chat_exchanges(path: Path) -> list[Exchange]:
         pasted.append(a["extracted_content"])
       prompt = "\n\n".join(part for part in [typed, *pasted] if part)
       need(prompt != "", path, where, prompt)
-      turns.append(Turn(at(m["created_at"]), prompt))
+      turns.append(Turn(at(m["created_at"]), prompt, parent=parent))
       continue
     need(m["attachments"] == [], path, where, {"attachments": len(m["attachments"])})
     need(m["stop_reason"] in STOP_REASONS, path, where, {"stop_reason": m["stop_reason"]})
@@ -363,9 +380,9 @@ def chat_exchanges(path: Path) -> list[Exchange]:
     )
     for t in turns
   ]
-  assert len({holding(r) for r in rows}) == len(rows), path
-  assert [r.timestamp for r in rows] == sorted(r.timestamp for r in rows), path
-  return rows
+  times = [r.timestamp for r in rows]
+  need(times == sorted(set(times)), path, "created_at", times)
+  return [r for i, r in enumerate(rows) if i not in replaced], [rows[i] for i in replaced]
 
 
 def run(args: Sequence[str]) -> int:
@@ -381,8 +398,10 @@ def run(args: Sequence[str]) -> int:
     sourcery.output_target(output)
     login = sourcery.named_login(args[2], USAGE)
     seeded: list[Exchange] = []
+    originals: list[Exchange] = []
     for chat in args[3:]:
-      rows = chat_exchanges(Path(chat).expanduser())
+      rows, replaced = chat_exchanges(Path(chat).expanduser())
+      originals += replaced
       twice = {row.session for row in rows} & {row.session for row in seeded}
       if twice:
         # Says two of the chat files given hold the same chat,
@@ -397,8 +416,12 @@ def run(args: Sequence[str]) -> int:
     sourcery.check_ledgers(output, login, ledgers, credits, set())
     mine = ledgers.get(login, [])
     ours = lambda row: row.provider == PROVIDER and row.session in sessions  # noqa: E731
-    fresh = {holding(row) for row in seeded}
-    lost = sorted(holding(row) for row in mine if ours(row) and holding(row) not in fresh)
+    # The export must still account for the exact words of any prompt
+    # removed by an edit, including its pasted text.
+    current = {(row.session, row.timestamp) for row in seeded}
+    edited = {sourcery.prompt_key(row) for row in originals}
+    lost = sorted(holding(row) for row in mine
+                  if ours(row) and (row.session, row.timestamp) not in current and sourcery.prompt_key(row) not in edited)
     if lost:
       provider, when = lost[0]
       # Says the login's ledger (named) holds a prompt of one of
@@ -412,7 +435,8 @@ def run(args: Sequence[str]) -> int:
         "Fortasse fasciculus datus colloquium vetustius tenet.\nNihil scriptum est."
       )
     owners = {holding(row): who for who, kept in ledgers.items() for row in kept}
-    claimed = sorted(h for h in fresh if owners.get(h, login) != login)
+    fresh = {holding(row) for row in seeded}
+    claimed = sorted(h for h in fresh | {holding(row) for row in originals} if owners.get(h, login) != login)
     if claimed:
       (provider, when), owner = claimed[0], owners[claimed[0]]
       # Says a chat given holds a prompt (agent and time) that
