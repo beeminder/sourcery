@@ -1,8 +1,5 @@
 <!doctype html>
-<!-- Fasciculus hic a sourcery generatus est, numquam manu scriptus.
-     Memoria dialogi in tabulis iuxta positis (sourcery.LOGIN.jsonl)
-     servatur, ex quibus generatio proxima eum denuo reddit atque
-     superscribit. Noli emendare. -->
+<!-- AUTO-GENERATED FILE -- DO NO EDIT! -->
 <html lang="und">
 <head>
 <meta charset="utf-8">
@@ -10536,8 +10533,8 @@ Forma repositi mutata videtur; nihil exportatur dum legi possit.
      microsecond), as the parts of the viewer's clock and calendar. */
   const local = (text) => {
     const utc = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?\+00:00$/.exec(text);
-    // TODO: Says the text is not a UTC instant in the form sourcery writes.
-    if (!utc) throw new Error(`Instans UTC formae sourcery non est: ${text}`);
+    // Says the text is not a UTC instant in the form sourcery writes.
+    if (!utc) throw new Error(`ERROR 537: Instans UTC formae sourcery non est: ${text}`);
     const [, year, month, day, hour, minute, second] = utc.map(Number);
     const instant = Date.UTC(year, month - 1, day, hour, minute, second);
     return Object.fromEntries(clock.formatToParts(instant).map((part) => [part.type, part.value]));
