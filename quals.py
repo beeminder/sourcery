@@ -10451,9 +10451,9 @@ class RenderQuals(Fixture):
       '+ ` <span class="zone">${at.timeZoneName}</span></h2>`',
       'document.querySelector("#progress .daymarks").innerHTML = days.map(([date, text]) =>',
       'document.querySelector(".deck .range").innerHTML = [...new Set([days[0][0], days.at(-1)[0]])]',
-      "throw new Error(`Instans UTC formae sourcery non est: ${text}`)",
     ):
       self.assertIn(fragment, ace.JS)
+    self.assertRegex(ace.JS, r"throw new Error\(`[^`]*\$\{text\}`\)")
     lifted = re.search(r"const utc = /(.*)/\.exec\(text\);", ace.JS)
     instant = re.compile(lifted.group(1))
     page = ace.render(self.repo, {LOGIN: [maximal_exchange(), exchange(timestamp=utc(T1), prompt="b")]})
@@ -11423,16 +11423,41 @@ def chat_sample():
   ]
 
 
+CLI_HOOK_RUNS = itertools.count()
+
+
 def cli_event(event, ts=T0, **data):
   return {"type": event, "timestamp": ts, "data": data}
 
 
-def cli_start(repo):
-  return cli_event("session.start", producer="copilot-agent", sessionId="abc", context={"cwd": str(repo)})
+def cli_start(repo, **place):
+  return cli_event("session.start", producer="copilot-agent", sessionId="abc", context={"cwd": str(repo)} | place)
+
+
+def cli_move(folder, kind="session.resume", ts=T1, **place):
+  """A chat taken up again in a folder, or moved to one on the way."""
+  place = {"cwd": str(folder)} | place
+  return cli_event(kind, ts, **(place if kind == "session.context_changed" else {"context": place}))
 
 
 def cli_prompt(text, ts=T0, **fields):
   return cli_event("user.message", ts, content=text, delivery="idle", **fields)
+
+
+def cli_hook(text, hook="userPromptSubmitted", ts=T0, told=None, chat="abc", **end):
+  """The two records of one run of a prompt hook: what it was given, and
+  how it ended, which was well unless `end` says otherwise. The second of
+  the two hooks is also given what the model is to be told."""
+  run = {"hookType": hook, "hookInvocationId": str(next(CLI_HOOK_RUNS))}
+  given = {"prompt": text, "sessionId": chat} | ({"transformedPrompt": told or text} if hook == "userPromptTransformed" else {})
+  return [cli_event("hook.start", ts, **run, input=given), cli_event("hook.end", ts, **run, **{"success": True} | end)]
+
+
+def cli_hooks(text, ts=T0, told=None, **more):
+  """The records of both hooks that a prompt goes through, as the runtime
+  writes them before the prompt's own."""
+  later = ts.replace(".000Z", ".100Z")
+  return [*cli_hook(text, "userPromptSubmitted", ts, **more), *cli_hook(text, "userPromptTransformed", later, told, **more)]
 
 
 def cli_answer(value, schema, ts=T1):
@@ -11440,6 +11465,46 @@ def cli_answer(value, schema, ts=T1):
     "responseKind": "ask_user", "message": "Which?", "content": {"choice": value},
     "requestedSchema": {"type": "object", "properties": {"choice": schema}},
   })
+
+
+def cli_response(kind, actor="human_response", **response):
+  """The record of an answer, in any of the runtime's forms."""
+  return cli_event(
+    "human_response.recorded", T1, actor=actor, toolCallId="q", requestId="r", response={"responseKind": kind} | response)
+
+
+def cli_form(fields, content, actor="human_response", **response):
+  """The record of an answer to a form of several fields."""
+  return cli_response("ask_user", actor, **{
+    "message": "Which?", "content": content, "requestedSchema": {"type": "object", "properties": fields}} | response)
+
+
+def agent_host_db(path, facts, *kept, version=20, origin="user"):
+  """The database that VS Code's agent host keeps of a chat, still open, so
+  that what it holds is in its write-ahead log alone. `facts` are what VS
+  Code notes of the chat, and `kept` the turns that it keeps there itself:
+  for each the address of the chat it is of, its kind, and the id of the
+  transcript's record of its prompt, or None without one. `origin` is who
+  wrote those turns."""
+  shutil.rmtree(path.parent, ignore_errors=True)
+  path.parent.mkdir(parents=True)
+  con = sqlite3.connect(path)
+  con.executescript(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+    "CREATE TABLE turns (id TEXT PRIMARY KEY NOT NULL, event_id TEXT, checkpoint_ref TEXT);"
+    "CREATE TABLE local_turns (turn_id TEXT PRIMARY KEY NOT NULL, chat_uri TEXT NOT NULL, anchor_turn_id TEXT,"
+    " seq INTEGER NOT NULL, payload TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'local');"
+    "CREATE TABLE session_metadata (key TEXT NOT NULL, value TEXT NOT NULL, turn_id TEXT);"
+    f"PRAGMA user_version={version};"
+  )
+  con.executemany("INSERT INTO session_metadata VALUES (?, ?, NULL)", facts.items())
+  for number, (chat, kind, event) in enumerate(kept):
+    turn = {"id": f"turn-{number}", "startedAt": T1, "message": {"text": "typed", "origin": {"kind": origin}}}
+    con.execute("INSERT INTO local_turns VALUES (?, ?, NULL, ?, ?, ?)", (turn["id"], chat, number, json.dumps(turn), kind))
+    if kind == "failed":
+      con.execute("INSERT INTO turns VALUES (?, ?, NULL)", (turn["id"], event))
+  con.commit()
+  return con
 
 
 class CliQuals(Fixture):
@@ -11619,6 +11684,235 @@ class CliQuals(Fixture):
     rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
     self.assertEqual([r.prompt for r in rows], [typed])
 
+  def test_copilot_cli_every_picture_sent_reaches_its_prompt(self):
+    # Replicata: paste two pictures in one message, which VS Code numbers,
+    # and attach by hand a photo whose name holds a bracket; then send two
+    # while the agent is busy, which looks at them later; and one of each
+    # kind the runtime sends a model, one of them under another's label; and
+    # one picked after a #, which VS Code names as it does an open file.
+    # Expectata: every picture at its prompt, of the kind its bytes are,
+    # VS Code's mentions of pasted ones gone, and all else as typed.
+    # Resultata (2026.12.31-a): all but one pasted PNG in a message stop
+    # the runs.
+    marks = {"png": b"\x89PNG\r\n\x1a\n", "jpeg": b"\xff\xd8\xff", "webp": b"RIFF\n\0\0\0WEBP", "gif": b"GIF89a"}
+    def asset(number, kind="png", **fields):
+      data = marks[kind] + bytes([number])
+      return cli_event("session.binary_asset", type="image", mimeType=f"image/{kind}", byteLength=len(data), data=base64.b64encode(
+        data).decode(), assetId="sha256:" + hashlib.sha256(data).hexdigest(), **fields)
+    copies = "/Users/a/Code/agentSessionData/abc/attachments/1f/"
+    def attached(name, **fields):
+      return {"type": "file", "displayName": name, "path": copies + name, **fields}
+    def saved(name, picture):
+      return attached(name, mimeType=picture["data"]["mimeType"], assetId=picture["data"]["assetId"], byteLength=9)
+    link = "[{}](file:///Users/a/Code/User/workspaceStorage/vscode-chat-images/image-{}.png)"
+    both = ("Pasted Image", "Pasted Image 2")
+    note = ("\n\n<reminder>\nThe following attached files are read-only snapshots of content the user shared (pasted text, an "
+            "unsaved editor, or a diff view) and must not be edited:\n" + "\n".join("- " + copies + name for name in both) + "\n</reminder>")
+    first, photo = [asset(1), asset(2), asset(3, "jpeg")], r"[a \[1\].jpg](file:///Users/a/a%20%5B1%5D.jpg)"
+    later = [asset(4, description=f"Image file at path {copies}{both[0]}"), asset(5, description=f"Image file at path {copies}{both[1]}")]
+    each = [asset(6 + number, kind) for number, kind in enumerate(marks)]
+    mislabelled = asset(10, "jpeg")
+    mislabelled["data"] |= {"type": "resource", "mimeType": "image/png", "byteLength": 1}
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo), *first,
+      cli_prompt(f"{link.format(both[0], 1)} or {link.format(both[1], 2)}, or {photo}?", attachments=[
+        saved(name, picture) for name, picture in zip([*both, "a [1].jpg"], first)]),
+      cli_event("user.message", T1, delivery="steering", attachments=[attached(name) for name in both],
+                content="#attachment:Pasted Image 2, not #attachment:Pasted Image 2 times" + note),
+      *later, *each, cli_prompt("these", T2, attachments=[saved("a", picture) for picture in each]),
+      mislabelled, cli_prompt("and this", T3, attachments=[saved("a", mislabelled)]),
+      cli_prompt("or [a.png](file:///a/a.png)", T3, attachments=[saved("file:a.png", first[0]) | {"path": "/a/a.png"}]),
+    ])
+    rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+    shown = lambda pictures: tuple(f"data:{one['data']['mimeType']};base64,{one['data']['data']}" for one in pictures)
+    self.assertEqual([(r.prompt, r.images) for r in rows], [
+      (f" or , or {photo}?", shown(first)), (", not  2 times", shown(later)), ("these", shown(each)),
+      ("and this", (f"data:image/jpeg;base64,{mislabelled['data']['data']}",)), ("or [a.png](file:///a/a.png)", shown(first[:1])),
+    ])
+
+  def test_copilot_cli_paste_whose_bytes_are_not_the_picture_refused(self):
+    # Replicata: a paste whose saved bytes are no picture of a kind the
+    # runtime sends, or others than its id was made from. Expectata: refused
+    # at the prompt. Resultata of showing what is there: a broken picture,
+    # or a wrong one.
+    self.populate()
+    png = b"\x89PNG\r\n\x1a\n"
+    def asset(data):
+      return {"type": "image", "mimeType": "image/png", "assetId": "sha256:" + hashlib.sha256(data).hexdigest(),
+              "byteLength": len(data), "data": base64.b64encode(data).decode()}
+    for wrong in (
+      {"assetId": "sha256:1"}, {"data": "not base64"}, {"data": base64.b64encode(png + b"2").decode()}, asset(b"%PDF-1.7"),
+      asset(b"RIFF\n\0\0\0WAVE"), asset(b"a " + png),
+    ):
+      with self.subTest(wrong=wrong):
+        saved = asset(png + b"1") | wrong
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_event("session.binary_asset", **saved), cli_prompt(
+          "see this", attachments=[{"type": "file", "displayName": "Pasted Image", "path": "/a", "assetId": saved["assetId"]}])])
+        self.assertIn(f"{self.copilot_cli}:3", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_typed_words_like_the_note_on_attached_files_stay(self):
+    # Replicata: quote the agent host's note on read-only files, which
+    # lists none, in a prompt with nothing attached; or attach a file and
+    # type only its path, as a line of that note gives it. Expectata: each
+    # prompt whole. Resultata of cutting whatever ends like the note, or
+    # reads like its list: less.
+    path = str(self.repo / "plan.txt")
+    note = ("what is this?\n\n<reminder>\nThe following attached files are read-only snapshots of content the user shared "
+            "(pasted text, an unsaved editor, or a diff view) and must not be edited:\n\n</reminder>")
+    for typed, attached in ((note, []), (f"- {path}", [{"type": "file", "path": path, "displayName": "plan.txt"}])):
+      with self.subTest(typed=typed):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(typed, attachments=attached)])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows], [typed])
+
+  def test_copilot_cli_long_paste_kept_in_a_file_refused(self):
+    # Replicata: paste a text of 10,000 characters or more into VS Code's
+    # chat, which saves it among its own files and attaches that file; or
+    # a long one into the terminal app, for which the runtime saves it
+    # beside the transcript. Expectata: refused, at the prompt or naming
+    # the file, since the words are in no record; also where VS Code speaks
+    # another language, and for lines copied from a file, which it names
+    # with their number. Resultata (2026.12.31-a): both pass, and the pasted
+    # words are on no page.
+    self.populate()
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+    for folder, slash, name in (
+      ("/Users/a/Code", "/", "Pasted text #1"), ("C:\\Users\\a\\Code", "\\", "Pasted text #1"),
+      ("/Users/a/Code", "/", "Eingef\u00fcgter Text #1"), ("/Users/a/Code", "/", "a.py 900 lines"), ("/Users/a/Code", "/", "Texte Nr.1"),
+    ):
+      with self.subTest(slash=slash, name=name):
+        copy = slash.join([folder, "agentSessionData", "abc", "attachments", "1f", f"{name}.txt"])
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(f"why? #attachment:{name}", attachments=[
+          {"type": "file", "path": copy, "displayName": name, "taggedFilesEntry": f"* {copy} (900 lines)"}])])
+        self.assertIn(f"{self.copilot_cli}:2", self.refused(argv))
+    write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("why?")])
+    saved = self.copilot_cli.parent / "files" / "paste-1767300000000.txt"
+    saved.parent.mkdir()
+    saved.write_text("typed", encoding="utf-8")
+    self.assertIn(str(saved), self.refused(argv))
+
+  def test_copilot_cli_what_is_open_in_the_editor_is_no_part_of_a_prompt(self):
+    # Replicata: VS Code sends with each message the file that is open: in
+    # a message sent while the agent is busy by its name alone; with
+    # changes not yet saved, as a copy of VS Code's own, of which its note
+    # tells at the end of such a message. A prompt file used in a message
+    # goes with it in the same ways. Expectata: the words as typed.
+    # Resultata (2026.12.31-a): a file sent to a busy agent stops the runs,
+    # and the note shows as typed where only a piece of the file is marked.
+    path = "/Users/a/Code/agentSessionData/abc/attachments/1f/file_a.py"
+    copy = {"type": "file", "path": path, "displayName": "file:a.py"}
+    note = ("\n\n<reminder>\nThe following attached files are read-only snapshots of content the user shared "
+            "(pasted text, an unsaved editor, or a diff view) and must not be edited:\n- " + path + "\n</reminder>")
+    for name, text, attached in (
+      ("open", "go", [{"type": "file", "path": "/a/a.py", "displayName": "file:a.py"}]),
+      ("open, not saved", "go", [copy | {"taggedFilesEntry": "* " + path}]), ("the same, steering", "go" + note, [copy]),
+      ("the same beside another", "go" + note, [{"type": "file", "path": "/a/b.md", "displayName": "prompt:b.md"}, copy]),
+      ("a prompt file, not saved", "go" + note, [copy | {"displayName": "prompt:b.md"}]),
+      ("a piece of it marked", "go" + note, [{"type": "selection", "filePath": path, "displayName": "file:a.py", "text": "a"}]),
+      ("a PDF, whole", "go", [{"type": "file", "path": "/a/a.pdf", "displayName": "file:a.pdf", "assetId": "sha256:1", "byteLength": 9,
+                               "mimeType": "application/pdf"}]),
+      ("a new one, not saved", "go", [copy | {"displayName": "file:Untitled-1"}]),
+    ):
+      with self.subTest(name=name):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(text, attachments=attached)])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([(r.prompt, r.images) for r in rows], [("go", ())])
+
+  def test_copilot_cli_file_attached_by_hand_passes_but_for_a_picture_the_page_would_lack(self):
+    # Replicata: attach a PDF, which the runtime sends a model whole, or one
+    # too large for that; attach a file while the agent is busy, of which
+    # the record has the path alone; attach one with changes not yet saved,
+    # or a test with much output, of which VS Code keeps a copy under the
+    # file's name or one of its own making; then a picture likewise, which
+    # the agent never looks at, by hand or picked after a #, or something of
+    # no type stated. Expectata: the prompts as typed, since nobody typed
+    # what those files hold into the chat; the rest refused, or the page
+    # would lack a picture without a word. Resultata (2026.12.31-a): each
+    # stops the runs, and (2027.01.01-a) each copy.
+    data = b"%PDF-1.7"
+    key = "sha256:" + hashlib.sha256(data).hexdigest()
+    pdf = cli_event("session.binary_asset", type="resource", assetId=key, mimeType="application/pdf", byteLength=len(data),
+                    data=base64.b64encode(data).decode())
+    def sent(path, **fields):
+      return [cli_start(self.repo), pdf, cli_prompt("go", attachments=[
+        {"type": "file", "path": path, "displayName": path.rpartition("/")[2]} | fields])]
+    for path, fields in (
+      ("/a/b.pdf", {"assetId": key, "mimeType": "application/pdf", "byteLength": len(data)}),
+      ("/a/b.pdf", {"mimeType": "application/pdf", "omittedReason": "too_large"}), ("/a/b.md", {}), ("/a/my notes", {}),
+      *((f"/Users/a/Code/agentSessionData/abc/attachments/1f/{name}", {}) for name in (
+        "b.py", "my notes.md", ".gitignore", "Makefile", "Untitled-1", "parses a list test-output.log", "Launch debug-console.log")),
+    ):
+      with self.subTest(path=path, fields=fields):
+        write_jsonl(self.copilot_cli, sent(path, **fields))
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([(r.prompt, r.images) for r in rows], [("go", ())])
+    for path, fields in (
+      *((f"/a/b.{ending}", {}) for ending in (
+        "png", "jpg", "jpeg", "webp", "gif", "PNG", "avif", "bmp", "heic", "ico", "tif", "tiff")),
+      ("/a/b", {"mimeType": "image/png", "omittedReason": "too_large"}), ("/a/b", {"assetId": key}),
+      ("/a/b.png", {"displayName": "file:b.png"}), ("/a/b.png", {"displayName": "file:b.png", "omittedReason": "too_large"}),
+    ):
+      with self.subTest(path=path, fields=fields):
+        write_jsonl(self.copilot_cli, sent(path, **fields))
+        self.assertIn(f"{self.copilot_cli}:3", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_link_pasted_from_github_passes(self):
+    # Replicata: paste the address of an issue or a pull request into VS
+    # Code's chat, which puts it in the prompt and attaches a note of its
+    # own that names it. Expectata: the prompt as typed, while a note that
+    # says anything more, or anything else, is refused. Resultata
+    # (2026.12.31-a): every such prompt stops the runs.
+    self.populate()
+    link = "https://github.com/some-one/a.repo/"
+    def noted(text, **fields):
+      write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(f"see {link}issues/7", attachments=[{
+        "type": "blob", "mimeType": "text/plain", "displayName": "some-one/a.repo#7", "data": base64.b64encode(text.encode()).decode(),
+      } | fields])])
+    for kind in ("issues", "pull"):
+      with self.subTest(kind=kind):
+        noted(f"GitHub context: {link}{kind}/7")
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertIn(f"see {link}issues/7", [r.prompt for r in rows])
+    for other, fields in (
+      (f"GitHub context: {link}issues/7\ntyped", {}), (f"typed GitHub context: {link}issues/7", {}), ("typed", {}),
+      (f"GitHub context: {link}issues/7", {"comment": "typed"}),
+    ):
+      with self.subTest(other=other, fields=fields):
+        noted(other, **fields)
+        self.assertIn(f"{self.copilot_cli}:2", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_what_is_picked_and_sent_as_plain_text_passes(self):
+    # Replicata: attach to a prompt what is marked in a terminal; an issue
+    # or a pull request from VS Code's list, which sends its address; or
+    # another chat, of which it sends its own account. Expectata: the
+    # prompts as typed, since none of it was typed into the chat. But any
+    # other text is refused, since a paste can be sent so too: one that
+    # holds more than such an address, say, or that only opens as VS Code's
+    # account does. Resultata (2026.12.31-a): each stops the runs.
+    self.populate()
+    def picked(name, text):
+      write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("why?", attachments=[{
+        "type": "blob", "mimeType": "text/plain", "displayName": name, "data": base64.b64encode(text.encode()).decode()}])])
+    chat = 'The user referenced another chat, "typed\nthere", identified by copilot:/abc.\n\nThe excerpt below: User: typed there'
+    for name, text in (
+      ("Terminal Selection", "$ ls\na.py\n"), ("#7 It fails", "https://github.com/some-one/a.repo/issues/7"),
+      ("#8 Mend it", "https://git.example.com:8443/some-one/a.repo/pull/8"), ("Another chat", chat),
+      ("Another chat", 'The user referenced another chat, "typed". That chat is identified by the link a:/b. To read its full transcript'),
+    ):
+      with self.subTest(name=name):
+        picked(name, text)
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertIn("why?", [r.prompt for r in rows])
+    for name, text in (
+      ("Pasted text #1", "typed"), ("Terminal Selection #1", "typed"), ("My Terminal Selection", "typed"),
+      ("#7 It fails", "https://github.com/some-one/a.repo/issues/7 typed"), ("#7 It fails", "https://github.com/typed"),
+      ("#7 It fails", "typed https://github.com/some-one/a.repo/issues/7"), ("Another chat", "typed\n" + chat),
+      ("Pasted text #1", 'The user referenced another chat, "typed" and more'),
+    ):
+      with self.subTest(name=name, text=text):
+        picked(name, text)
+        self.assertIn(f"{self.copilot_cli}:2", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
   def test_copilot_cli_answers_are_prompts(self):
     # Replicata: boggle-solver's typed answer, two picks there and a
     # labelled pick in powersums. Expectata: one ballot per answer, only
@@ -11697,28 +11991,31 @@ class CliQuals(Fixture):
     self.assertEqual(ace.COPILOT_CLI_MUTE, {
       "abort", "assistant.turn_end", "assistant.turn_start", "external_tool.completed", "hook.end",
       "instruction.update", "permission.requested", "session.auto_mode_resolved", "session.info",
-      "session.shutdown", "session.tool_baseline", "session.usage_checkpoint", "session.usage_record",
-      "skill.context_delivered_ref", "subagent.configured", "subagent.selected", "tool_search.activated",
+      "session.model_change", "session.resume", "session.shutdown", "session.tool_baseline",
+      "session.usage_checkpoint", "session.usage_record", "skill.context_delivered_ref", "skill.invoked",
+      "subagent.completed", "subagent.configured", "subagent.deselected", "subagent.selected", "tool_search.activated",
     })
     self.assertEqual(ace.COPILOT_CLI_TOOLS, {
-      "apply_patch", "ask_user", "bash", "openBrowserPage", "read_bash", "rg", "runPlaywrightCode",
-      "skill", "task", "tool_search_tool", "view",
+      "apply_patch", "ask_user", "bash", "glob", "grep", "list_agents", "openBrowserPage", "read_agent", "read_bash", "rg",
+      "runPlaywrightCode", "screenshotPage", "skill", "sql", "stop_bash", "task", "tool_search_tool", "view", "web_fetch",
     })
     self.assertEqual(ace.COPILOT_CLI_HOOKS, {
-      "agentStop", "postToolUse", "preToolUse", "sessionEnd", "sessionStart", "subagentStart", "subagentStop",
+      "agentStop", "postToolUse", "postToolUseFailure", "preMcpToolCall", "preToolUse", "sessionEnd", "sessionStart",
+      "subagentStart", "subagentStop",
     })
     self.assertEqual(ace.COPILOT_CLI_USER, {
       "content", "attachments", "transformedContent", "delivery", "hasSubmittedTask", "interactionId",
-      "messageId", "parentAgentTaskId", "supportedNativeDocumentMimeTypes", "turnId", "source", "causalDependencies",
+      "messageId", "parentAgentTaskId", "responsesReasoning", "supportedNativeDocumentMimeTypes", "turnId", "source",
+      "causalDependencies",
     })
     self.assertEqual(ace.COPILOT_CLI_REPLY, {
       "apiCallId", "chunkCount", "chunkIndex", "content", "interactionId", "messageId", "model",
       "originatingMessageId", "outputTokens", "phase", "providerId", "reasoningBlocks", "reasoningOpaque",
-      "reasoningText", "rte", "serverTools", "toolRequests", "turnId",
+      "reasoningText", "requestId", "rte", "serverTools", "toolRequests", "turnId",
     })
     write_jsonl(self.copilot_cli, [
       cli_start(self.repo), cli_prompt("ok"),
-      *(cli_event(k, flag=True, extra=3) for k in ace.COPILOT_CLI_MUTE),
+      *(cli_event(k, flag=True, extra=3, context={"cwd": str(self.repo)}) for k in ace.COPILOT_CLI_MUTE),
       *(cli_event("tool.execution_start", toolName=name, toolCallId=name) for name in ace.COPILOT_CLI_TOOLS),
       *(cli_event("hook.start", hookType=name) for name in ace.COPILOT_CLI_HOOKS),
       cli_event("assistant.message", T1, content="reply", counter=42),
@@ -11747,6 +12044,67 @@ class CliQuals(Fixture):
     rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
     self.assertEqual([r.prompt for r in rows], ["/migrate-customizations my words"])
     self.assertEqual(held, {("Copilot CLI", utc(T0)), ("Copilot CLI", utc(T1))})
+
+  def test_copilot_cli_migration_request_is_dropped_but_for_what_a_person_adds(self):
+    # Replicata: press VS Code's migration button with hooks among what it
+    # lists, under each of which it names the scripts it kept, and with a
+    # file open in the editor; then send the same request with a picture
+    # pasted. Expectata: the page shows nothing of the button's, and the
+    # other whole, since a picture is a person's doing. Resultata
+    # (2026.12.31-a): VS Code's list of hooks shows as typed.
+    png = b"\x89PNG\r\n\x1a\n1"
+    key = "sha256:" + hashlib.sha256(png).hexdigest()
+    asset = cli_event("session.binary_asset", type="image", mimeType="image/png", assetId=key, data=base64.b64encode(png).decode())
+    request = ("/migrate-customizations\n\nSelected harness: Copilot (agent-host-copilotcli)\nMigration telemetry flow: 0123-abcd\n\n"
+               "Customizations that need migration:\n- hooks: hook (workspace): file:///a/b.json\n  - Scripts backed up with it: none\n"
+               "- mcpServers: example\n- hooks: hook (user): file:///a/c.json\n  - Scripts backed up with it: file:///a/d.sh, file:///a/e.sh\n\n"
+               "Valid target folders reported by the selected harness:\n- hooks (workspace, a): file:///a\n- skills (user, b): file:///b")
+    opened = {"type": "file", "path": "/a/a.py", "displayName": "file:a.py"}
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo), asset, cli_prompt(request, attachments=[opened]), cli_prompt(request + "\nand mine", T1),
+      cli_prompt(request, T2, attachments=[{"type": "file", "path": "/a/a.png", "displayName": "a.png", "assetId": key}]),
+    ])
+    rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+    self.assertEqual([(r.prompt, len(r.images)) for r in rows], [(request + "\nand mine", 0), (request, 1)])
+    self.assertEqual(held, {("Copilot CLI", utc(at)) for at in (T0, T1, T2)})
+
+  def test_copilot_cli_requests_that_buttons_send_are_held_and_not_credited(self):
+    # Replicata: press Explain on the card that asks leave to run a command,
+    # which asks in a side chat, Fix Test Failure on a test, Summarize on a
+    # commit, or the hint to have changes reviewed: each sends a text of VS
+    # Code's own at once. Expectata: the page shows none, and all are held.
+    # But one that somebody has added words to, anywhere, shows whole.
+    # Resultata of reading each as a prompt: words that nobody typed are
+    # credited to the person.
+    explain = "Explain what this terminal command will do. Do not run it.\n\n"
+    test = ("Investigate {0}, determine whether the root cause is an implementation bug, test setup issue, or incorrect "
+            "expectation, fix {1}, and re-run the {2} to verify. Try the runTests tool first instead of running a shell command.")
+    review = ("Review my {} for bugs, security issues and missing tests. If everything looks good, commit them {}with a concise message "
+              "that describes the change. Otherwise, list the issues you found without committing.")
+    note = "a machine's"
+    for canned in (
+      explain + "`git push`", explain + "`` echo `date` ``", explain + "```\ngit add .\ngit push\n```",
+      f"<side-chat-context>\nlength={len(note)}\n{note}\n</side-chat-context>\n\n{explain}`git push`",
+      test.format("this failing test", "it", "test"), test.format("these failing tests", "them", "tests"),
+      "Summarize the attached history item", review.format("staged changes", ""), review.format("uncommitted changes", ""),
+      review.format("staged changes in the repository at /a/b c", "in that repository "),
+      review.format("uncommitted changes in the repository at /a", "in that repository "),
+    ):
+      with self.subTest(canned=canned):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(canned), cli_event("assistant.message", T1, content="ok")])
+        rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual((rows, held), ([], {("Copilot CLI", utc(T0))}))
+    for typed in (
+      explain + "`git push`\n\nand is it safe?", explain + "`git push` beside `git pull`", explain + "```\ngit push\n```\n\nor `git pull`",
+      explain + "```\ngit push\n```\nor\n```\ngit pull\n```", explain + "git push", "And then: " + explain + "`git push`",
+      test.format("this failing test", "it", "test") + " Thanks!", "Summarize the attached history item in French",
+      review.format("staged changes", "") + " Or else.", "Please: " + review.format("staged changes", ""),
+      review.format("staged changes in the repository at /a\nand mine", "in that repository "),
+    ):
+      with self.subTest(typed=typed):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(typed)])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows], [typed])
 
   def test_copilot_cli_refuses_a_new_sender_and_unread_pieces(self):
     # Replicata: a new sender mark, an edited approval, a hook without
@@ -11781,6 +12139,1068 @@ class CliQuals(Fixture):
         with self.copilot_cli.open("a") as f:
           f.write(last)
         self.assertIn(f"{self.copilot_cli}:2", self.refused(argv))
+
+  def test_copilot_cli_prompts_go_by_the_folder_they_were_typed_in(self):
+    # Replicata: take a chat up again in another repo, or move it there on
+    # the way, then bring it back, typing in each. Expectata: each repo's
+    # page gets what was typed in that repo, each prompt with the whole
+    # reply it got. Resultata (2026.12.31-a): the runs of the repo the chat
+    # began in stop, and the other's page lacks the prompt without a word.
+    other = self.tmp / "other"
+    other.mkdir()
+    for kind in ("session.resume", "session.context_changed"):
+      write_jsonl(self.copilot_cli, [
+        cli_start(self.repo, repository="a/repo"), cli_prompt("here"), cli_event("assistant.message", content="one"),
+        cli_move(other, kind, repository="a/other"), cli_event("assistant.message", content="two"),
+        cli_prompt("there", T1), cli_event("assistant.message", T1, content="three"),
+        cli_move(self.repo / "sub", kind, repository="a/repo"), cli_event("assistant.message", T2, content="four"),
+        cli_prompt("back", T2), cli_event("assistant.message", T3, content="five"),
+      ])
+      for repo, said, times in (
+        (self.repo, [("here", "one\n\ntwo"), ("back", "five")], {T0, T2}),
+        (other, [("there", "three\n\nfour")], {T1}),
+      ):
+        with self.subTest(kind=kind, repo=repo.name):
+          rows, held = ace.collect(repo, ace.discover_roots(self.env))
+          self.assertEqual([(r.prompt, r.reply) for r in rows], said)
+          self.assertEqual(held, {("Copilot CLI", utc(at)) for at in times})
+
+  def test_copilot_cli_subagents_own_folder_moves_no_prompt(self):
+    # Replicata: a subagent of a chat in the repo works in another repo and
+    # records the change as its own; then the person types. Expectata: the
+    # prompt is on the page of the repo the chat is in. Resultata of taking
+    # every change of folder for the chat's: it is on the other repo's page.
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo, repository="a/repo"), cli_event("subagent.started", toolCallId="t") | {"agentId": "one"},
+      *(cli_move(self.tmp / "other", kind, repository="a/other") | {"agentId": "one"}
+        for kind in ("session.resume", "session.context_changed")),
+      cli_prompt("go on", T1), cli_event("assistant.message", T2, content="done"),
+    ])
+    rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+    self.assertEqual([(r.prompt, r.reply) for r in rows], [("go on", "done")])
+    self.assertEqual(held, {("Copilot CLI", utc(T1))})
+    self.assertEqual(ace.collect(self.tmp / "other", ace.discover_roots(self.env)), ([], set()))
+
+  def test_copilot_cli_chat_with_words_typed_outside_the_repo_waits_to_be_placed(self):
+    # Replicata: VS Code moves a chat to a Git worktree, which lies beside
+    # the repo, or gives the repo to a chat begun without a folder of its
+    # own, and a person types or answers outside the repo. Expectata: the
+    # run stops and lists the chat as it does a stray (see check_strays),
+    # since the words may be about the repo; one that names it puts all of
+    # them on the page, and later runs need no name. Resultata of going by
+    # the folder alone: the words are on no page and no run says so; of a
+    # refusal at their line: every run of the repo's stops, for good.
+    self.populate()
+    out_path = self.tmp / "out.html"
+    away = self.tmp / "away"
+    home = {"repository": "a/repo"}
+    answer = [cli_event("tool.execution_start", T1, toolName="ask_user", toolCallId="q"),
+              cli_form({"why": {"type": "string"}}, {"why": "typed"})]
+    for place in (home, {}):
+      for typed in ([cli_prompt("typed", T1)], answer):
+        for records in (
+          [cli_start(self.repo, **home), cli_prompt("go"), cli_move(away, **place), *typed],
+          [cli_start(away, **place), *typed, cli_move(self.repo, **home), cli_prompt("go", T2)],
+          [cli_start(away, **place), *typed, cli_move(self.repo, **home)],
+        ):
+          with self.subTest(place=place, records=records):
+            write_jsonl(self.copilot_cli, records)
+            self.says(self.refused([str(self.repo), str(out_path)]), " 1", f"Copilot CLI abc ({self.copilot_cli})")
+            self.generate(out_path, "abc")
+            self.generate(out_path)
+            typed_here = {"go", "typed"} if cli_prompt("go") in records or cli_prompt("go", T2) in records else {"typed"}
+            self.assertEqual({r["prompt"] for r in ledger_rows(self.ledger())[1:] if r["provider"] == "Copilot CLI"}, typed_here)
+            out_path.unlink()
+            self.ledger().unlink()
+
+  def test_copilot_cli_chat_that_types_only_in_the_repo_or_in_another_waits_for_no_name(self):
+    # Replicata: a chat goes on in a folder outside the repo with nothing
+    # typed there; or there is, but the folder's remote is another repo's;
+    # or the chat is on the page already when it is moved to a worktree and
+    # the person types there. Expectata: no run asks: nothing is typed that
+    # may be the repo's, or what is goes on with a conversation the page
+    # holds. Resultata of asking by the move alone: needless stops.
+    self.populate()
+    out_path = self.tmp / "out.html"
+    away = self.tmp / "away"
+    home = {"repository": "a/repo"}
+    begun = [cli_start(self.repo, **home), cli_prompt("go", T2)]
+    for records in (
+      [*begun, cli_move(away), cli_event("assistant.message", T3, content="done")],
+      [*begun, cli_move(away, repository="a/other"), cli_prompt("typed", T3)],
+      [cli_start(away, repository="a/other"), cli_prompt("typed", T1), cli_move(self.repo, **home), cli_prompt("go", T2)],
+    ):
+      with self.subTest(records=records):
+        for left in (out_path, self.ledger()):
+          left.unlink(missing_ok=True)
+        write_jsonl(self.copilot_cli, records)
+        self.generate(out_path)
+        self.assertEqual([r["prompt"] for r in ledger_rows(self.ledger())[1:] if r["provider"] == "Copilot CLI"], ["go"])
+    write_jsonl(self.copilot_cli, [*begun, cli_move(away, **home), cli_prompt("typed", T3)])
+    self.assertEqual(self.additions(out_path), 1)
+
+  def test_copilot_cli_move_to_an_unnamed_folder_stops_every_run(self):
+    # Replicata: another repo's chat is taken up again, or moved, and the
+    # record names no folder, or only part of its path; or a transcript
+    # holds nothing yet. Expectata: every run stops there, since nothing
+    # says whose page the next prompt belongs on. Resultata of going by the
+    # last folder named: a prompt typed in one repo on another's page.
+    self.populate()
+    for kind, data in (
+      ("session.start", {}), ("session.resume", {}), ("session.resume", {"context": {"gitRoot": "/a"}}),
+      ("session.resume", {"context": {"cwd": "a"}}),
+      ("session.context_changed", {}), ("session.context_changed", {"cwd": "../a"}),
+    ):
+      with self.subTest(kind=kind, data=data):
+        write_jsonl(self.copilot_cli, [cli_start(self.tmp), cli_prompt("elsewhere"), cli_event(kind, **data)])
+        self.assertIn(f"{self.copilot_cli}:3", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+    write_jsonl(self.copilot_cli, [])
+    self.assertIn(f"{self.copilot_cli}:1", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_unread_chat_stops_only_its_own_repos_runs(self):
+    # Replicata: another repo's chat that VS Code imported from another
+    # agent, or that a machine began, or with a record, or a file beside
+    # it, that no store has shown. Expectata: that repo's runs stop,
+    # citing it, and no other's. Resultata (2026.12.31-a): every repo's
+    # runs stop at the import and at the file, and none at the chat a
+    # machine began, whose prompt is credited to the person.
+    self.populate()
+    other = self.tmp / "other"
+    (other / "pages").mkdir(parents=True)
+    start = cli_start(other)
+    odd = self.copilot_cli.with_name("events.1.jsonl")
+    for records, file, cited in (
+      ([start | {"data": start["data"] | {"producer": "vscode-copilot-migration"}}], None, f"{self.copilot_cli}:1"),
+      ([start | {"data": start["data"] | {"detachedFromSpawningParentSessionId": "parent"}}], None, f"{self.copilot_cli}:1"),
+      ([start, cli_event("user.followup", content="typed")], None, f"{self.copilot_cli}:2"),
+      ([start], odd, str(odd)),
+    ):
+      with self.subTest(cited=cited, records=records):
+        write_jsonl(self.copilot_cli, [*records, cli_prompt("elsewhere")])
+        if file:
+          file.write_text("{}\n", encoding="utf-8")
+        self.assertIn(cited, self.refused([str(other), str(other / "pages" / "out.html")]))
+        self.generate(self.tmp / "out.html")
+
+  def test_copilot_cli_chat_with_a_past_or_a_sender_of_its_own_refused(self):
+    # Replicata: a chat of the repo whose first record follows another, as
+    # where a transcript was cut in two, or names a sender or a parent.
+    # Expectata: refused there. Resultata of reading on: what was typed
+    # before is on no page, or another's words are credited to the person.
+    self.populate()
+    start = cli_start(self.repo)
+    marks = ("source", "origin", "sender", "parentSessionId", "rootSessionId", "detachedFromSpawningParentSessionId")
+    for first in (
+      start | {"parentId": "an earlier record"}, *(start | {"data": start["data"] | {mark: 1}} for mark in ("agentId", *marks)),
+      *(start | {mark: 1} for mark in marks),
+    ):
+      with self.subTest(first=first):
+        write_jsonl(self.copilot_cli, [first, cli_prompt("go")])
+        self.assertIn(f"{self.copilot_cli}:1", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_skills_typed_are_read_as_typed(self):
+    # Replicata: type a skill's command, with words after it and without,
+    # among other prompts. The runtime gives the prompt hooks the skill's
+    # own text in place of the command, in one of three wordings.
+    # Expectata: each command as typed, also where the runtime is an older
+    # one, which has the first hook alone; but where one reached a hook and
+    # no prompt shows it, refused at that hook. Resultata (2026.12.31-a):
+    # every skill but the migration button's stops the runs.
+    self.populate()
+    def hooked(text, hooks=cli_hooks):
+      return hooks(text)[::2]  # no hook's end is recorded
+    opening = 'The user explicitly invoked the "/review" skill. '
+    review = opening + ('Follow its instructions now.\n\n<skill-context name="review">\nIts own text.\n\n'
+                        "ARGUMENTS: the diff\n</skill-context>")
+    pairs = (
+      ("go", "go"), ("/review the diff", review), ("/review", opening + "Follow its instructions in the delivered skill context now."),
+      ("/tidy up", 'Use the skill tool to invoke the "tidy" skill, then follow the skill\'s instructions to help with: up'),
+      ("/tools:tidy up", 'The user explicitly invoked the "/tools:tidy" skill. Follow its instructions now.'),
+      (opening + "Who says so?",) * 2, ("/no-such-skill",) * 2, ("stop", "stop"),
+    )
+    for hooks in (cli_hook, cli_hooks):
+      write_jsonl(self.copilot_cli, [cli_start(self.repo), *(
+        record for typed, given in pairs for record in (*hooked(given, hooks), cli_prompt(typed, transformedContent=given)))])
+      rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+      self.assertEqual([r.prompt for r in rows if r.provider == "Copilot CLI"], [typed for typed, _ in pairs])
+    for lost in hooked(review):
+      with self.subTest(lost=lost):
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), *hooked("go"), cli_prompt("go", transformedContent="go"), lost, *hooked("stop"),
+          cli_prompt("stop", transformedContent="stop")])
+        self.assertIn(f"{self.copilot_cli}:5", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_bookkeeping_beside_a_transcript_passes(self):
+    # Replicata: a chat's folder also holds the agent's own database, VS
+    # Code's notes on the chat, locks, and the agent's working folders.
+    # Expectata: passed over, while a file of any other form is refused, as
+    # is the one that keeps what was typed after /autopilot, and those of a
+    # chat begun in an earlier VS Code, which wrote notes of its own around
+    # the words of a prompt; for every repo where no transcript stands
+    # beside it, since it may be one itself. Resultata (2026.12.31-a):
+    # session.db stopped every repo's runs.
+    folder = self.copilot_cli.parent
+    closed, locks = folder.with_name("closed"), folder.with_name(".session-operation-locks")
+    write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("ok")])
+    for at, name in (
+      *((folder, name) for name in (
+        "workspace.yaml", "plan.md", ".workspace-fork.lock", ".client-metadata.lock", "images/image-1a2b.png",
+        "memory-topics/a.md", "inuse.42.lock", "inuse.42.hold", "session.db", "session.db-wal",
+        "session.db-shm", "session.db-journal", "checkpoints/1.md", "files/a.py", "research/a.md", "detached-shells/a.log",
+        "input-request-journal/a/b.json", "rewind-file-snapshots/index.json", "rewind-snapshots/index.json",
+      )),
+      (closed, "inuse.7.lock"), (locks, "abc.lock"),
+    ):
+      (at / name).parent.mkdir(parents=True, exist_ok=True)
+      (at / name).write_text("bookkeeping", encoding="utf-8")
+    self.assertEqual(self.additions(self.tmp / "out.html"), 1)
+    for odd in (
+      folder / "autopilot-objective.json", folder / "vscode.metadata.json", folder / "vscode.requests.metadata.json",
+      closed / "events.jsonl.zst", closed / "files", locks / "abc.jsonl",
+    ):
+      with self.subTest(odd=odd.name):
+        odd.write_text("", encoding="utf-8")
+        self.assertIn(str(odd), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+        odd.unlink()
+
+  def test_copilot_cli_forms_foreseen_from_the_runtimes_schema_pass(self):
+    # Replicata: every event, tool, hook, field, notice and attachment
+    # that no store has shown and that holds nothing typed, by the schema
+    # the Copilot runtime carries with it or by the code that writes it.
+    # Expectata: all pass, and a machine's whatever else a later release
+    # puts in it. Resultata (2026.12.31-a): each stops its repo's runs, as
+    # the first chat taken up again did.
+    self.assertEqual(ace.COPILOT_CLI_FORESEEN_EVENTS, {
+      "assistant.reasoning", "instruction.update_delivery", "mcp.oauth_recovery_completed", "permission.assentDetected",
+      "permission.carriedForward", "permission.contextualAuthorization", "permission.messageAuthorization",
+      "permission.messageAuthorizationDegraded", "permission.messageAuthorizationRead",
+      "session.autopilot_objective_changed", "session.canvas.removed", "session.compaction_complete",
+      "session.compaction_start", "session.completion_receipt", "session.context_changed", "session.context_cleared",
+      "session.mode_changed", "session.mode_notice_delivered", "session.model_deselected",
+      "session.permission_grants_recorded", "session.permission_recovery", "session.permissions_changed",
+      "session.plan_changed", "session.remote_steerable_changed", "session.request_body_compression_disabled",
+      "session.schedule_cancelled", "session.schedule_rearmed", "session.service_tier_changed",
+      "session.session_limits_changed", "session.tool_outcomes_recorded", "session.tool_update", "session.truncation",
+      "session.workspace_file_changed", "skill.context_delivered", "skill.invoked_ref", "subagent.failed",
+    })
+    self.assertEqual(ace.COPILOT_CLI_FORESEEN_TOOLS, {
+      "add_artifact_or_reference", "archive_chat", "ask_user_2", "bash_shutdown", "catalog_search", "catalog_select",
+      "change_session_directory", "check_model_router", "checkout_pr_session", "clickElement", "close_session",
+      "code_review", "configurePythonEnvironment", "containerToolsConfig", "create", "createAndRunTask",
+      "createJupyterNotebook", "create_dev_container", "delete_session", "disable_artifact_automation", "dragElement",
+      "edit", "editNotebook", "enable_computer_use", "execution_subagent", "exit_plan_mode", "extensions_manage",
+      "extensions_reload", "fetch_copilot_cli_documentation", "file_search", "getNotebookSummary",
+      "getPythonEnvironmentInfo", "getPythonExecutableCommand", "getTaskOutput", "getThemeColors",
+      "get_artifact_status", "get_current_session", "grep_search", "handleDialog", "hoverElement", "image_generation",
+      "installPythonPackage", "isolate_session", "lexical_code_search", "listConnectors", "list_agent_hosts",
+      "list_artifacts_and_references", "list_bash", "list_canvas_capabilities", "list_models", "list_powershell",
+      "list_sessions", "local_shell", "lsp", "move_session", "navigatePage", "organizeSessionsList", "powershell",
+      "problems", "readAgentMergeCI", "readNotebookCellOutput", "readPage", "readSessionsList", "read_file",
+      "read_inbox", "read_memories", "read_powershell", "read_resource", "remove_artifact_or_reference", "rename",
+      "rename_chat", "rename_session", "replyToAgentMergeReviewThread", "report_customization_migration",
+      "report_intent", "rerunAgentMergeWorkflow", "runNotebookCell", "runTask", "runTests", "run_artifact_action",
+      "screenshotWindow", "search_code_subagent", "semantic_code_search", "semantic_search", "send_inbox",
+      "session_store_sql", "setAgentMergeEnabled", "setChatBackground", "set_artifact_automation", "set_workspace",
+      "stop_agent", "stop_powershell", "store_memory", "str_replace_editor", "suggestConnector", "task_complete",
+      "testFailure", "toolSearch", "tool_search_tool_regex", "typeInPage", "update_todo", "usages", "vote_memory",
+      "web_search", "write_agent", "write_bash", "write_powershell",
+    })
+    self.assertEqual(ace.COPILOT_CLI_FORESEEN_HOOKS, {"errorOccurred", "notification", "permissionRequest"})
+    self.assertEqual(ace.COPILOT_CLI_FORESEEN_USER, {
+      "agentMode", "clientTurnId", "hostInstructionsAfter", "hostInstructionsBefore", "nativeDocumentPathFallbackPaths",
+      "responsesTextFormat",
+    })
+    self.assertEqual(ace.COPILOT_CLI_FORESEEN_REPLY, {
+      "citations", "clientRequestId", "encryptedContent", "reasoningWireField", "serviceRequestId",
+    })
+    self.assertEqual(ace.COPILOT_CLI_NOTICES, {
+      "agent_completed", "agent_idle", "instruction_discovered", "new_inbox_message", "shell_completed",
+      "shell_detached_completed", "workflow_completed",
+    })
+    self.assertEqual(ace.COPILOT_CLI_BLOCKS, ("custom_tool_call", "function_call", "tool_search_call", "tool_search_output"))
+    repo = {"name": "repo", "owner": "a"}
+    pointers = [
+      {"type": "selection", "filePath": "/a/b", "displayName": "b", "text": "code", "selection": {"start": {"line": 1}}},
+      {"type": "directory", "path": "/a", "displayName": "a", "taggedFilesEntry": "* /a"},
+      {"type": "file", "path": "/a/b", "displayName": "b", "taggedFilesEntry": "* /a/b", "lineRange": {"start": 1, "end": 2}},
+      {"type": "session_reference", "sessionId": "s", "displayName": "a chat", "mentionIndex": 3},
+      {"type": "github_reference", "number": 1, "title": "a", "referenceType": "issue", "state": "open", "url": "u"},
+      {"type": "github_commit", "repo": repo, "oid": "1", "message": "a", "url": "u"},
+      {"type": "github_release", "repo": repo, "tagName": "v1", "name": "a", "url": "u"},
+      {"type": "github_actions_job", "repo": repo, "jobId": 1, "jobName": "a", "workflowName": "b", "url": "u", "conclusion": "c"},
+      {"type": "github_repository", "repo": repo, "url": "u", "description": "a", "ref": "main"},
+      {"type": "github_file_diff", "url": "u", "head": {"path": "a"}, "base": {"path": "a"}},
+      {"type": "github_tree_comparison", "url": "u", "base": {"revision": "1"}, "head": {"revision": "2"}},
+      {"type": "github_url", "url": "u"}, {"type": "github_file", "repo": repo, "ref": "main", "path": "a", "url": "u"},
+      {"type": "github_snippet", "repo": repo, "ref": "main", "path": "a", "url": "u", "lineRange": {"start": 1, "end": 2}},
+      *({"type": "blob", "data": "YQ==", "displayName": "a page",
+         "mimeType": f"text/x-vscode-simple-attachment; x-vscode-display-kind={kind}"} for kind in (
+           "browser", "debug-paused-location-note", "debug-session", "debug-variable", "element", "sessionReference", "test-result",
+           "workspace",
+         )),
+    ]
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo),
+      cli_prompt("ok", source="user", attachments=pointers, causalDependencies=[], **dict.fromkeys(
+        ace.COPILOT_CLI_FORESEEN_USER, "a setting")),
+      *(cli_event(k, flag=True, extra=3, text="a machine's", cwd=str(self.repo)) | {"note": "a machine's"}
+        for k in ace.COPILOT_CLI_FORESEEN_EVENTS),
+      *(cli_event(kind, toolName=name, toolCallId=name) for name in ace.COPILOT_CLI_FORESEEN_TOOLS
+        for kind in ("tool.execution_start", "external_tool.requested")),
+      *[cli_event("tool.execution_complete", toolName="web_search", toolCallId="web_search", success=True)] * 2,
+      *(cli_event("hook.start", hookType=name, input={"text": "a machine's"}) for name in ace.COPILOT_CLI_FORESEEN_HOOKS),
+      cli_event("hook.end", hookType="postToolUse", success=True, output=["a machine's"]),
+      *(cli_event("system.notification", content="a", kind={"type": kind, "text": "a"}) for kind in ace.COPILOT_CLI_NOTICES),
+      *(cli_event("system.message", role=role, content="a machine's") for role in ("system", "developer")),
+      cli_event("session.binary_asset", type="resource", assetId="sha256:1", mimeType="application/pdf", data="YQ=="),
+      cli_event("assistant.message", T1, content="reply", serverTools={"rawContentBlocks": [
+        {"type": kind} for kind in ace.COPILOT_CLI_BLOCKS]}, toolRequests=[
+        {"name": "view", "toolCallId": "t", "type": kind} for kind in ("function", "custom")],
+        **dict.fromkeys(ace.COPILOT_CLI_FORESEEN_REPLY, "a setting")
+      ) | {"occurredAt": T0, "id": "b", "parentId": "a"},
+    ])
+    rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+    self.assertEqual([(r.prompt, r.reply) for r in rows], [("ok", "reply")])
+
+  def test_copilot_cli_forms_that_may_hold_typed_words_stay_refused(self):
+    # Replicata: words typed after /compact or kept for a chat just
+    # cleared, a prompt on a schedule, a command typed after an
+    # exclamation mark, a pasted text, comments in the editor that a tool
+    # fetches, a picture sent with an answer, a message whose sender is
+    # not the person; and each event and tool that the runtime's schema
+    # and code do not show to be free of such words. Expectata: each stops
+    # its repo's runs, at its line. Resultata of passing what has no
+    # reader: the words are on no page.
+    self.populate()
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+    for bad in (
+      cli_event("session.compaction_complete", success=True, customInstructions="typed"),
+      cli_event("session.context_cleared", messagesCleared=3, initialMessage="typed"),
+      cli_event("hook.start", hookType="preCompact", input={"customInstructions": "typed"}),
+      cli_event("system.notification", content="typed", kind={"type": "unclassified"}),
+      cli_event("session.binary_asset", type="image", assetId="sha256:1", mimeType="image/png", data="",
+                metadata={"askUserField": "choice"}),
+      *(cli_prompt("whose?") | {mark: True} for mark in (
+        "checkpoint", "isSystemInitiated", "kind", "origin", "parentSessionId", "role", "sender", "source")),
+      *(cli_prompt("typed once, or sent often", source=source) for source in ("automation-1", "command-plan", "skill-pdf")),
+      cli_prompt("whose?", agentAuthored="yes"),
+      *(cli_prompt("see this", attachments=[attached]) for attached in (
+        {"type": "blob", "mimeType": "text/plain", "displayName": "Pasted text", "data": "dHlwZWQ="},
+        {"type": "blob", "mimeType": "text/x-vscode-simple-attachment; x-vscode-display-kind=agentFeedback", "data": "dHlwZWQ="},
+        {"type": "blob", "mimeType": "text/x-vscode-simple-attachment; x-vscode-display-kind=browser", "note": "typed"},
+        {"type": "extension_context", "extensionId": "a", "title": "a", "payload": "typed", "capturedAt": T0},
+        {"type": "github_url", "url": "u", "comment": "typed"},
+        {"type": "file", "path": "/a/b.md", "displayName": "b.md", "comment": "typed"},
+      )),
+      *(cli_event(kind, text="typed") for kind in (
+        "assistant.fusion_phase_completed", "assistant.fusion_phase_failed", "program.execution",
+        "program.permission_requested", "program.tool_execution_complete", "program.tool_execution_start",
+        "session.canvas.recorded", "session.fusion_change_checkpoint", "session.fusion_commit_started",
+        "session.fusion_completed", "session.fusion_handoff", "session.fusion_resolved", "session.fusion_route_failed",
+        "session.handoff", "session.journal_link", "session.schedule_created", "tool.user_requested",
+      )),
+      *(cli_event(kind, toolName=name, toolCallId="t") for kind in ("tool.execution_start", "external_tool.requested") for name in (
+        "addComment", "configureAutomation", "context_board", "create_remote_session", "create_session", "deleteAutomation",
+        "deleteComments", "dynamic_workflows_manage", "get_remote_session", "get_session_context", "invoke_canvas_action",
+        "listAutomations", "listComments", "manage_schedule", "open_canvas", "present_work", "replyToComment",
+        "request_agent_handoff", "resolveComments", "runAutomation", "run_dynamic_workflow", "run_program", "send_message",
+        "send_remote_message", "send_session_message", "submit_security_review_scope", "viewUnreviewedComments",
+      )),
+      *(cli_event("assistant.message", content="whose?", **{mark: 1}) for mark in (
+        "agentId", "source", "sender", "origin", "parentId", "parentSessionId", "role", "kind", "type", "isSystemInitiated",
+      )),
+      cli_event("assistant.message", content="a reply", model=["a", "b"]),
+      cli_event("user.message") | {"data": "typed"}, cli_event("abort") | {"data": ["typed"]},
+    ):
+      with self.subTest(bad=bad):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("go"), bad])
+        self.assertIn(f"{self.copilot_cli}:3", self.refused(argv))
+
+  def test_copilot_cli_requests_a_machine_wrote_are_held_and_not_credited(self):
+    # Replicata: autopilot goes on by itself, an agent writes the next
+    # prompt in the person's place, or VS Code asks for something itself,
+    # as after it has moved a chat or to have a pull request merged, or the
+    # runtime, as when a reply broke off; and the record is marked so,
+    # whatever else it holds. Expectata: the page shows what the person
+    # typed and, below it, every reply; the machine's requests are held, so
+    # that a row made of one goes. Resultata (2026.12.31-a): the first is a
+    # prompt of the person's, and the others stop the runs.
+    def at(minute):
+      return f"2026-03-01T11:{minute:02}:00.000Z"
+    requests = (
+      {"isAutopilotContinuation": True}, {"source": "autopilot", "agentAuthored": True}, {"source": "system"},
+      {"source": "automation-vscode.agentMerge"}, {"source": "system", "content": "", "transformedContent": "a machine's"},
+      {"source": "system", "attachments": [{"type": "new"}], "later": "a machine's", "causalDependencies": ["a"]},
+      *({"source": f"{cause}-continuation"} for cause in ("reasoning-only", "stream-interrupted", "thinking-exhausted")),
+      {"source": "jit-instruction"},
+    )
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo), cli_prompt("go", agentAuthored=False, isAutopilotContinuation=False),
+      cli_event("assistant.message", content="said"), *(record for minute, fields in enumerate(requests) for record in (
+        *cli_hook("a machine's"), cli_event("user.message", at(minute), **{"content": "a machine's", "delivery": "idle"} | fields),
+        cli_event("assistant.message", at(minute), content=f"then {minute}"))),
+      cli_event("subagent.started", toolCallId="t") | {"agentId": "one"},
+      *(cli_event("user.message", at(30), content="a machine's", **fields) | {"agentId": "one"} for fields in requests[1:5:2]),
+    ])
+    rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+    self.assertEqual([(r.prompt, r.reply) for r in rows], [("go", "\n\n".join(["said", *(f"then {n}" for n in range(len(requests)))]))])
+    self.assertEqual(held, {("Copilot CLI", utc(time)) for time in (T0, *(at(n) for n in range(len(requests))))})
+
+  def test_copilot_cli_permissions_pass_but_for_typed_feedback(self):
+    # Replicata: a permission given or refused in each way the runtime
+    # knows, by a click, a rule or a hook; then one refused with a reason
+    # typed. Expectata: the clicks pass, also with what VS Code itself
+    # writes for one, and the typed reason stops the run at its line, as
+    # does a way no schema gave. Resultata (2026.12.31-a): every way but a
+    # plain approval and an aborted session stops its repo's runs.
+    self.populate()
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+    passing = (
+      {"kind": "approved", "managedApprovalHandled": True}, {"kind": "approved-read-only-for-session", "directories": ["/a"]},
+      {"kind": "approved-for-session", "approval": {"kind": "commands", "commandIdentifiers": ["ls"]}},
+      {"kind": "approved-for-location", "approval": {"kind": "write"}, "locationKey": "/a"},
+      {"kind": "cancelled"}, {"kind": "cancelled", "reason": "a machine's"}, {"kind": "denied-by-rules", "rules": [{"kind": "shell"}]},
+      {"kind": "denied-no-approval-rule-and-could-not-request-from-user"}, {"kind": "denied-interactively-by-user"},
+      *({"kind": "denied-interactively-by-user", "feedback": text, "forceReject": True} for text in ace.COPILOT_CLI_NO_REASON),
+      {"kind": "denied-by-content-exclusion-policy", "path": "/a", "message": "a machine's"},
+      {"kind": "denied-by-permission-request-hook", "message": "a machine's", "interrupt": True},
+    )
+    self.assertEqual(ace.COPILOT_CLI_VERDICTS, {result["kind"] for result in passing})
+    self.assertEqual(ace.COPILOT_CLI_NO_REASON, (
+      "", "The user denied permission.",
+      "This request was denied automatically. The user did not answer a permission prompt for it.",
+    ))
+    write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("go"), *(
+      cli_event("permission.completed", requestId="r", toolCallId="t", decisionSource="a later one", result=result,
+                recoveryEpisodeId="e", blocker={"kind": "permission"}) for result in passing)])
+    self.assertEqual(self.additions(self.tmp / "out.html"), 4)
+    for result in (
+      {"kind": "denied-interactively-by-user", "feedback": "use the other one"}, {"kind": "approved", "feedback": "typed"},
+      {"kind": "denied-interactively-by-user", "comment": "typed"}, {"kind": "approved-with-changes"},
+    ):
+      with self.subTest(result=result):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("go"), cli_event("permission.completed", result=result)])
+        self.assertIn(f"{self.copilot_cli}:3", self.refused(argv))
+
+  def test_copilot_cli_answers_of_every_form_the_runtime_gives(self):
+    # Replicata: answer a form of several fields, leaving one empty; pick
+    # several options; type where options are; answer in the form older
+    # releases ask in; send a plan back with a comment. Expectata: the
+    # words typed are the prompt, and each field answered has its ballot,
+    # named for the field where the form has several. Resultata
+    # (2026.12.31-a): only a form whose every field is a yes-or-no or a
+    # choice of one, each answered, is read, and the options that
+    # enumNames names show their values; the others stop the runs.
+    ballot = ace.Ballot
+    titled = [{"const": "a", "title": "One"}, {"const": "b", "title": "Two"}]
+    plan = {"summary": "The plan", "planContent": "1. Go.", "actions": ["interactive", "autopilot"],
+            "recommendedAction": "interactive", "autoApproveEdits": False}
+    for tool, response, words, ballots in (
+      ("ask_user", cli_form({
+        "db": {"type": "string", "title": "Database", "enum": ["pg", "lite"]}, "why": {"type": "string"}, "n": {"type": "number"},
+        "ok": {"type": "boolean", "default": True}, "left": {"type": "string", "enum": ["x", "y"]},
+      }, {"db": "pg", "why": " because\n", "n": 2.5, "ok": False}), " because\n\n\n2.5", (
+        ballot("Database\nWhich?", ("pg", "lite"), ("pg",)), ballot("why\nWhich?", (), ()), ballot("n\nWhich?", (), ()),
+        ballot("ok\nWhich?", ("true", "false"), ("false",)))),
+      ("ask_user", cli_form({"all": {"type": "array", "items": {"anyOf": titled}}}, {"all": ["b", "a", "and c"]}),
+       "and c", (ballot("Which?", ("One", "Two"), ("One", "Two")),)),
+      ("ask_user", cli_form({"all": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}}, {"all": ["b"]}),
+       "", (ballot("Which?", ("a", "b"), ("b",)),)),
+      ("ask_user", cli_form({"one": {"type": "string", "enum": ["a", "b"], "enumNames": ["One", "Two"]}}, {"one": "b"}),
+       "", (ballot("Which?", ("One", "Two"), ("Two",)),)),
+      *(("ask_user", cli_form({"it": {"type": kind}}, {"it": "about 5"}), "about 5", (ballot("Which?", options, ()),))
+        for kind, options in (("boolean", ("true", "false")), ("number", ()))),
+      ("ask_user", cli_response("user_input", question="Which?", choices=["a", "b"], answer="b", wasFreeform=False),
+       "", (ballot("Which?", ("a", "b"), ("b",)),)),
+      ("ask_user", cli_response("user_input", question="Why?", answer="because", wasFreeform=True, allowFreeform=True),
+       "because", (ballot("Why?", (), ()),)),
+      ("ask_user_2", cli_form({"why": {"type": "string"}}, {"why": "because"}), "because", (ballot("Which?", (), ()),)),
+      ("exit_plan_mode", cli_response("exit_plan_mode", **plan, approved=False, feedback="first the quals"),
+       "first the quals", (ballot("The plan", (), ()),)),
+    ):
+      with self.subTest(response=response):
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), cli_event("tool.execution_start", toolName=tool, toolCallId="q"), response,
+          cli_event("tool.execution_complete", T2, toolCallId="q", success=True, result={"content": "User responded: …"}),
+        ])
+        rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([(r.prompt, r.ballots) for r in rows], [(words, ballots)])
+        self.assertEqual(held, {("Copilot CLI", utc(T1))})
+
+  def test_copilot_cli_comments_on_a_plan_are_read_one_by_one(self):
+    # Replicata: turn a plan down with a word on the whole and comments on
+    # lines of it, in one file or two; or with such comments alone. VS Code
+    # sends them as one text, with a heading for each file and the place
+    # before each comment. Expectata: the prompt is what was typed, each
+    # comment with a ballot that says where it stands. Resultata of reading
+    # one text: VS Code's headings and places show as typed.
+    plan = {"summary": "The plan", "planContent": "1. Go.", "actions": ["interactive"], "recommendedAction": "interactive"}
+    for feedback, typed, places in (
+      ("Too long.\n\nInline comments on `plan.md`:\n- **Line 3:** drop this,\nall of it\n- **Line 7, Column 4:** use sqlite\n"
+       "Inline comments on `b.md`:\n- **Line 3:** why?", ["Too long.", "drop this,\nall of it", "use sqlite", "why?"],
+       ["", "Line 3\n", "Line 7, Column 4\n", "Line 3\n"]),
+      ("Inline comments on `plan.md`:\n- **Line 12:** no", ["no"], ["Line 12\n"]),
+      ("- shorter\n- **bold:** and Inline comments on `it`", ["- shorter\n- **bold:** and Inline comments on `it`"], [""]),
+    ):
+      with self.subTest(feedback=feedback):
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), cli_event("tool.execution_start", toolName="exit_plan_mode", toolCallId="q"),
+          cli_response("exit_plan_mode", **plan, approved=False, feedback=feedback),
+        ])
+        row, = ace.collect(self.repo, ace.discover_roots(self.env))[0]
+        self.assertEqual((row.prompt, row.ballots), (
+          "\n\n".join(typed), tuple(ace.Ballot(f"{place}The plan", (), ()) for place in places)))
+
+  def test_copilot_cli_questions_nobody_answered_make_no_prompt(self):
+    # Replicata: dismiss a question or decline it; approve or turn down a
+    # plan without a word; or be away while the agent asks, so that VS Code
+    # or the runtime answers with a fixed text or a guess, or the call
+    # fails. Expectata: no prompt, and the record of each such answer held,
+    # so that a row once made of it goes. Resultata (2026.12.31-a): a guess
+    # at a form of one choice shows as the person's answer where its record
+    # names the person as its speaker, and the others stop their repo's
+    # runs.
+    self.assertEqual(ace.COPILOT_CLI_NOBODY, (
+      "", *ace.VSCODE_AUTO_REPLIES, "No active turn",
+      "The user is not available to respond and will review your work later. Work autonomously and make good decisions. If the "
+      "request is genuinely ambiguous or unresolvable, stop and call task_complete summarizing the ambiguity rather than "
+      "proceeding on an unfounded assumption.",
+    ))
+    fields = {"one": {"type": "string", "enum": ["a", "b"]}, "many": {"type": "array", "items": {"enum": ["a"]}},
+              "ok": {"type": "boolean"}, "why": {"type": "string"}, "n": {"type": "number"}}
+    plan = {"summary": "The plan", "planContent": "1. Go.", "actions": ["interactive"], "recommendedAction": "interactive"}
+    guess = ("User selected: a\n\n<system_reminder>\nThe user is away, so this answer was predicted on their behalf. Treat it as "
+             "the user's likely preference, not as their own words or approval.\n</system_reminder>")
+    def done(content, success=True):
+      return cli_event("tool.execution_complete", T2, toolCallId="q", success=success, result={"content": content, "contents": []})
+    for tool, *records in (
+      *(("ask_user", cli_form(fields, {}, action=action)) for action in ("decline", "cancel")),
+      *(("ask_user", cli_form(fields, dict.fromkeys(fields, text), actor="unknown"), done(text)) for text in ace.COPILOT_CLI_NOBODY),
+      *(("ask_user", cli_response("user_input", "unknown", question="Which?", choices=["a"], answer=text, wasFreeform=True))
+        for text in ace.COPILOT_CLI_NOBODY),
+      ("ask_user", cli_form(fields, {"one": "a"}, actor="host_automation")),
+      *(("ask_user", cli_form(form, answers, actor), done(guess)) for actor in ("human_response", "unknown")
+        for form, answers in ((fields, {"one": "a", "why": "a guess"}), ({"one": fields["one"]}, {"one": "a"}))),
+      *(("exit_plan_mode", cli_response("exit_plan_mode", actor, **plan, **chosen)) for actor in ("human_response", "unknown")
+        for chosen in ({"approved": True, "selectedAction": "interactive"}, {"approved": False})),
+      *(("ask_user", done(text)) for text in (
+        *ace.COPILOT_CLI_NOBODY, "User skipped question", "User cancelled the request.", "User accepted but provided no values.",
+      )),
+      *((tool, done("Error asking user: a machine's", success=False)) for tool in ("ask_user", "ask_user_2", "exit_plan_mode")),
+    ):
+      with self.subTest(tool=tool, records=records):
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), cli_prompt("go"), cli_event("tool.execution_start", toolName=tool, toolCallId="q"), *records,
+        ])
+        rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([(r.prompt, r.ballots) for r in rows], [("go", ())])
+        answered = {("Copilot CLI", utc(T1)) for record in records if record["type"] == "human_response.recorded"}
+        self.assertEqual(held, {("Copilot CLI", utc(T0))} | answered)
+
+  def test_copilot_cli_answers_of_unread_forms_refused(self):
+    # Replicata: an answer to a field the form lacks, of a kind no form
+    # takes, in a form with no question or with options alike, with words in
+    # a field nobody reads, from a speaker nobody names, or to a question whose
+    # result alone holds it. Expectata: refused at that line. Resultata
+    # of reading what can be read: words missing, or credited wrongly.
+    self.populate()
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+    choice = {"choice": {"type": "string", "enum": ["a", "b"]}}
+    titled = [{"const": "a", "title": "One"}, {"const": "b", "title": "One"}]
+    plan = {"summary": "The plan", "planContent": "1. Go.", "actions": [], "recommendedAction": "interactive", "approved": True}
+    for bad in (
+      cli_form(choice, {"choice": "a", "why": "typed"}), cli_form(choice, {"choice": {"text": "typed"}}),
+      cli_form({"choice": {"type": "array", "items": {"enum": ["a"]}}}, {"choice": [["typed"]]}),
+      cli_form({"choice": {"type": "number", "enum": [1, 2], "enumNames": ["One", "Two"]}}, {"choice": 1}),
+      cli_form({"choice": {"type": "string", "enum": ["a", "b"], "enumNames": [1, 2]}}, {"choice": "a"}),
+      cli_form(choice, {"choice": "a"}, message=None), cli_form(choice, {"choice": "a"}) | {
+        "data": cli_form(choice, {"choice": "a"})["data"] | {"note": "typed"}},
+      cli_form({"choice": {"type": "string", "oneOf": titled}}, {"choice": "a"}),
+      cli_form({"choice": {"type": "string", "enum": ["a", "b"], "enumNames": ["One"]}}, {"choice": "a"}),
+      cli_form(choice, {"choice": "a"}, feedback="typed"), cli_response("exit_plan_mode", **plan, content={"why": "typed"}),
+      cli_response("exit_plan_mode", "unknown", **plan, feedback="typed"),
+      cli_response("user_input", question="Which?", choices=["a"], answer="a", notes="typed"),
+      cli_response("survey", message="Which?", answer="typed"), cli_form(choice, {"choice": "a"}, actor="unknown"),
+      cli_event("tool.execution_complete", toolCallId="q", success=True, result={"content": "User responded: typed"}),
+    ):
+      with self.subTest(bad=bad):
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), cli_event("tool.execution_start", toolName="ask_user", toolCallId="q"), bad])
+        self.assertIn(f"{self.copilot_cli}:3", self.refused(argv))
+    for tool in ("ask_user_2", "exit_plan_mode"):
+      with self.subTest(tool=tool):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("go"), cli_event(
+          "tool.execution_start", toolName=tool, toolCallId="q"), cli_event(
+          "tool.execution_complete", toolCallId="q", success=True, result={"content": "What they said: typed"})])
+        self.assertIn(f"{self.copilot_cli}:4", self.refused(argv))
+
+  def test_copilot_cli_prompt_that_failed_unrecorded_refused(self):
+    # Replicata: a prompt that a policy blocks, or that fails before the
+    # transcript gets it: only the error that names it is there.
+    # Expectata: refused at the error's line, since the typed words are
+    # nowhere else, while an error about a recorded prompt, or about none,
+    # passes. Resultata (2026.12.31-a): every error stops the runs.
+    self.populate()
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+    for kind in ("session.error", "session.warning"):
+      with self.subTest(kind=kind):
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), cli_event(kind, message="a machine's", originatingMessageId="m1"), cli_event(kind, message="a machine's"),
+          cli_prompt("go", messageId="m1"), cli_event(kind, message="a machine's", originatingMessageId="m2"),
+        ])
+        self.assertIn(f"{self.copilot_cli}:5", self.refused(argv))
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), cli_prompt("go", messageId="m1"), cli_event(kind, message="a machine's", originatingMessageId="m1"),
+        ])
+        self.generate(self.tmp / "out.html")
+
+  def test_copilot_cli_prompt_edited_or_undone_is_as_if_never_sent(self):
+    # Replicata: edit a sent prompt, or undo it, or fork a chat from before
+    # it, as a side question asked while the agent works does. VS Code has
+    # the runtime cut the transcript just before the prompt's own record, so
+    # those of its hooks stay. Expectata: no run stops, and the page shows
+    # what was typed instead, if anything: of an edited prompt only the last
+    # version is wanted (dreeves, 2026-12-31). Resultata of taking each such
+    # copy for a prompt that got lost: the repo's runs stop for good.
+    def sent(text, given=None):
+      return [record for hook in ("userPromptSubmitted", "userPromptTransformed") for record in cli_hook(given or text, hook)]
+    skill = 'The user explicitly invoked the "/{}" skill. Follow its instructions in the delivered skill context now.'
+    noted = [*cli_hook("first try", output={"additionalContext": "a machine's"}),
+             *cli_hook("first try", "userPromptTransformed", output={"modifiedTransformedPrompt": "a machine's", "suppressOutput": True})]
+    for left, more, shown in (
+      (sent("first try"), [*sent("second try"), cli_prompt("second try", T1)], ["second try"]),
+      (sent("the same"), [*sent("the same"), cli_prompt("the same", T1)], ["the same"]),
+      (sent("/review", skill.format("review")), [*sent("/tidy", skill.format("tidy")), cli_prompt("/tidy", T1)], ["/tidy"]),
+      (sent("first try"), [], []), (noted, [], []),
+      (sent("first try"), [cli_event("session.info", infoType="fork", message="a machine's"), cli_event("session.resume", context={
+        "cwd": str(self.repo)})], []),
+    ):
+      with self.subTest(left=left, more=more):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *sent("go"), cli_prompt("go"), *left, *more])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows], ["go", *shown])
+
+  def test_copilot_cli_prompt_a_hook_stopped_or_changed_refused(self):
+    # Replicata: a prompt hook that the person set up blocks a prompt,
+    # answers it itself, rewrites it, fails on it or never ends, and no
+    # record of the prompt follows, or one in the hook's words; also where
+    # one turn takes several prompts together, or what follows is another
+    # prompt, the same one sent again, another command, one of the runtime's
+    # own, which its hooks see as a text with no name, or a request in the
+    # same words to a subagent.
+    # Expectata: refused at the line where the hook was given the words,
+    # since they are as typed nowhere else. Resultata of passing what no
+    # prompt shows: they are on no page.
+    self.populate()
+    argv = [str(self.repo), str(self.tmp / "out.html")]
+    both = ("userPromptSubmitted", "userPromptTransformed")
+    def unended(text, hook="userPromptSubmitted"):
+      return cli_hook(text, hook)[:1]
+    blocked = cli_hook("lost", output={"decision": "block", "reason": "a machine's"})
+    for records, line in (
+      (blocked, 2), ([*blocked, cli_prompt("go")], 2), ([*blocked, *cli_hook("lost again"), cli_prompt("lost again")], 2),
+      ([*blocked, *cli_hooks("lost"), cli_prompt("lost", transformedContent="lost")], 2),
+      *((cli_hook("lost", hook, success=False, error={"message": "a machine's"}), 2) for hook in both),
+      ([*cli_hook("lost", output={"modifiedPrompt": "found"}), *cli_hook("found", both[1]), cli_prompt("found")], 2),
+      (cli_hook("lost", output={"handled": True, "responseContent": "a machine's"}), 2),
+      *(([*unended("lost", hook), *cli_hook("go", hook), cli_prompt("go")], 2) for hook in both),
+      ([*unended("lost"), *cli_hook("go")[1:]], 2),
+      ([*cli_hook("one"), *blocked, *cli_hook("one", both[1]), cli_prompt("one")], 4),
+      ([*unended('The user explicitly invoked the "/review" skill.'), *unended("/tidy"), cli_prompt("/tidy")], 2),
+      *(([*cli_hook(f'Use the skill tool to invoke the "{name}" skill, then follow the skill\'s instructions to help with: lost',
+                    output={"decision": "block"}), *hooks("Its own text."), cli_prompt("/init", transformedContent="Its own text.")], 2)
+        for name in ("deploy", "tools:deploy", "init:deploy") for hooks in (cli_hook, cli_hooks)),
+      ([*unended("look"), *(record | {"agentId": "one"} for record in (
+        cli_event("subagent.started", toolCallId="t"), cli_prompt("look", source="agent-abc")))], 2),
+    ):
+      with self.subTest(records=records):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *records])
+        self.assertIn(f"{self.copilot_cli}:{line}", self.refused(argv))
+
+  def test_copilot_cli_prompt_that_only_the_start_of_a_session_repeats_refused(self):
+    # Replicata: send the first message in a chat just begun or taken up
+    # again, and stop it in the second that the runtime takes to start: by
+    # then it has run the hook for the start of a session, whose input
+    # repeats the message, and not yet the message's own. Expectata:
+    # refused at that hook, unless the words stand on lines of their own
+    # elsewhere, as what was typed or as part of it, wherever that record
+    # is; and passed where a program sent the message. Resultata of passing
+    # over that hook: the words are on no page, and no run says so.
+    self.populate()
+    def begun(**given):
+      return cli_event("hook.start", hookType="sessionStart", hookInvocationId="s", input={"source": "new", "sessionId": "abc"} | given)
+    lost = begun(initialPrompt="lost")
+    skill = 'The user explicitly invoked the "/tidy" skill. Follow its instructions in the delivered skill context now.'
+    def sent(text, told=None):
+      return [*cli_hooks(text, told=told), cli_prompt(text, transformedContent=told or text)]
+    for records in ([lost], [lost, *sent("go")], [lost, *sent("lost in thought"), cli_event("assistant.message", content="lost")]):
+      with self.subTest(records=records):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *records])
+        self.assertIn(f"{self.copilot_cli}:2", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+    for records, shown in (
+      ([lost, *sent("lost", told="<context/>\n\nlost\n\n<more/>")], ["lost"]), ([lost, *sent("lost\nand found")], ["lost\nand found"]),
+      ([lost, *cli_hooks("lost")], []), ([cli_prompt("lost"), lost], ["lost"]),
+      ([begun(initialPrompt=skill), cli_prompt("/tidy", transformedContent=f"<context/>\n{skill}\n<more/>")], ["/tidy"]),
+      ([begun(initialPrompt="a machine's"), cli_event("system.notification", content="a machine's", kind={"type": "agent_completed"})], []),
+      *(([begun(**given)], []) for given in ({}, {"initialPrompt": ""})),
+    ):
+      with self.subTest(records=records):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *records])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows if r.provider == "Copilot CLI"], shown)
+
+  def test_copilot_cli_prompt_whose_hook_failed_is_read_as_typed(self):
+    # Replicata: a prompt hook that the person set up fails, and the prompt
+    # goes on all the same: one in plan mode, before which the runtime puts
+    # a mark for the hooks and the model; a command that it turns into a
+    # prompt of its own; a skill. Expectata: each as typed. Resultata of
+    # matching a hook's copy to the prompt by its words alone: the copy
+    # counts as a lost prompt, and the repo's runs stop for good.
+    failed = {"success": False, "error": {"message": "a machine's"}}
+    skill = 'The user explicitly invoked the "/tools:tidy" skill. Follow its instructions in the delivered skill context now.'
+    for said, given, typed in (
+      ("go", "go", "go"), ("go", "[[PLAN]] go", "go"), ("Review: my code changes", "Its own text.", "/review"),
+      ("/init", "Its own text.", "/init"), ("/tidy up", skill, "/tidy up"),
+    ):
+      with self.subTest(said=said, given=given):
+        told = f"<context/>\n{given}"
+        write_jsonl(self.copilot_cli, [
+          cli_start(self.repo), *cli_hooks(given, told=told, **failed), cli_prompt(said, transformedContent=told)])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows], [typed])
+
+  def test_copilot_cli_prompt_edited_or_undone_since_the_last_run_goes_from_the_page(self):
+    # Replicata: run sourcery, then edit a prompt of a chat, and undo the
+    # only one of another; run again. Expectata: the page shows of an edited
+    # prompt only the last version (dreeves, 2026-12-31), and nothing of an
+    # undone one. But the rows of a chat since deleted stay, though a fork
+    # from before one of its prompts holds what that prompt's hooks were
+    # given. Resultata (2027.01.01-a): both versions show, and once a chat
+    # is left with no prompt the runs stop until a line is taken out of the
+    # ledger by hand.
+    chats = self.copilot_cli.parent.parent
+    def chat(name, *records):
+      start = cli_start(self.repo)
+      write_jsonl(chats / name / "events.jsonl", [start | {"data": start["data"] | {"sessionId": name}}, *records])
+    def sent(words, ts, name):
+      return [*cli_hooks(words, ts, chat=name), cli_prompt(words, ts.replace(".000Z", ".200Z"), transformedContent=words)]
+    def shown():
+      self.generate(self.tmp / "out.html")
+      return [(row["prompt"], row["session"]) for row in ledger_rows(self.ledger())[1:]]
+    chat("abc", *sent("go", T0, "abc"), *sent("first try", T1, "abc"))
+    chat("def", *sent("elsewhere", T2, "def"))
+    self.assertEqual(shown(), [("go", "abc"), ("first try", "abc"), ("elsewhere", "def")])
+    chat("abc", *sent("go", T0, "abc"), *cli_hooks("first try", T1), *sent("second try", T3, "abc"))
+    self.assertEqual(shown(), [("go", "abc"), ("elsewhere", "def"), ("second try", "abc")])
+    chat("def", *cli_hooks("elsewhere", T2, chat="def"))
+    self.assertEqual(shown(), [("go", "abc"), ("second try", "abc")])
+    shutil.rmtree(chats / "abc")
+    for said in ("said", "said more"):  # the second run finds the row that the first made of the fork
+      chat("fork", *sent("go", T0, "abc"), cli_event("assistant.message", T1, content=said), *cli_hooks("second try", T3),
+           cli_event("session.info", T3, infoType="fork"))
+      self.assertEqual(shown(), [("go", "fork"), ("second try", "abc")])
+
+  def test_copilot_cli_prompts_sent_after_one_since_edited_stay_once_read(self):
+    # Replicata: run sourcery on a chat of three prompts, then edit or undo
+    # the second in VS Code, which takes the third out of the transcript
+    # with it, hooks and all; run again, twice, as the chat goes on.
+    # Expectata: the second goes from the page, and the third stays, since
+    # the person typed it and nobody undid it by name. Resultata of giving
+    # only what the transcript still holds: typed words vanish, and no run
+    # says so.
+    def sent(words, ts):
+      return [*cli_hooks(words, ts), cli_prompt(words, ts.replace(".000Z", ".200Z"), transformedContent=words)]
+    def shown(*records):
+      write_jsonl(self.copilot_cli, [cli_start(self.repo), *records])
+      self.generate(self.tmp / "out.html")
+      return [row["prompt"] for row in ledger_rows(self.ledger())[1:]]
+    for name, edited, more in (("edited", sent("two, better", T3), ["two, better"]), ("undone", [], [])):
+      with self.subTest(name=name):
+        self.ledger().unlink(missing_ok=True)
+        (self.tmp / "out.html").unlink(missing_ok=True)
+        self.assertEqual(shown(*sent("one", T0), *sent("two", T1), *sent("three", T2)), ["one", "two", "three"])
+        for reply in ("said", "said more"):
+          self.assertEqual(shown(
+            *sent("one", T0), cli_event("assistant.message", T0, content=reply), *cli_hooks("two", T1), *edited), ["one", "three", *more])
+
+  def test_copilot_cli_prompt_shows_once_whichever_of_its_times_its_row_has(self):
+    # Replicata: a page made by 2027.01.01-a or before, which took the time
+    # of the prompt's own record and not that of what its first hook was
+    # given, a moment earlier. Expectata: the next run shows each prompt
+    # once, at the time when it was sent last if it was undone and sent
+    # again. Resultata of holding the earlier time alone: twice.
+    def chat(*hooks):
+      write_jsonl(self.copilot_cli, [cli_start(self.repo), *hooks, cli_prompt("go", T1, transformedContent="go")])
+    def times():
+      self.generate(self.tmp / "out.html")
+      return [(row["prompt"], utc(row["timestamp"])) for row in ledger_rows(self.ledger())[1:]]
+    chat()
+    self.assertEqual(times(), [("go", utc(T1))])
+    for undone in ((), cli_hooks("go", "2026-03-01T09:59:00.000Z")):
+      chat(*undone, *cli_hooks("go", T0))
+      self.assertEqual(times(), [("go", utc(T0))])
+
+  def test_copilot_cli_built_in_commands_are_read_as_typed(self):
+    # Replicata: type a command that the runtime turns into a prompt of
+    # its own, such as /review, with words after it and without. It records
+    # a label of its own, beside what it told the model; for others, as
+    # /init, it records the command. Expectata: each command as typed, and
+    # words that only look like such a label left as they are. A label that
+    # sourcery does not know, or with words that the model was not told, is
+    # refused. Resultata of showing what is recorded: words that nobody
+    # typed, as "Review: my code changes", and no command. Nor do the
+    # labels of a few commands hold what was typed after them, which only
+    # their hooks and the model are told: refused then. Resultata of taking
+    # what begins with a slash as typed: those words are on no page, and no
+    # run says so.
+    self.populate()
+    def sent(said, told, *hooks):
+      whole = f"<context/>\n{told}\n<more/>"
+      return [*hooks, *cli_hooks(told, told=whole), cli_prompt(said, transformedContent=whole)]
+    more = "Its own text.\n\nAdditional instructions: "
+    for said, told, typed in (
+      ("Review: the parser\nand: its quals", more + "the parser\nand: its quals", "/review the parser\nand: its quals"),
+      ("Review: my code changes", "Its own text.", "/review"), ("Review: my code changes", more + "my code changes", "/review my code changes"),
+      ("Security Review: analyzing for vulnerabilities", "Its own text.", "/security-review"),
+      ("Security Review: the parser", more + "the parser", "/security-review the parser"),
+      ("Rubber duck: the current approach", "Its own text.", "/rubber-duck"), ("Rubber duck: my plan", more + "my plan", "/rubber-duck my plan"),
+      ("Researching: cats", "Research the following topic thoroughly: cats\n\nIts own text.", "/research cats"),
+      ("Fleet deployed", "Its own text: go.", "/fleet"), ("Fleet deployed: fix it", "Its own text.\n\nUser request: fix it", "/fleet fix it"),
+      *((command, "Its own text.", command) for command in (
+        "/init", "/chronicle tips x", "/chronicle standup", "/pr auto", "/pr fix all", "/pr fix conflicts")),
+      *((words, words, words) for words in ("/chronicle standup\n\nAdditional context: x", "/prune\n\nAdditional context: x")),
+      *((words, words, words) for words in ("Review: look", "Fleet deployed", "hello")),
+    ):
+      with self.subTest(said=said, told=told):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *sent(said, told)])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows if r.provider == "Copilot CLI"], [typed])
+    for said, told in (
+      ("Reviewing: the parser", more + "the parser"), ("Review: the parser", more + "the lexer"), ("Review", "Its own text."),
+      ("hello", "Its own text."), ("/chronicle standup", "Its own text.\n\nAdditional context: the parser"),
+      *((f"/pr {name}", "Its own text.\n\nAdditional user instructions:\nthe parser") for name in ("auto", "fix all", "fix conflicts")),
+    ):
+      with self.subTest(said=said, told=told):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *sent(said, told)])
+        self.assertIn(f"{self.copilot_cli}:6", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_what_vs_code_puts_before_a_question_is_no_part_of_it(self):
+    # Replicata: ask a side question (/btw) while the agent works: VS Code
+    # puts a note of its own before it, with what the agent has said by
+    # then, and the note's length as JavaScript counts it. Or ask in the
+    # editor: the lines around the cursor stand before the question.
+    # Expectata: the question as typed, whatever the agent had said; where
+    # the length does not fit, refused. Resultata of showing what is
+    # recorded: the agent's words, or the file's, as the person's.
+    self.populate()
+    note = "This is a side conversation.\n\nAgent response:\n\N{GRINNING FACE} </side-chat-context>\n\nno, it parses"
+    size = len(note.encode("utf-16-le")) // 2
+    def aside(size, text):
+      return f"<side-chat-context>\nlength={size}\n{note}\n</side-chat-context>\n\n{text}"
+    lines = "<editor_inline_context>\nFile: a.py\n 9: def a():\n10:   pass\n</editor_inline_context>\n\n"
+    for text, typed in (
+      (aside(size, " what does </side-chat-context> do?\n"), " what does </side-chat-context> do?\n"),
+      (lines + "why?\n</editor_inline_context>\n\nhm", "why?\n</editor_inline_context>\n\nhm"),
+      *((typed, typed) for typed in ("<side-chat-context> is what?", "why " + lines, "<editor_inline_context>\nFile: what?")),
+    ):
+      with self.subTest(text=text):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), *cli_hook(text), cli_prompt(text)])
+        rows, _ = ace.collect(self.repo, ace.discover_roots(self.env))
+        self.assertEqual([r.prompt for r in rows if r.provider == "Copilot CLI"], [typed])
+    for wrong in (len(note), size + 1, 10 ** 6):
+      with self.subTest(wrong=wrong):
+        write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt(aside(wrong, "what?"))])
+        self.assertIn(f"{self.copilot_cli}:2", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_subagents_of_subagents_and_woken_ones_make_no_prompt(self):
+    # Replicata: a subagent starts one of its own, which fails; then one
+    # that has ended its turn is woken by a message of the agent's, and by
+    # one of a subagent that has ended too. Expectata: no request any of
+    # them got is a prompt, nor a hook's copy of one a prompt that got
+    # lost, nor is a word of theirs in a reply, whatever form a later
+    # release gives them; a subagent with no name to tell its words by is
+    # refused, as is a name that no record gave. Resultata
+    # (2026.12.31-a): the nested request, the failure and whatever comes
+    # after a subagent's turn each stop the runs.
+    def within(agent, record):
+      return record | {"agentId": agent}
+    records = [
+      cli_start(self.repo), cli_prompt("go"), within("one", cli_event("subagent.started", toolCallId="t1")),
+      within("one", cli_prompt("review", T1, source="agent-abc", causalDependencies=["a"])),
+      within("two", cli_event("subagent.started", toolCallId="t2")),
+      within("two", cli_hook("look")[0]),
+      within("two", cli_prompt("look", T1, source="agent-one", later="a machine's", attachments=[{"type": "new"}])),
+      within("two", cli_event("subagent.failed", toolCallId="t2", error="a machine's")),
+      within("one", cli_event("subagent.completed", toolCallId="t1")),
+      *(within("one", cli_prompt("and this?", T2, source=f"agent-{sender}")) for sender in ("abc", "two")),
+      within("one", cli_event("assistant.message", T2, content="the subagent's")),
+      within("one", cli_event("assistant.message", T2, content=["the subagent's"], parts=["more"], toolRequests=[{"type": "new"}])),
+      within("one", cli_event("session.task_complete", T2, summary=["the subagent's"])),
+      within("one", cli_event("subagent.completed", toolCallId="t1")), cli_event("assistant.message", T2, content="done"),
+    ]
+    write_jsonl(self.copilot_cli, records)
+    rows, held = ace.collect(self.repo, ace.discover_roots(self.env))
+    self.assertEqual([(r.prompt, r.reply) for r in rows], [("go", "done")])
+    self.assertEqual(held, {("Copilot CLI", utc(T0))})
+    for more in (cli_event("subagent.started", toolCallId="t3"), within("three", cli_event("assistant.message", content="whose?"))):
+      with self.subTest(more=more):
+        write_jsonl(self.copilot_cli, [*records, more])
+        self.assertIn(f"{self.copilot_cli}:{len(records) + 1}", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_tool_of_an_mcp_server_known_by_its_mark(self):
+    # Replicata: the agent calls a tool of an MCP server the person set
+    # up, under a name no list holds, or the one by which VS Code starts
+    # such a server; or it asks for a tool that no list holds, and the call
+    # starts, or never does. Expectata: a call passes where the record
+    # names the server or the tool is VS Code's for one, and is refused
+    # where nothing tells what it is; what never ran stops nothing.
+    # Resultata (2026.12.31-a): each such tool stops the runs.
+    self.populate()
+    for name, fields, passes in (
+      ("a-server-look", {"mcpServerName": "a server", "mcpToolName": "look"}, True), ("mcp_route_a_server_0123456789abcdef", {}, True),
+      ("a-server-look", {}, False),
+    ):
+      asked = cli_event("assistant.message", content="", toolRequests=[{"toolCallId": "t", "name": name, **fields}])
+      for kind in ("tool.execution_start", "external_tool.requested"):
+        with self.subTest(name=name, fields=fields, kind=kind):
+          write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("go"), asked])
+          self.generate(self.tmp / "out.html")
+          write_jsonl(self.copilot_cli, [
+            cli_start(self.repo), cli_prompt("go"), asked, cli_event(kind, toolCallId="t", toolName=name, **fields)])
+          if passes:
+            self.generate(self.tmp / "out.html")
+          else:
+            self.assertIn(f"{self.copilot_cli}:4", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_copilot_cli_task_summary_ends_the_reply(self):
+    # Replicata: on autopilot the agent ends its work with a summary,
+    # which VS Code shows as its last words; a subagent of its does too.
+    # Expectata: the agent's own closes the reply, and one turned down for
+    # work left to do, which VS Code does not show, adds nothing, as one
+    # without a summary. Resultata (2026.12.31-a): the runs stop.
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo), cli_prompt("go"), cli_event("assistant.message", content="working", model="gpt-5"),
+      cli_event("subagent.started", toolCallId="t") | {"agentId": "one"},
+      cli_event("session.task_complete", summary="the subagent's") | {"agentId": "one"},
+      cli_event("session.task_complete", T1, success=False),
+      cli_event("session.task_complete", T1, summary="done already", success=False, outcome="continue"),
+      cli_event("session.task_complete", T2, summary="all done", success=True, outcome="completed"),
+    ])
+    row, = ace.collect(self.repo, ace.discover_roots(self.env))[0]
+    self.assertEqual((row.prompt, row.reply, row.model, row.wall), ("go", "working\n\nall done", "gpt-5", 600))
+    write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_event("session.task_complete", summary=["all", "done"])])
+    self.assertIn(f"{self.copilot_cli}:2", self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_typed_words_that_only_vs_code_keeps_stop_the_repos_runs(self):
+    # Replicata: in a chat that VS Code hands to an agent, type a command
+    # that VS Code answers itself (one after an exclamation mark, /rename,
+    # /agent), or a prompt that fails before the agent records it. VS Code
+    # keeps the words in a database of its own, and the chat's transcript
+    # lacks them. Expectata: the runs of the repo that the chat is in, or a
+    # worktree of it, stop, naming the database, whether VS Code still has
+    # it open or not, and change nothing there; no other repo's stop. They
+    # stop too where it names another writer than the person, or none.
+    # Resultata (2026.12.31-a): the words are on no page and no run says so.
+    self.populate()
+    other = self.tmp / "other"
+    other.mkdir()
+    write_jsonl(self.claude_root / "p" / "t.jsonl", [cu("elsewhere", session="t", cwd=str(other))])
+    here, away = self.repo.as_uri(), (self.tmp / "away").as_uri()
+    path = self.tmp / "agentSessionData" / "host" / "session.db"
+    def runs():
+      self.assertIn(str(path), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+      code, _, err = self.run_cli([str(other), str(other / "out.html")])
+      self.assertEqual(code, 0, err)
+    for kind, facts in (
+      ("local", {"copilot.workingDirectory": here}), ("failed", {"copilot.workingDirectory": here + "/sub"}),
+      ("local", {"copilot.workingDirectory": away, "copilot.project.uri": here}),
+      ("local", {"claude.workingDirectories": json.dumps([away, here])}), ("failed", {"codex.cwd": here}),
+      ("local", {"codex.cwd": json.dumps({"cwd": here, "workingDirectories": [here, away]})}),
+    ):
+      with self.subTest(kind=kind, facts=facts):
+        with contextlib.closing(agent_host_db(path, facts, ("chat", "failed", "event"), ("chat", kind, None))):
+          beside = {file: file.read_bytes() for file in path.parent.iterdir()}
+          self.assertIn(path.with_name("session.db-wal"), beside)
+          runs()
+          self.assertEqual({file: file.read_bytes() for file in path.parent.iterdir()}, beside)
+        self.assertEqual([*path.parent.iterdir()], [path])
+        runs()
+    for origin in ("automation", None):
+      with self.subTest(origin=origin):
+        agent_host_db(path, {"copilot.workingDirectory": here}, ("chat", "local", None), origin=origin).close()
+        runs()
+
+  def test_typed_words_vs_code_keeps_of_a_chat_since_moved_stop_the_repos_runs(self):
+    # Replicata: type /rename into a chat in the repo, which is then moved
+    # to another. VS Code's database of the chat names only the folder that
+    # the chat is in now, and a second one, named for the transcript, gives
+    # the address of its chat. Expectata: the repo's runs stop, whichever of
+    # the two is read first, but not for a chat with another transcript.
+    # Resultata of going by the folder: the words are on no page, and no run
+    # of the repo's says so.
+    self.populate()
+    other = self.tmp / "other"
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.repo, repository="a/repo"), cli_prompt("go"), cli_move(other, repository="a/other")])
+    databases = self.tmp / "agentSessionData"
+    for host in ("aaa", "zzz"):
+      with self.subTest(host=host):
+        shutil.rmtree(databases, ignore_errors=True)
+        path = databases / host / "session.db"
+        agent_host_db(path, {"copilot.workingDirectory": other.as_uri()}, ("ahp-chat://default/1", "local", None)).close()
+        agent_host_db(databases / "abc" / "session.db", {"peerChatBacking": "ahp-chat://default/2"}).close()
+        self.generate(self.tmp / "out.html")
+        agent_host_db(databases / "abc" / "session.db", {"peerChatBacking": "ahp-chat://default/1"}).close()
+        self.assertIn(str(path), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_typed_words_vs_code_keeps_of_a_chat_in_no_known_folder_stop_every_run(self):
+    # Replicata: type /rename as the first thing in a new chat, when VS Code
+    # has noted no folder for it, or in one whose folder is on another
+    # machine. Expectata: every run stops, naming the database, since the
+    # chat may be any repo's. Resultata of passing over it: as above.
+    self.populate()
+    path = self.tmp / "agentSessionData" / "host" / "session.db"
+    for facts in ({}, {"copilot.workingDirectory": "vscode-remote://ssh-remote+box/home/a"}):
+      with self.subTest(facts=facts):
+        agent_host_db(path, facts, ("chat", "local", None)).close()
+        self.assertIn(str(path), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_vs_codes_databases_of_chats_pass_when_they_hold_no_words_of_their_own(self):
+    # Replicata: a chat with a prompt that failed once the agent had
+    # recorded it, which is read there; one with none; one that VS Code
+    # wrote a notice of its own into; one from before it kept any turn
+    # itself, whose database has no table for them; and a chat's folder
+    # without a database. Expectata: no run stops. Resultata of asking for
+    # the table alone, or for any row: needless stops.
+    self.populate()
+    databases = self.tmp / "agentSessionData"
+    here = {"copilot.workingDirectory": self.repo.as_uri()}
+    agent_host_db(databases / "recorded" / "session.db", here, ("chat", "failed", "event")).close()
+    agent_host_db(databases / "none" / "session.db", here).close()
+    agent_host_db(databases / "told" / "session.db", here, ("chat", "local", None), origin="systemNotification").close()
+    with contextlib.closing(agent_host_db(databases / "old" / "session.db", here, version=7)) as old:
+      old.execute("DROP TABLE local_turns")
+    (databases / "empty" / "attachments").mkdir(parents=True)
+    (databases / "empty" / "attachments" / "session.db.txt").write_text("a file the chat was sent", encoding="utf-8")
+    self.generate(self.tmp / "out.html")
+
+  def test_vs_codes_database_of_a_chat_in_an_unknown_form_stops_every_run(self):
+    # Replicata: a damaged database, or one without the table that VS Code
+    # keeps turns in, which a later version may have renamed, or whose turns
+    # are written in another way than they have been. Expectata:
+    # every run stops, naming it, since it may hold typed words. Resultata
+    # of passing over it: none would say that they went unread.
+    self.populate()
+    path = self.tmp / "agentSessionData" / "host" / "session.db"
+    with contextlib.closing(agent_host_db(path, {"copilot.workingDirectory": self.tmp.as_uri()})) as renamed:
+      renamed.execute("ALTER TABLE local_turns RENAME TO kept_turns")
+    self.assertIn(str(path), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+    with contextlib.closing(agent_host_db(path, {"copilot.workingDirectory": self.tmp.as_uri()}, ("chat", "local", None))) as rewritten:
+      rewritten.execute("UPDATE local_turns SET payload = 'typed'")
+      rewritten.commit()
+    self.assertIn(str(path), self.refused([str(self.repo), str(self.tmp / "out.html")]))
+    path.write_bytes(b"not a database, " * 100)
+    self.assertIn(str(path), self.refused([str(self.repo), str(self.tmp / "out.html")]))
 
   def test_live_qual_reports_each_stores_refusal_without_writing(self):
     # Replicata: simultaneous format changes across five stores. Expectata:
@@ -12786,6 +14206,25 @@ class CliQuals(Fixture):
         self.assertIn(absent, err)
         self.env[name] = ""
         self.assertIn(name, self.refused([str(self.repo), str(self.tmp / "out.html")]))
+
+  def test_agent_never_used_stops_no_run(self):
+    # Replicata: a machine on which one agent was used and none of the
+    # other five, so that their stores are not there, and no variable names
+    # one. Expectata: the prompts are on the page. Resultata, had a store
+    # been listed without a look at whether it is there: the run refused.
+    home = self.tmp / "home"
+    self.env = {"AI_CHAT_CACHE_ROOT": str(self.cache_root)}
+    for path, records in (
+      (home / ".claude" / "projects" / "p" / "s.jsonl", [cu("the prompt", cwd=str(self.repo))]),
+      (home / ".copilot" / "session-state" / "abc" / "events.jsonl", [cli_start(self.repo), cli_prompt("the prompt")]),
+    ):
+      with self.subTest(path=path.name):
+        write_jsonl(path, records)
+        (self.tmp / path.stem).mkdir()
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(home)}):
+          _, page = self.generate(self.tmp / path.stem / "out.html")
+        self.assertIn("the prompt", page)
+        shutil.rmtree(home)
 
   def test_other_file_a_run_reads_that_it_may_not_read_refused(self):
     # Replicata: one at a time, a file beside the transcripts that the run
@@ -17166,13 +18605,13 @@ class CliQuals(Fixture):
 
   # ----------------------------------------------------------- the cache
   #
-  # The cache of readings: what each Claude Code and Codex transcript gave
-  # the last run, reused while nothing it depends on has changed (see
-  # sourcery.py, "reading").
+  # The cache of readings: what each Claude Code, Codex and Copilot CLI
+  # transcript gave the last run, reused while nothing it depends on has
+  # changed (see sourcery.py, "reading").
 
   def caching(self):
     """What every cache qual starts from: a page in a folder of its own,
-    a directory outside the repo, and a watch on the two readers a
+    a directory outside the repo, and a watch on the readers a
     reading is made by, which lists in self.anew the name of every
     transcript read anew. A qual that says which transcripts a run reads
     anew must not have one audited by chance, as one reading in a hundred
@@ -17184,7 +18623,7 @@ class CliQuals(Fixture):
     self.elsewhere = self.tmp / "elsewhere"
     self.elsewhere.mkdir()
     self.anew = []
-    for name in ("claude_exchanges", "codex_exchanges"):
+    for name in ("claude_exchanges", "codex_exchanges", "copilot_cli_exchanges"):
       self.addCleanup(setattr, ace, name, getattr(ace, name))
       setattr(ace, name, self.watched(getattr(ace, name)))
     self.addCleanup(setattr, ace, "AUDIT_CYCLE", ace.AUDIT_CYCLE)
@@ -17763,8 +19202,8 @@ class CliQuals(Fixture):
     self.assertEqual((code, err, anew), (0, "", []))
 
   def test_readers_reach_the_outside_only_through_under_dir(self):
-    # Replicata: everything the Claude Code and Codex readers can reach,
-    # followed name by name through the script: functions, classes, and
+    # Replicata: everything the Claude Code, Codex and Copilot CLI readers can
+    # reach, followed name by name through the script: functions, classes, and
     # constants. Expectata: none of it touches the filesystem, the clock,
     # the environment or another process, save read_jsonl and
     # unpacked_lines, which read the transcript itself, and under_dir,
@@ -17782,8 +19221,9 @@ class CliQuals(Fixture):
           defined[node.name] = node
         case ast.Assign(targets=[ast.Name(id=name)]) | ast.AnnAssign(target=ast.Name(id=name)):
           defined[name] = node
-    self.assertLessEqual({"claude_exchanges", "codex_exchanges", "under_dir", "read_jsonl"}, set(defined))
-    reached, queue = set(), ["claude_exchanges", "codex_exchanges"]
+    readers = ["claude_exchanges", "codex_exchanges", "copilot_cli_exchanges"]
+    self.assertLessEqual({*readers, "under_dir", "read_jsonl"}, set(defined))
+    reached, queue = set(), readers
     touches = {}
     while queue:
       name = queue.pop()
@@ -17882,6 +19322,7 @@ class CliQuals(Fixture):
       ("rollout", self.codex_root / "sessions" / "2026" / "rollout-1.jsonl",
        [cxmeta(cwd), cxuser("codex prompt", ts=T1)], json.dumps(cxuser("typed later", ts=T3)).encode()[:-9]),
       ("chat", chat, log[:1], json.dumps(log[1]).encode()[:-9]),
+      ("Copilot CLI chat", self.copilot_cli, [cli_start(cwd)], json.dumps(cli_prompt("typed later", ts=T3)).encode()[:-9]),
     ):
       with self.subTest(name=name):
         was = path.read_bytes() if path.exists() else None
@@ -18295,16 +19736,57 @@ class CliQuals(Fixture):
     self.assertEqual(self.both()[3], ["rollout-1.jsonl"])
     self.assertEqual(rows(), [(2, 0)])
 
+  def test_copilot_cli_chat_is_read_anew_once_its_folder_is_the_repos(self):
+    # Replicata: a chat begun in another repo and taken up again in a
+    # directory outside this one, where a prompt was typed; a run, a rerun,
+    # and then that directory is replaced by a symlink into the repo.
+    # Expectata: the rerun reads no chat anew; the next run does, and has
+    # the prompt on the page, as with no cache. Resultata of reading each
+    # chat whole in every run, as a folder named anywhere in one requires:
+    # the same page, later by the time all the chats on the machine take.
+    self.caching()
+    self.ours()
+    write_jsonl(self.copilot_cli, [
+      cli_start(self.tmp / "other", repository="a/other"), cli_prompt("their prompt"), cli_move(self.elsewhere),
+      cli_prompt("our chat prompt", T2), cli_event("assistant.message", T3, content="our chat reply"),
+    ])
+    self.assertEqual(self.run_page(), ["events.jsonl", "s.jsonl"])
+    self.assertEqual(self.both()[3], [])
+    self.assertNotIn("our chat prompt", self.out.read_text(encoding="utf-8"))
+    self.elsewhere.rmdir()
+    self.elsewhere.symlink_to(self.repo)
+    code, _, _, anew = self.both()
+    self.assertEqual((code, anew), (0, ["events.jsonl"]))
+    page = self.out.read_text(encoding="utf-8")
+    self.assertIn("our chat prompt", page)
+    self.assertNotIn("their prompt", page)
+
+  def test_unknown_file_beside_a_reused_copilot_cli_chat_stops_the_run(self):
+    # Replicata: a run reads a chat; then a file of a form no store has
+    # shown appears beside its transcript, which stays as it was.
+    # Expectata: the rerun refuses, naming the file, though it reuses the
+    # chat's reading. Resultata if only reading a chat asks what is beside
+    # it: the run passes, and what the file holds is on no page.
+    self.caching()
+    write_jsonl(self.copilot_cli, [cli_start(self.repo), cli_prompt("our chat prompt")])
+    self.run_page()
+    odd = self.copilot_cli.with_name("events.1.jsonl")
+    odd.write_text("{}\n", encoding="utf-8")
+    code, out, err, anew = self.both()
+    self.assertEqual((code, out, anew), (2, "", []))
+    self.assertIn(str(odd), err)
+
   def history(self, rng, root, audit_cycle):
     """One random history of a small store under root, as the fuzz qual
     below describes. Returns how many times it compared the two reads."""
     repo, elsewhere, link = root / "repo", root / "elsewhere", root / "link"
-    for directory in (repo, repo / "sub", elsewhere, link, root / "claude", root / "codex" / "sessions", root / "none"):
+    for directory in (repo, repo / "sub", elsewhere, link, root / "claude", root / "codex" / "sessions", root / "copilot",
+                      root / "none"):
       directory.mkdir(parents=True)
     roots = ace.discover_roots({
       "AI_CHAT_CLAUDE_ROOTS": str(root / "claude"), "AI_CHAT_CODEX_ROOTS": str(root / "codex"),
       "AI_CHAT_VSCODE_USER_ROOTS": str(root / "none"), "AI_CHAT_ANTIGRAVITY_ROOTS": str(root / "none"),
-      "AI_CHAT_CODEBUFF_ROOTS": str(root / "none"), "AI_CHAT_COPILOT_CLI_ROOTS": str(root / "none"),
+      "AI_CHAT_CODEBUFF_ROOTS": str(root / "none"), "AI_CHAT_COPILOT_CLI_ROOTS": str(root / "copilot"),
     })
     places = [repo, repo, repo / "sub", elsewhere, link]
     count = itertools.count()
@@ -18340,6 +19822,18 @@ class CliQuals(Fixture):
       records = [cxmeta(cwd, sid=f"cx{n}"), cxuser(f"codex prompt {n}", ts=stamp()), cxagent(f"codex reply {n}", ts=stamp())]
       return records + ([cxuser(f"codex prompt {n}b", ts=stamp())] if rng.random() < 0.3 else [])
 
+    def chat_records(session):
+      def place():
+        return {"cwd": str(rng.choice(places))} | rng.choice([{}, {"repository": "a/repo"}, {"repository": "a/other"}])
+      records = [cli_event("session.start", stamp(), producer="copilot-agent", sessionId=session, context=place())]
+      for _ in range(rng.randrange(1, 5)):
+        n = next(count)
+        records.append(rng.choice([
+          cli_prompt(f"chat prompt {n}", stamp()), cli_event("assistant.message", stamp(), content=f"chat reply {n}"),
+          cli_event("session.resume", stamp(), context=place()), cli_event("session.context_changed", stamp(), **place()),
+        ]))
+      return records + ([cli_event("never-seen", stamp())] if rng.random() < 0.1 else [])
+
     def outcome(read):
       seen = []
       try:
@@ -18353,7 +19847,7 @@ class CliQuals(Fixture):
     for _ in range(rng.randrange(6, 14)):
       files = sorted((root / "claude").rglob("*.jsonl"))
       rollouts = sorted((root / "codex").rglob("*.jsonl"))
-      match rng.randrange(12):
+      match rng.randrange(14):
         case 0 | 1 | 2:
           session = f"cs{rng.randrange(12)}"
           path = root / "claude" / rng.choice("pq") / f"{rng.choice('abc')}.jsonl"
@@ -18384,6 +19878,9 @@ class CliQuals(Fixture):
           else:
             link.rmdir()
             link.symlink_to(repo)
+        case 11 | 12:
+          session = f"cc{rng.randrange(3)}"
+          write_jsonl(root / "copilot" / session / "events.jsonl", chat_records(session))
         case _:
           pass
       plain = outcome(lambda seen: ace.collect(repo, roots, seen))
@@ -18405,7 +19902,8 @@ class CliQuals(Fixture):
     # the same qual has been run over many thousands), each a dozen or so
     # steps drawn from everything that happens to a store: a
     # transcript appears, grows, is rewritten to the same size, vanishes,
-    # moves between project folders; a Codex rollout is written; a
+    # moves between project folders; a Codex rollout is written, or a chat
+    # of Copilot CLI that goes from folder to folder; a
     # directory sessions were typed in turns into a symlink into the repo
     # and back; nothing happens. The transcripts hold prompts typed in
     # the repo, under it, outside it and through the symlink, edits
